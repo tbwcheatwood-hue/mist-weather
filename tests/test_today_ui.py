@@ -1,0 +1,503 @@
+"""Offscreen tests for the Today workspace.
+
+Run with:
+    cd mist-weather && QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/test_today_ui.py -q
+
+Fixtures are the same fictional Cedar Valley sample bundle used by the app.
+No network request is made: AppState is constructed offline and sample bundles
+are injected directly.
+"""
+from __future__ import annotations
+
+import os
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from datetime import datetime, timedelta, timezone  # noqa: E402
+from zoneinfo import ZoneInfo  # noqa: E402
+
+import pytest  # noqa: E402
+from PySide6.QtWidgets import QApplication, QFrame, QLabel, QPushButton  # noqa: E402
+
+from mist_weather.analysis.alerts import build_alert_feed  # noqa: E402
+from mist_weather.contracts import (  # noqa: E402
+    AlertFeed,
+    FeedStatus,
+    HourlyPeriod,
+    Observation,
+    OfficialAlert,
+)
+from mist_weather.providers.fixtures import sample_weather_bundle  # noqa: E402
+from mist_weather.providers.places import PLACES, SAMPLE_PLACE  # noqa: E402
+from mist_weather.state import AppState  # noqa: E402
+from mist_weather.ui.theme import apply_theme  # noqa: E402
+from mist_weather.ui.today import TodayWorkspace, compute_next_shift  # noqa: E402
+from mist_weather.ui.widgets import Pill  # noqa: E402
+from mist_weather.util import iso_utc, utcnow  # noqa: E402
+
+TZ_DENVER = ZoneInfo("America/Denver")
+
+
+@pytest.fixture(scope="session")
+def app():
+    application = QApplication.instance() or QApplication([])
+    apply_theme(application)
+    yield application
+
+
+def flush(app, rounds: int = 3) -> None:
+    for _ in range(rounds):
+        app.processEvents()
+
+
+def make_sample_state(tmp_path) -> AppState:
+    state = AppState(home=tmp_path, offline=True, place_id=SAMPLE_PLACE.id)
+    bundle = sample_weather_bundle()
+    state.place = bundle.snapshot.location
+    state.snapshot = bundle.snapshot
+    state.alerts = bundle.alerts
+    state.weather_loading = False
+    state.weather_error = ""
+    return state
+
+
+def make_workspace(app, state) -> TodayWorkspace:
+    workspace = TodayWorkspace(state)
+    workspace.resize(1360, 900)
+    workspace.show()
+    flush(app)
+    return workspace
+
+
+def hourly_rows(workspace: TodayWorkspace) -> list[QPushButton]:
+    rows = workspace.findChildren(QPushButton, "hourlyRow")
+    # Creation order follows the layout order, but sort by period start key to
+    # be independent of Qt child ordering.
+    return sorted(rows, key=lambda b: str(b.property("periodKey")))
+
+
+def local_hour_period(day: int, hour: int, *, pop, wind=6.0, gust=None) -> HourlyPeriod:
+    start = datetime(2026, 6, day, hour, 0, tzinfo=TZ_DENVER)
+    return HourlyPeriod(
+        start=start,
+        end=start + timedelta(hours=1),
+        temperature_f=70.0,
+        pop_percent=pop,
+        wind_speed_mph=wind,
+        wind_gust_mph=gust,
+        short_forecast="Test",
+        source_id=f"test:{day}-{hour}",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Sample city content
+# ---------------------------------------------------------------------------
+def test_sample_today_shows_conditions_alerts_and_honest_missing_values(app, tmp_path):
+    state = make_sample_state(tmp_path)
+    workspace = make_workspace(app, state)
+
+    assert workspace.mode_pill.text() == "SAMPLE DATA"
+    assert workspace.findChild(QLabel, "currentTemp").text() == "68°"
+    assert "Cedar Valley, CO" in workspace.findChild(QLabel, "currentLocation").text()
+    assert workspace.findChild(QLabel, "currentCondition").text() == "Partly cloudy"
+    station_line = workspace.findChild(QLabel, "stationLine").text()
+    assert "KCVD" in station_line and "Cedar Valley Sample Station" in station_line
+    assert "Observed" in workspace.findChild(QLabel, "observationLine").text()
+    assert "Observed" in workspace.findChild(QLabel, "observationLine").text()
+
+    banner = workspace.findChild(QLabel, "sampleBannerText").text().lower()
+    assert "fictional" in banner and "not live weather" in banner
+    pills = [p.text() for p in workspace.findChildren(Pill)]
+    assert "SAMPLE DATA — FICTIONAL CITY" in pills
+    assert any("SAMPLE DATA" in text for text in pills)
+
+    # Sample place is clearly labeled in the location combo.
+    combo_texts = [workspace.place_combo.itemText(i) for i in range(workspace.place_combo.count())]
+    assert "Sample: Cedar Valley (fixture data)" in combo_texts
+    assert "Denver, CO" in combo_texts
+    assert workspace.place_combo.currentText() == "Sample: Cedar Valley (fixture data)"
+
+    # Hourly rows include the afternoon windows, and missing rain chance is an
+    # em dash, never 0%. The fixture has deliberate 5% at 2 PM and missing 4 PM.
+    rows = hourly_rows(workspace)
+    assert len(rows) >= 12
+    assert any("2 PM" in r.text() and "5%" in r.text() for r in rows)
+    missing = [r for r in rows if r.property("popPercent") is None]
+    assert missing, "sample fixture should include the missing 4 PM rain chance"
+    for row in missing:
+        assert "—" in row.text()
+        assert "0%" not in row.text()
+        assert "missing" in row.toolTip().lower()
+
+    # The sample alert state must not pretend alerts were checked.
+    card = workspace.findChild(QFrame, "alertCard")
+    assert card.property("alertState") == "sample"
+    assert "Sample mode" in workspace.findChild(QLabel, "alertTitle").text()
+    assert "not an all-clear" in workspace.findChild(QLabel, "alertDetail").text().lower()
+
+    # Next shift is computed, not a static string.
+    next_text = workspace.findChild(QLabel, "nextShiftText").text()
+    assert "Forecast unavailable" not in next_text
+    assert any(word in next_text for word in ("Rain chance", "Wind or gust", "No marked rain or wind shift"))
+
+
+# ---------------------------------------------------------------------------
+# Row selection and dry-window highlighting
+# ---------------------------------------------------------------------------
+def test_clicking_row_sets_selected_period_and_highlights_two_periods(app, tmp_path):
+    state = make_sample_state(tmp_path)
+    workspace = make_workspace(app, state)
+    rows = hourly_rows(workspace)
+
+    # Pick two complete afternoon rows with reported rain chances.
+    afternoon = [r for r in rows if r.property("popPercent") is not None and "PM" in r.text()]
+    assert len(afternoon) >= 4
+    first, second = afternoon[-4], afternoon[-3]
+    first.click()
+    flush(app)
+    k1 = first.property("periodKey")
+    assert state.selected_period_key == k1
+    assert first.property("selected") is True
+    assert sum(1 for r in rows if r.property("selected")) == 1
+    assert first.property("highlight") is False
+
+    second.click()
+    flush(app)
+    k2 = second.property("periodKey")
+    assert state.selected_period_key == k2
+    assert second.property("selected") is True
+    assert first.property("selected") is False
+
+    # The AI desk sets highlight_period_keys; a rebuild must show both amber rows.
+    state.highlight_period_keys = {k1, k2}
+    state.focus_period(k1)
+    workspace.refresh()
+    flush(app)
+    rebuilt = hourly_rows(workspace)
+    flags = {r.property("periodKey"): bool(r.property("highlight")) for r in rebuilt}
+    assert flags[k1] is True and flags[k2] is True
+    assert sum(1 for v in flags.values() if v) == 2
+    assert workspace.findChild(Pill, "highlightPill") is not None
+    selected = [r for r in rebuilt if r.property("selected")]
+    assert len(selected) == 1 and selected[0].property("periodKey") == k1
+    assert "not a guarantee" in workspace.findChild(QLabel, "hourlyHighlightNote").text().lower() or \
+        "not a guarantee" in workspace.findChild(QLabel, "hourlyHighlightNote").text()
+
+
+def test_ai_answer_signal_syncs_highlight_without_rebuild(app, tmp_path):
+    state = make_sample_state(tmp_path)
+    workspace = make_workspace(app, state)
+    rows = hourly_rows(workspace)
+    afternoon = [r for r in rows if r.property("popPercent") is not None and "PM" in r.text()]
+    keys = [r.property("periodKey") for r in afternoon[-4:-2]]
+
+    # Simulate the state update that follows a dry-window desk answer.
+    state.highlight_period_keys = set(keys)
+    state.selected_period_key = keys[0]
+    from mist_weather.ai.base import DeskAnswer
+
+    state.aiAnswer.emit(DeskAnswer(headline="Lowest forecast rain chance", text="not a guarantee",
+                                   highlight_period_keys=keys, kind="dry_window"))
+    flush(app)
+    flags = {r.property("periodKey"): bool(r.property("highlight")) for r in rows}
+    assert flags[keys[0]] and flags[keys[1]]
+    assert sum(1 for v in flags.values() if v) == 2
+    assert sum(1 for r in rows if r.property("selected")) == 1
+
+
+# ---------------------------------------------------------------------------
+# Loading / switching places must never show the old place
+# ---------------------------------------------------------------------------
+def test_location_switch_clears_previous_place_before_loading(app, tmp_path):
+    state = make_sample_state(tmp_path)
+    workspace = make_workspace(app, state)
+    assert workspace.findChild(QLabel, "currentTemp") is not None
+    assert "Cedar Valley" in workspace.findChild(QLabel, "currentLocation").text()
+
+    # Replace the background runner so selecting a live city does not hit the
+    # network; the synchronous loading transition is what this test checks.
+    started = []
+    state._run = lambda fn, on_done, on_error=None: started.append(fn)  # type: ignore[method-assign]
+
+    target = PLACES[0]  # Denver, CO
+    idx = workspace.place_combo.findData(target.id)
+    assert idx >= 0
+    workspace.place_combo.setCurrentIndex(idx)
+    flush(app)
+
+    assert state.place.id == target.id
+    assert state.snapshot is None and state.weather_loading is True
+    assert started, "load_place should schedule a background fetch"
+    assert workspace.mode_pill.text() == "LOADING"
+    assert workspace.refresh_btn.isEnabled() is False
+
+    # No widget from the previous place may remain in the body.
+    assert workspace.findChild(QLabel, "currentTemp") is None
+    assert workspace.findChild(QLabel, "currentLocation") is None
+    assert workspace.findChild(QLabel, "stationLine") is None
+    assert hourly_rows(workspace) == []
+    title = workspace.findChild(QLabel, "emptyStateTitle").text()
+    assert "Loading Denver, CO" in title
+    visible_texts = [w.text() for w in workspace.findChildren(QLabel) if w.isVisible()]
+    assert not any("Cedar Valley" in t or "68°" in t or "Partly cloudy" in t for t in visible_texts)
+
+
+def test_direct_load_place_also_clears_old_data_and_error_state(app, tmp_path):
+    state = make_sample_state(tmp_path)
+    workspace = make_workspace(app, state)
+    state._run = lambda fn, on_done, on_error=None: None  # type: ignore[method-assign]
+    state.load_place(PLACES[1])
+    flush(app)
+    assert workspace.findChild(QLabel, "currentTemp") is None
+    assert "Loading Seattle, WA" in workspace.findChild(QLabel, "emptyStateTitle").text()
+
+    # An error state shows the failure and a labeled sample option, never data.
+    state.weather_loading = False
+    state.weather_error = "Forecast unavailable: HTTP 503 from api.weather.gov"
+    state.snapshotChanged.emit()
+    flush(app)
+    assert workspace.mode_pill.text() == "ERROR"
+    title = workspace.findChild(QLabel, "emptyStateTitle").text()
+    detail = workspace.findChild(QLabel, "emptyStateDetail").text()
+    assert "Could not load Seattle, WA" in title
+    assert "HTTP 503" in detail
+    buttons = [b.text() for b in workspace.findChildren(QPushButton)]
+    assert any("Open sample: Cedar Valley" in text for text in buttons)
+    assert workspace.findChild(QLabel, "currentTemp") is None
+
+
+# ---------------------------------------------------------------------------
+# Official alert states
+# ---------------------------------------------------------------------------
+def test_alert_states_unavailable_none_and_geometry_less_active(app, tmp_path):
+    state = make_sample_state(tmp_path)
+    workspace = make_workspace(app, state)
+    now = utcnow()
+
+    # --- feed unavailable: never "no active alerts" ---
+    state.alerts = AlertFeed(
+        state="unavailable",
+        alerts=[],
+        fetched_at=now,
+        detail="HTTP 503 from api.weather.gov/alerts/active. This is not an all-clear; MIST cannot confirm whether alerts are in effect.",
+        url="https://api.weather.gov/alerts/active?point=35.0000,-97.0000",
+    )
+    state.alertsChanged.emit()
+    flush(app)
+    card = workspace.findChild(QFrame, "alertCard")
+    assert card.property("alertState") == "unavailable"
+    title = workspace.findChild(QLabel, "alertTitle").text()
+    detail = workspace.findChild(QLabel, "alertDetail").text()
+    combined = f"{title} {detail}".lower()
+    assert "unavailable" in title.lower()
+    assert "not an all-clear" in combined
+    assert "no active alerts returned" not in combined
+    assert "weather.gov" in combined
+
+    # --- successful empty feed: explicit as-of time, no unsafe "all clear" wording ---
+    feed_none = build_alert_feed(
+        [], fetched_at=now, now=now, mode="live",
+        url="https://api.weather.gov/alerts/active?point=35.0000,-97.0000",
+        coverage="Test point",
+    )
+    state.alerts = feed_none
+    state.alertsChanged.emit()
+    flush(app)
+    card = workspace.findChild(QFrame, "alertCard")
+    assert card.property("alertState") == "none"
+    title = workspace.findChild(QLabel, "alertTitle").text()
+    detail = workspace.findChild(QLabel, "alertDetail").text()
+    combined = f"{title} {detail}".lower()
+    assert "no active alerts returned" in combined
+    assert "as of" in combined
+    assert "unavailable" not in combined
+    assert "not an all-clear" not in combined
+    assert "does not replace official warning channels" in combined
+
+    # --- active update with no geometry: full official text is still shown ---
+    alert = OfficialAlert(
+        id="urn:oid:test-alert-2",
+        event="Tornado Warning",
+        status="Actual",
+        message_type="Update",
+        severity="Extreme",
+        certainty="Observed",
+        urgency="Immediate",
+        headline="Tornado Warning for Cleveland County",
+        description="A confirmed large and extremely dangerous tornado was located near Moore.",
+        instruction="TAKE COVER NOW. Move to an interior room on the lowest floor of a sturdy building.",
+        sender_name="NWS Norman OK",
+        area_desc="Cleveland County, OK",
+        issued=now - timedelta(minutes=5),
+        effective=now - timedelta(minutes=5),
+        expires=now + timedelta(minutes=25),
+        references=[{"identifier": "urn:oid:test-alert-1"}],
+        geometry=None,
+        source_id="urn:oid:test-alert-2",
+        url="https://api.weather.gov/alerts/urn:oid:test-alert-2",
+        lifecycle="updated",
+    )
+    state.alerts = AlertFeed(
+        state="active",
+        alerts=[alert],
+        fetched_at=now,
+        valid_at=now,
+        detail="1 active official alert(s) returned for this location.",
+        url="https://api.weather.gov/alerts/active?point=35.0000,-97.0000",
+    )
+    state.alertsChanged.emit()
+    flush(app)
+    card = workspace.findChild(QFrame, "alertCard")
+    assert card.property("alertState") == "active"
+    assert "Tornado Warning" in workspace.findChild(QLabel, "alertTitle").text()
+    labels = [w.text() for w in workspace.findChildren(QLabel)]
+    joined = "\n".join(labels)
+    assert "NWS Norman OK" in joined and "Cleveland County, OK" in joined
+    assert "TAKE COVER NOW. Move to an interior room on the lowest floor of a sturdy building." in joined
+    assert "Update" in joined and "reference to an earlier alert" in joined
+    assert "Expires" in joined
+    assert "ORIGINAL INSTRUCTION FROM THE ISSUING AUTHORITY" in joined
+    action_buttons = [b.text() for b in workspace.findChildren(QPushButton) if b.objectName() != "hourlyRow"]
+    assert any("Open official alert source" in text for text in action_buttons)
+
+
+# ---------------------------------------------------------------------------
+# Observation / forecast failures and missing values
+# ---------------------------------------------------------------------------
+def test_observation_unavailable_and_missing_metrics_are_not_zero(app, tmp_path):
+    state = make_sample_state(tmp_path)
+    workspace = make_workspace(app, state)
+    now = utcnow()
+
+    # Observation feed failed: no temperature, no metric zeros, honest detail.
+    state.snapshot.current = None
+    state.snapshot.observation_status = FeedStatus(
+        state="unavailable", fetched_at=now,
+        detail="KDEN: HTTP 503 from api.weather.gov/stations/KDEN/observations/latest.",
+    )
+    state.snapshotChanged.emit()
+    flush(app)
+    assert workspace.findChild(QLabel, "currentTemp").text() == "—"
+    assert "Observation unavailable" in workspace.findChild(QLabel, "currentCondition").text()
+    note = workspace.findChild(QLabel, "observationUnavailable").text()
+    assert "KDEN" in note and "HTTP 503" in note
+    assert workspace.findChildren(QLabel, "metricValue") == []
+    assert workspace.findChild(QLabel, "stationLine") is None
+
+    # Partly missing observation: present values display, missing ones are em dashes.
+    obs = Observation(
+        station_id="KTST",
+        station_name="Test Station",
+        timestamp=now - timedelta(minutes=8),
+        text_description="Clear",
+        temperature_f=50.0,
+        wind_speed_mph=None,
+        wind_gust_mph=None,
+        dewpoint_f=None,
+        humidity_percent=None,
+        pressure_inhg=None,
+        visibility_mi=None,
+        feels_like_f=None,
+        feels_like_basis="",
+        source_id="test:obs",
+    )
+    state.snapshot.current = obs
+    state.snapshot.observation_status = FeedStatus(
+        state="stale", fetched_at=now, valid_at=obs.timestamp,
+        detail="KTST observation from cache (stale).",
+    )
+    state.snapshotChanged.emit()
+    flush(app)
+    assert workspace.findChild(QLabel, "currentTemp").text() == "50°"
+    metrics = {w.property("metric"): w.text() for w in workspace.findChildren(QLabel, "metricValue")}
+    assert metrics["wind"] == "—"
+    assert metrics["humidity"] == "—"
+    assert metrics["pressure"] == "—"
+    assert metrics["visibility"] == "—"
+    assert metrics["dew_point"] == "—"
+    assert "feels_like" not in metrics  # omitted unless provided/derived
+    assert "gusts" not in metrics
+    assert all("0 mph" not in value and "0%" not in value for value in metrics.values())
+    assert "cached, stale" in workspace.findChild(QLabel, "observationLine").text().lower()
+    assert workspace.findChild(Pill, "freshnessPill_observation").text() == "STALE · CACHED"
+
+
+def test_forecast_unavailable_keeps_alerts_visible_and_explains_no_shift(app, tmp_path):
+    state = make_sample_state(tmp_path)
+    now = utcnow()
+    # Make an active alert so we can prove it survives a forecast outage.
+    alert = OfficialAlert(
+        id="urn:test-flood", event="Flash Flood Warning", status="Actual", message_type="Alert",
+        severity="Severe", certainty="Likely", urgency="Immediate",
+        headline="Flash Flood Warning", description="Heavy rain.", instruction="Move to higher ground.",
+        sender_name="NWS Test Office", area_desc="Test County", issued=now - timedelta(minutes=2),
+        expires=now + timedelta(hours=1), geometry=None, source_id="urn:test-flood",
+        url="https://api.weather.gov/alerts/urn:test-flood",
+    )
+    state.alerts = AlertFeed(
+        state="active", alerts=[alert], fetched_at=now, valid_at=now,
+        detail="1 active official alert(s) returned for this location.",
+        url="https://api.weather.gov/alerts/active?point=35.0000,-97.0000",
+    )
+    state.snapshot.hourly = []
+    state.snapshot.forecast_status = FeedStatus(
+        state="unavailable", fetched_at=now, detail="Hourly forecast unavailable: HTTP 503."
+    )
+    workspace = make_workspace(app, state)
+
+    assert workspace.mode_pill.text() != "LIVE"  # state.mode_label is checked below
+    card = workspace.findChild(QFrame, "alertCard")
+    assert card.property("alertState") == "active"
+    assert "Flash Flood Warning" in workspace.findChild(QLabel, "alertTitle").text()
+    assert "Move to higher ground." in "\n".join(w.text() for w in workspace.findChildren(QLabel))
+    assert "Forecast unavailable" in workspace.findChild(QLabel, "nextShiftText").text()
+    assert "Hourly forecast unavailable" in workspace.findChild(QLabel, "hourlyUnavailable").text()
+    assert hourly_rows(workspace) == []
+    assert workspace.findChild(Pill, "freshnessPill_forecast").text() == "UNAVAILABLE"
+
+
+# ---------------------------------------------------------------------------
+# Next-shift rule tests
+# ---------------------------------------------------------------------------
+def test_compute_next_shift_rain_missing_wind_and_none():
+    now = datetime(2026, 6, 18, 18, 0, tzinfo=timezone.utc)  # 12:00 PM in Denver
+
+    # Rain rises from 12% at 2 PM to 35% at 3 PM. The later 4 PM rise is ignored.
+    periods = [
+        local_hour_period(18, 12, pop=5, wind=6),
+        local_hour_period(18, 13, pop=10, wind=7),
+        local_hour_period(18, 14, pop=12, wind=8),
+        local_hour_period(18, 15, pop=35, wind=9),
+        local_hour_period(18, 16, pop=60, wind=22),
+    ]
+    assert compute_next_shift(periods, "America/Denver", now) == (
+        "Rain chance rises from 12% at 2 PM to 35% at 3 PM"
+    )
+
+    # A missing hour is skipped and named; it is never treated as 0%.
+    periods = [
+        local_hour_period(18, 12, pop=10, wind=6),
+        local_hour_period(18, 13, pop=None, wind=6),
+        local_hour_period(18, 14, pop=45, wind=6),
+    ]
+    assert compute_next_shift(periods, "America/Denver", now) == (
+        "Rain chance rises from 10% at 12 PM to 45% at 2 PM (1 PM missing)"
+    )
+
+    # Wind/gust rise alone.
+    periods = [
+        local_hour_period(18, 12, pop=5, wind=6),
+        local_hour_period(18, 13, pop=5, wind=7),
+        local_hour_period(18, 14, pop=5, wind=8, gust=18),
+    ]
+    assert compute_next_shift(periods, "America/Denver", now) == (
+        "Wind or gust increases from 7 mph at 1 PM to 18 mph at 2 PM"
+    )
+
+    # No qualifying rise, and no upcoming periods at all.
+    flat = [local_hour_period(18, h, pop=10, wind=5) for h in (12, 13, 14)]
+    assert compute_next_shift(flat, "America/Denver", now) is None
+    assert compute_next_shift([], "America/Denver", now) is None
+    past = [local_hour_period(17, 12, pop=10, wind=5)]
+    assert compute_next_shift(past, "America/Denver", now) is None

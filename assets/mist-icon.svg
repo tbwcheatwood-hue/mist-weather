@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#12263b"/>
+      <stop offset="1" stop-color="#07111d"/>
+    </linearGradient>
+    <linearGradient id="sweep" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0" stop-color="#ffc65a" stop-opacity="0.95"/>
+      <stop offset="1" stop-color="#ffc65a" stop-opacity="0.15"/>
+    </linearGradient>
+    <linearGradient id="cloud" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#b9cde0"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="url(#bg)" stroke="#243b54" stroke-width="4"/>
+  <g fill="none" stroke="#ffc65a" stroke-opacity="0.42" stroke-width="3">
+    <circle cx="132" cy="138" r="38"/>
+    <circle cx="132" cy="138" r="70"/>
+    <circle cx="132" cy="138" r="102"/>
+  </g>
+  <path d="M132 138 L 132 36 A 102 102 0 0 1 222 94 Z" fill="url(#sweep)"/>
+  <path d="M132 138 L 132 66" stroke="#ffc65a" stroke-width="6" stroke-linecap="round"/>
+  <path d="M132 138 L 196 98" stroke="#ffe3a8" stroke-width="6" stroke-linecap="round"/>
+  <g fill="url(#cloud)">
+    <circle cx="86" cy="156" r="32"/>
+    <circle cx="124" cy="136" r="42"/>
+    <circle cx="166" cy="152" r="36"/>
+    <circle cx="192" cy="170" r="24"/>
+    <rect x="58" y="160" width="160" height="40" rx="20"/>
+  </g>
+  <g fill="#07111d" opacity="0.22">
+    <circle cx="104" cy="170" r="20"/>
+    <circle cx="148" cy="174" r="24"/>
+    <circle cx="184" cy="180" r="16"/>
+  </g>
+  <circle cx="132" cy="138" r="9" fill="#ffc65a" stroke="#07111d" stroke-width="4"/>
+  <path d="M58 214 H 198" stroke="#ffc65a" stroke-width="4" stroke-linecap="round" opacity="0.8"/>
+</svg>

@@ -1,0 +1,58 @@
+{
+  "tool": "tools/profile_storm.py",
+  "timestamp_utc": "2026-12-19T06:09:00Z",
+  "frame_id": "KTLX-20130520-202058",
+  "event": "Moore, Oklahoma tornado \u2014 20 May 2013",
+  "resolution": "1920x989",
+  "logical_size": [
+    1920,
+    989
+  ],
+  "device_pixel_ratio": 1.0,
+  "qt_platform": "xcb",
+  "gl": {
+    "adapter": "NVIDIA GeForce RTX 3050/PCIe/SSE2",
+    "vendor": "NVIDIA Corporation",
+    "renderer": "NVIDIA GeForce RTX 3050/PCIe/SSE2",
+    "version": "3.3.0 NVIDIA 595.112.07",
+    "max_texture_size": 32768,
+    "max_3d_texture_size": 16384,
+    "is_gpu": true,
+    "fallback": false,
+    "qt_platform": "xcb"
+  },
+  "time_to_first_frame_ms": {
+    "widget_measured_from_set_volume": 17.729,
+    "wall_measured_by_profiler": 28.888
+  },
+  "paint_time_ms": {
+    "min": 0.496,
+    "median": 0.674,
+    "p95": 1.11,
+    "max": 1.171,
+    "mean": 0.766
+  },
+  "wall_interval_ms": {
+    "min": 1.8,
+    "median": 16.316,
+    "p95": 51.524,
+    "max": 194.685,
+    "mean": 20.799
+  },
+  "frames_rendered": 35,
+  "steady_frames_measured": 30,
+  "peak_vram_mb": null,
+  "vram_samples_mb": [],
+  "vram_note": "nvidia-smi does not attribute memory to this graphics process",
+  "pack_bytes": 1317792,
+  "pack_disk_bytes": 1341026,
+  "loaded_frame_cache_bytes": 3985344,
+  "packed_texture_source_bytes": 1054944,
+  "notes": [
+    "paint_time_ms is CPU time spent inside paintGL including texture upload and the QPainter overlay; GPU completion is asynchronous.",
+    "wall_interval_ms includes the event-loop wait (1 ms poll) and repaint scheduling, so it is not a pure frame rate.",
+    "VRAM is only reported when nvidia-smi lists this process; otherwise it is explicitly null.",
+    "This run used the adapter above, not an RTX 5060 Ti, and resolution is not 4K unless requested."
+  ],
+  "failures": []
+}

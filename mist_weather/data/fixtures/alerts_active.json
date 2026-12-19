@@ -1,0 +1,35 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "id": "https://api.weather.gov/alerts/urn:oid:2.49.0.1.840.0.fixture-active-001",
+      "type": "Feature",
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[-97.62, 35.25], [-97.39, 35.25], [-97.39, 35.48], [-97.62, 35.48], [-97.62, 35.25]]]
+      },
+      "properties": {
+        "id": "https://api.weather.gov/alerts/urn:oid:2.49.0.1.840.0.fixture-active-001",
+        "areaDesc": "Cleveland, OK; McClain, OK",
+        "sent": "2026-06-18T19:45:00-05:00",
+        "effective": "2026-06-18T19:45:00-05:00",
+        "onset": "2026-06-18T19:45:00-05:00",
+        "expires": "2026-06-18T23:00:00-05:00",
+        "ends": null,
+        "status": "Actual",
+        "messageType": "Alert",
+        "category": "Met",
+        "severity": "Extreme",
+        "certainty": "Observed",
+        "urgency": "Immediate",
+        "event": "Tornado Warning",
+        "senderName": "NWS Norman OK",
+        "headline": "Tornado Warning for Cleveland and McClain Counties until 11:00 PM CDT",
+        "description": "At 7:45 PM CDT, a confirmed large and extremely dangerous tornado was located near Newcastle, moving northeast at 25 mph.",
+        "instruction": "TAKE COVER NOW! Move to a basement or an interior room on the lowest floor of a sturdy building. Avoid windows.",
+        "response": "Shelter",
+        "references": []
+      }
+    }
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "files": {
+    "frame_KTLX-20130520-201229.npz": {
+      "bytes": 312067,
+      "sha256": "d82ea0ea7232ef5f2dc2eefbf5e8735a35721831d85294d9a7ddca5b3937429c"
+    },
+    "frame_KTLX-20130520-202058.npz": {
+      "bytes": 336181,
+      "sha256": "43114e1cb5a9d4f23bce794c76c598e93c69e8740cb2652719e4832de8d6aae3"
+    },
+    "frame_KTLX-20130520-202928.npz": {
+      "bytes": 340198,
+      "sha256": "8187772e23daf23c8f34038af0590e2debda750ff5d1336dff4fd98af2ec71c0"
+    },
+    "frame_KTLX-20130520-203800.npz": {
+      "bytes": 329346,
+      "sha256": "26efdcd97767fdaf4dbe6363d5557b18234ae7763a769f3eaaeef165ed2f2d31"
+    },
+    "manifest.json": {
+      "bytes": 22467,
+      "sha256": "63dc3010557dd5d777f2faa195c824fcd9d08a7654ee8642ee9415603e5f2c32"
+    }
+  }
+}

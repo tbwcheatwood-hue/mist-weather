@@ -1,0 +1,796 @@
+{
+  "pack_version": 1,
+  "name": "KTLX 20 May 2013 Moore tornado compact reflectivity pack",
+  "event": {
+    "id": "KTLX-20130520-moore",
+    "title": "Moore, Oklahoma tornado \u2014 20 May 2013",
+    "station": "KTLX",
+    "station_name": "Oklahoma City / Twin Lakes, OK (KTLX)",
+    "time_range_utc": [
+      "2013-05-20T20:12:29Z",
+      "2013-05-20T20:38:00Z"
+    ],
+    "product": "NEXRAD Level II super-resolution reflectivity (V06, dual-pol volume)"
+  },
+  "attribution": "NOAA National Centers for Environmental Information (NCEI) and NOAA National Weather Service. NEXRAD Level II data are U.S. Government works in the public domain. This compact research pack redistributes derived reflectivity grids, not raw archive files, and is not an official warning product.",
+  "source": {
+    "provider": "NOAA NEXRAD Level II archive via Unidata public S3 mirror",
+    "bucket": "https://unidata-nexrad-level2.s3.amazonaws.com",
+    "prefix": "2013/05/20/KTLX",
+    "decoder": "MetPy 1.7.1 Level2File (tested decoder); grids built by tools/build_storm_pack.py",
+    "processing": "Each radial REF gate is placed on the nearest 0.5 km east/north/0.5 km height voxel using the 4/3-Earth beam-height model; nearest gate wins. Face-adjacent gaps with at least two measured neighbours are filled with their mean and marked estimated-by-gridding. All other empty voxels stay missing and are marked outside coverage.",
+    "coordinate_frame": "Grid x = east km, y = north km relative to KTLX; stored as regular lat/lon/height. Horizontal spacing 0.5 km; vertical spacing 0.5 km. Height datum: km above mean sea level, using KTLX site elevation 369 m and standard 4/3-Earth refraction. No terrain blocking is modelled.",
+    "beam_assumptions": "Standard refraction (4/3 Earth radius); no partial beam blockage correction; no attenuation correction.",
+    "interpolation": "Gate splat: nearest gate per voxel. No interpolation across missing slots. Slice rendering may interpolate visuals; inspector reports nearest voxel quality.",
+    "reflectivity_units": "dBZ",
+    "data_rights": "U.S. Government work (public domain); attribution requested.",
+    "excluded_products": "Radial velocity is not included in v1."
+  },
+  "radar": {
+    "station": "KTLX",
+    "lat": 35.333057,
+    "lon": -97.277481,
+    "elevation_m": 369.0,
+    "vcp": 12,
+    "site_name": "Oklahoma City / Twin Lakes, OK (KTLX)"
+  },
+  "grid": {
+    "lat_min": 35.12,
+    "lat_max": 35.56,
+    "lon_min": -97.68,
+    "lon_max": -97.28,
+    "z_min_km": 0.5,
+    "z_max_km": 18.0,
+    "dx_km": 0.5,
+    "dy_km": 0.5,
+    "dz_km": 0.5,
+    "nx": 74,
+    "ny": 99,
+    "nz": 36
+  },
+  "quality_codes": {
+    "0": "outside coverage",
+    "1": "measured at radar gate",
+    "2": "estimated by gridding"
+  },
+  "sequence": [
+    "KTLX-20130520-201229",
+    "KTLX-20130520-201643",
+    "KTLX-20130520-202058",
+    "KTLX-20130520-202928",
+    "KTLX-20130520-203800"
+  ],
+  "frames": [
+    {
+      "frame_id": "KTLX-20130520-201229",
+      "time": "2013-05-20T20:12:29.757000Z",
+      "label": "20:12:29 UTC",
+      "missing": false,
+      "source_id": "KTLX20130520_201229_V06",
+      "source_key": "KTLX20130520_201229_V06.gz",
+      "file": "frame_KTLX-20130520-201229.npz",
+      "volume_id": "KTLX20130520_201229_V06",
+      "sweeps": [
+        {
+          "index": 0,
+          "elevation_deg": 0.6757,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 459.88
+        },
+        {
+          "index": 1,
+          "elevation_deg": 0.5273,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 299.88
+        },
+        {
+          "index": 2,
+          "elevation_deg": 0.8597,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 459.88
+        },
+        {
+          "index": 3,
+          "elevation_deg": 0.9229,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 299.88
+        },
+        {
+          "index": 4,
+          "elevation_deg": 1.225,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 431.88
+        },
+        {
+          "index": 5,
+          "elevation_deg": 1.3623,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 299.88
+        },
+        {
+          "index": 6,
+          "elevation_deg": 2.0215,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 385.88
+        },
+        {
+          "index": 7,
+          "elevation_deg": 2.3181,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 335.88
+        },
+        {
+          "index": 8,
+          "elevation_deg": 2.9443,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 291.88
+        },
+        {
+          "index": 9,
+          "elevation_deg": 3.9523,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 247.88
+        },
+        {
+          "index": 10,
+          "elevation_deg": 5.1169,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 206.88
+        },
+        {
+          "index": 11,
+          "elevation_deg": 6.4105,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 171.88
+        },
+        {
+          "index": 12,
+          "elevation_deg": 8.0612,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 136.88
+        },
+        {
+          "index": 13,
+          "elevation_deg": 9.9948,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 115.88
+        },
+        {
+          "index": 14,
+          "elevation_deg": 12.42,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 93.88
+        },
+        {
+          "index": 15,
+          "elevation_deg": 15.5978,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 75.88
+        },
+        {
+          "index": 16,
+          "elevation_deg": 19.3716,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 61.88
+        }
+      ],
+      "counts": {
+        "gates_considered": 440679,
+        "measured_voxels": 61410,
+        "gridded_voxels": 19568,
+        "empty_voxels": 182758,
+        "max_dbz": 68.5
+      },
+      "sha256": "e1160f973262663dcb04d70e8fcdfffa2be978327eba87af9972e833c505f100",
+      "bytes": 312067,
+      "shape": [
+        36,
+        99,
+        74
+      ]
+    },
+    {
+      "frame_id": "KTLX-20130520-201643",
+      "time": "2013-05-20T20:16:43Z",
+      "label": "20:16:43 UTC",
+      "missing": true,
+      "source_id": "KTLX20130520_201643_V06",
+      "source_key": "KTLX20130520_201643_V06.gz",
+      "reason": "KTLX20130520_201643_V06 exists in the upstream archive but is not bundled in this compact four-scan pack. No observation is displayed for this slot; MIST does not fill it."
+    },
+    {
+      "frame_id": "KTLX-20130520-202058",
+      "time": "2013-05-20T20:20:58.319000Z",
+      "label": "20:20:58 UTC",
+      "missing": false,
+      "source_id": "KTLX20130520_202058_V06",
+      "source_key": "KTLX20130520_202058_V06.gz",
+      "file": "frame_KTLX-20130520-202058.npz",
+      "volume_id": "KTLX20130520_202058_V06",
+      "sweeps": [
+        {
+          "index": 0,
+          "elevation_deg": 0.6042,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 459.88
+        },
+        {
+          "index": 1,
+          "elevation_deg": 0.5273,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 299.88
+        },
+        {
+          "index": 2,
+          "elevation_deg": 0.8377,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 459.88
+        },
+        {
+          "index": 3,
+          "elevation_deg": 0.9229,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 299.88
+        },
+        {
+          "index": 4,
+          "elevation_deg": 1.225,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 431.88
+        },
+        {
+          "index": 5,
+          "elevation_deg": 1.3623,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 299.88
+        },
+        {
+          "index": 6,
+          "elevation_deg": 2.0325,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 385.88
+        },
+        {
+          "index": 7,
+          "elevation_deg": 2.3373,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 335.88
+        },
+        {
+          "index": 8,
+          "elevation_deg": 3.0322,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 291.88
+        },
+        {
+          "index": 9,
+          "elevation_deg": 3.9249,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 247.88
+        },
+        {
+          "index": 10,
+          "elevation_deg": 5.0125,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 206.88
+        },
+        {
+          "index": 11,
+          "elevation_deg": 6.3803,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 171.88
+        },
+        {
+          "index": 12,
+          "elevation_deg": 8.1436,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 136.88
+        },
+        {
+          "index": 13,
+          "elevation_deg": 10.0085,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 115.88
+        },
+        {
+          "index": 14,
+          "elevation_deg": 12.4585,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 93.88
+        },
+        {
+          "index": 15,
+          "elevation_deg": 15.4633,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 75.88
+        },
+        {
+          "index": 16,
+          "elevation_deg": 19.4485,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 61.88
+        }
+      ],
+      "counts": {
+        "gates_considered": 453588,
+        "measured_voxels": 67660,
+        "gridded_voxels": 22145,
+        "empty_voxels": 173931,
+        "max_dbz": 68.5
+      },
+      "sha256": "ac6b720362451c0998c41257691d4921c72a8d833237a4fbca29b95581edddd3",
+      "bytes": 336181,
+      "shape": [
+        36,
+        99,
+        74
+      ]
+    },
+    {
+      "frame_id": "KTLX-20130520-202928",
+      "time": "2013-05-20T20:29:28.918000Z",
+      "label": "20:29:28 UTC",
+      "missing": false,
+      "source_id": "KTLX20130520_202928_V06",
+      "source_key": "KTLX20130520_202928_V06.gz",
+      "file": "frame_KTLX-20130520-202928.npz",
+      "volume_id": "KTLX20130520_202928_V06",
+      "sweeps": [
+        {
+          "index": 0,
+          "elevation_deg": 0.6097,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 459.88
+        },
+        {
+          "index": 1,
+          "elevation_deg": 0.5273,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 299.88
+        },
+        {
+          "index": 2,
+          "elevation_deg": 0.8844,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 459.88
+        },
+        {
+          "index": 3,
+          "elevation_deg": 0.9229,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 299.88
+        },
+        {
+          "index": 4,
+          "elevation_deg": 1.214,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 431.88
+        },
+        {
+          "index": 5,
+          "elevation_deg": 1.3623,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 299.88
+        },
+        {
+          "index": 6,
+          "elevation_deg": 1.9418,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 385.88
+        },
+        {
+          "index": 7,
+          "elevation_deg": 2.4088,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 335.88
+        },
+        {
+          "index": 8,
+          "elevation_deg": 3.024,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 291.88
+        },
+        {
+          "index": 9,
+          "elevation_deg": 3.8809,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 247.88
+        },
+        {
+          "index": 10,
+          "elevation_deg": 4.9823,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 206.88
+        },
+        {
+          "index": 11,
+          "elevation_deg": 6.3474,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 171.88
+        },
+        {
+          "index": 12,
+          "elevation_deg": 8.1876,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 136.88
+        },
+        {
+          "index": 13,
+          "elevation_deg": 10.0662,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 115.88
+        },
+        {
+          "index": 14,
+          "elevation_deg": 12.4255,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 93.88
+        },
+        {
+          "index": 15,
+          "elevation_deg": 15.7928,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 75.88
+        },
+        {
+          "index": 16,
+          "elevation_deg": 19.4101,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 61.88
+        }
+      ],
+      "counts": {
+        "gates_considered": 466263,
+        "measured_voxels": 70920,
+        "gridded_voxels": 23437,
+        "empty_voxels": 169379,
+        "max_dbz": 70.5
+      },
+      "sha256": "fce2553cc9caf7c048e09d7e082c100d7bbcae6516acff8e3cb1cf493327b9a8",
+      "bytes": 340198,
+      "shape": [
+        36,
+        99,
+        74
+      ]
+    },
+    {
+      "frame_id": "KTLX-20130520-203800",
+      "time": "2013-05-20T20:38:00.553000Z",
+      "label": "20:38:00 UTC",
+      "missing": false,
+      "source_id": "KTLX20130520_203800_V06",
+      "source_key": "KTLX20130520_203800_V06.gz",
+      "file": "frame_KTLX-20130520-203800.npz",
+      "volume_id": "KTLX20130520_203800_V06",
+      "sweeps": [
+        {
+          "index": 0,
+          "elevation_deg": 0.6015,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 459.88
+        },
+        {
+          "index": 1,
+          "elevation_deg": 0.5273,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 299.88
+        },
+        {
+          "index": 2,
+          "elevation_deg": 0.8926,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 459.88
+        },
+        {
+          "index": 3,
+          "elevation_deg": 0.9229,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 299.88
+        },
+        {
+          "index": 4,
+          "elevation_deg": 1.2469,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 431.88
+        },
+        {
+          "index": 5,
+          "elevation_deg": 1.3623,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 299.88
+        },
+        {
+          "index": 6,
+          "elevation_deg": 2.0023,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 385.88
+        },
+        {
+          "index": 7,
+          "elevation_deg": 2.417,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 335.88
+        },
+        {
+          "index": 8,
+          "elevation_deg": 3.0569,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 291.88
+        },
+        {
+          "index": 9,
+          "elevation_deg": 3.8809,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 247.88
+        },
+        {
+          "index": 10,
+          "elevation_deg": 5.0345,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 206.88
+        },
+        {
+          "index": 11,
+          "elevation_deg": 6.2979,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 171.88
+        },
+        {
+          "index": 12,
+          "elevation_deg": 8.2178,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 136.88
+        },
+        {
+          "index": 13,
+          "elevation_deg": 9.9701,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 115.88
+        },
+        {
+          "index": 14,
+          "elevation_deg": 12.4695,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 93.88
+        },
+        {
+          "index": 15,
+          "elevation_deg": 15.6088,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 75.88
+        },
+        {
+          "index": 16,
+          "elevation_deg": 19.6985,
+          "gate_width_km": 0.25,
+          "first_gate_km": 2.125,
+          "max_range_km": 61.88
+        }
+      ],
+      "counts": {
+        "gates_considered": 462066,
+        "measured_voxels": 67740,
+        "gridded_voxels": 21354,
+        "empty_voxels": 174642,
+        "max_dbz": 68.0
+      },
+      "sha256": "997bc88e7beeb486aa03a7204779c2a7b01d0cc53711ed8cf4a1bae973212412",
+      "bytes": 329346,
+      "shape": [
+        36,
+        99,
+        74
+      ]
+    }
+  ],
+  "source_objects": [
+    {
+      "key": "KTLX20130520_201229_V06.gz",
+      "url": "https://unidata-nexrad-level2.s3.amazonaws.com/2013/05/20/KTLX/KTLX20130520_201229_V06.gz",
+      "bytes": 9293467,
+      "sha256": "e1160f973262663dcb04d70e8fcdfffa2be978327eba87af9972e833c505f100",
+      "included": true
+    },
+    {
+      "key": "KTLX20130520_201643_V06.gz",
+      "url": "https://unidata-nexrad-level2.s3.amazonaws.com/2013/05/20/KTLX/KTLX20130520_201643_V06.gz",
+      "bytes": 9548976,
+      "sha256": "772e01b154a5c966982a6d0aa2fc78bc64f08a9b77165b74dc02d7aa5aa69275",
+      "included": false
+    },
+    {
+      "key": "KTLX20130520_202058_V06.gz",
+      "url": "https://unidata-nexrad-level2.s3.amazonaws.com/2013/05/20/KTLX/KTLX20130520_202058_V06.gz",
+      "bytes": 9765153,
+      "sha256": "ac6b720362451c0998c41257691d4921c72a8d833237a4fbca29b95581edddd3",
+      "included": true
+    },
+    {
+      "key": "KTLX20130520_202928_V06.gz",
+      "url": "https://unidata-nexrad-level2.s3.amazonaws.com/2013/05/20/KTLX/KTLX20130520_202928_V06.gz",
+      "bytes": 10055492,
+      "sha256": "fce2553cc9caf7c048e09d7e082c100d7bbcae6516acff8e3cb1cf493327b9a8",
+      "included": true
+    },
+    {
+      "key": "KTLX20130520_203800_V06.gz",
+      "url": "https://unidata-nexrad-level2.s3.amazonaws.com/2013/05/20/KTLX/KTLX20130520_203800_V06.gz",
+      "bytes": 10439288,
+      "sha256": "997bc88e7beeb486aa03a7204779c2a7b01d0cc53711ed8cf4a1bae973212412",
+      "included": true
+    }
+  ],
+  "reference_samples": [
+    {
+      "frame_id": "KTLX-20130520-201229",
+      "lat": 35.366939,
+      "lon": -97.389589,
+      "z_km": 2.5,
+      "grid_dbz": 52.5,
+      "reference_dbz": 50.5,
+      "reference": {
+        "dbz": 50.5,
+        "gate_azimuth_deg": 290.495,
+        "gate_range_km": 10.875,
+        "sweep_index": 14,
+        "elevation_deg": 12.42,
+        "beam_height_km": 2.7146,
+        "distance_km": 0.2177
+      }
+    },
+    {
+      "frame_id": "KTLX-20130520-201229",
+      "lat": 35.55551,
+      "lon": -97.460822,
+      "z_km": 0.5,
+      "grid_dbz": 45.0,
+      "reference_dbz": 45.5,
+      "reference": {
+        "dbz": 45.5,
+        "gate_azimuth_deg": 326.2527,
+        "gate_range_km": 29.875,
+        "sweep_index": 1,
+        "elevation_deg": 0.5273,
+        "beam_height_km": 0.6965,
+        "distance_km": 0.2179
+      }
+    },
+    {
+      "frame_id": "KTLX-20130520-201229",
+      "lat": 35.515102,
+      "lon": -97.345753,
+      "z_km": 0.5,
+      "grid_dbz": 37.0,
+      "reference_dbz": 34.5,
+      "reference": {
+        "dbz": 34.5,
+        "gate_azimuth_deg": 342.7597,
+        "gate_range_km": 21.125,
+        "sweep_index": 1,
+        "elevation_deg": 0.5273,
+        "beam_height_km": 0.5897,
+        "distance_km": 0.1405
+      }
+    },
+    {
+      "frame_id": "KTLX-20130520-201229",
+      "lat": 35.34,
+      "lon": -97.373151,
+      "z_km": 3.0,
+      "grid_dbz": 46.0,
+      "reference_dbz": 36.5,
+      "reference": {
+        "dbz": 36.5,
+        "gate_azimuth_deg": 275.5124,
+        "gate_range_km": 8.625,
+        "sweep_index": 16,
+        "elevation_deg": 19.3716,
+        "beam_height_km": 3.2338,
+        "distance_km": 0.2615
+      }
+    },
+    {
+      "frame_id": "KTLX-20130520-201229",
+      "lat": 35.357959,
+      "lon": -97.630685,
+      "z_km": 9.0,
+      "grid_dbz": 39.0,
+      "reference_dbz": 39.5,
+      "reference": {
+        "dbz": 39.5,
+        "gate_azimuth_deg": 274.5016,
+        "gate_range_km": 32.125,
+        "sweep_index": 15,
+        "elevation_deg": 15.5978,
+        "beam_height_km": 9.0632,
+        "distance_km": 0.2634
+      }
+    },
+    {
+      "frame_id": "KTLX-20130520-201229",
+      "lat": 35.488163,
+      "lon": -97.493699,
+      "z_km": 1.5,
+      "grid_dbz": 38.5,
+      "reference_dbz": 38.5,
+      "reference": {
+        "dbz": 38.5,
+        "gate_azimuth_deg": 311.402,
+        "gate_range_km": 26.125,
+        "sweep_index": 7,
+        "elevation_deg": 2.3181,
+        "beam_height_km": 1.4658,
+        "distance_km": 0.0536
+      }
+    }
+  ],
+  "pack_bytes": 1317792
+}

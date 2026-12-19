@@ -1,0 +1,38 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "id": "https://api.weather.gov/alerts/urn:oid:2.49.0.1.840.0.fixture-update-002",
+      "type": "Feature",
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[-97.56, 35.28], [-97.34, 35.28], [-97.34, 35.44], [-97.56, 35.44], [-97.56, 35.28]]]
+      },
+      "properties": {
+        "id": "https://api.weather.gov/alerts/urn:oid:2.49.0.1.840.0.fixture-update-002",
+        "areaDesc": "Cleveland, OK",
+        "sent": "2026-06-18T20:05:00-05:00",
+        "effective": "2026-06-18T20:05:00-05:00",
+        "onset": "2026-06-18T20:05:00-05:00",
+        "expires": "2026-06-18T23:15:00-05:00",
+        "status": "Actual",
+        "messageType": "Update",
+        "severity": "Extreme",
+        "certainty": "Observed",
+        "urgency": "Immediate",
+        "event": "Tornado Warning",
+        "senderName": "NWS Norman OK",
+        "headline": "Tornado Warning update for Cleveland County until 11:15 PM CDT",
+        "description": "The tornado is now moving through Moore. This update replaces the earlier warning.",
+        "instruction": "TAKE COVER NOW! Move to a basement or an interior room on the lowest floor of a sturdy building.",
+        "references": [
+          {
+            "identifier": "urn:oid:2.49.0.1.840.0.fixture-active-001",
+            "sender": "NWS Norman OK",
+            "sent": "2026-06-18T19:45:00-05:00"
+          }
+        ]
+      }
+    }
+  ]
+}

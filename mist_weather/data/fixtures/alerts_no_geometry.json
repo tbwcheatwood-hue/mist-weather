@@ -1,0 +1,29 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "id": "https://api.weather.gov/alerts/urn:oid:2.49.0.1.840.0.fixture-nogeom-005",
+      "type": "Feature",
+      "geometry": null,
+      "properties": {
+        "id": "https://api.weather.gov/alerts/urn:oid:2.49.0.1.840.0.fixture-nogeom-005",
+        "areaDesc": "Cleveland County, OK",
+        "sent": "2026-06-18T20:00:00-05:00",
+        "effective": "2026-06-18T20:00:00-05:00",
+        "onset": "2026-06-18T20:00:00-05:00",
+        "expires": "2026-06-19T01:00:00-05:00",
+        "status": "Actual",
+        "messageType": "Alert",
+        "severity": "Moderate",
+        "certainty": "Likely",
+        "urgency": "Expected",
+        "event": "Flood Advisory",
+        "senderName": "NWS Norman OK",
+        "headline": "Flood Advisory for Cleveland County until 1:00 AM CDT",
+        "description": "Minor flooding is forecast in low-lying areas. No polygon was supplied with this alert.",
+        "instruction": "Turn around, don't drown. Do not drive into flooded roadways.",
+        "references": []
+      }
+    }
+  ]
+}

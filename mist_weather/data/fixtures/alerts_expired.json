@@ -1,0 +1,29 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "id": "https://api.weather.gov/alerts/urn:oid:2.49.0.1.840.0.fixture-expired-004",
+      "type": "Feature",
+      "geometry": null,
+      "properties": {
+        "id": "https://api.weather.gov/alerts/urn:oid:2.49.0.1.840.0.fixture-expired-004",
+        "areaDesc": "Cleveland, OK",
+        "sent": "2026-06-18T18:00:00-05:00",
+        "effective": "2026-06-18T18:00:00-05:00",
+        "onset": "2026-06-18T18:00:00-05:00",
+        "expires": "2026-06-18T19:00:00-05:00",
+        "status": "Actual",
+        "messageType": "Alert",
+        "severity": "Severe",
+        "certainty": "Observed",
+        "urgency": "Expected",
+        "event": "Severe Thunderstorm Warning",
+        "senderName": "NWS Norman OK",
+        "headline": "Severe Thunderstorm Warning expired at 7:00 PM CDT",
+        "description": "The severe thunderstorm warning has expired.",
+        "instruction": "",
+        "references": []
+      }
+    }
+  ]
+}

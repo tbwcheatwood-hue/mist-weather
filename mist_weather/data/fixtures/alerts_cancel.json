@@ -1,0 +1,35 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "id": "https://api.weather.gov/alerts/urn:oid:2.49.0.1.840.0.fixture-cancel-003",
+      "type": "Feature",
+      "geometry": null,
+      "properties": {
+        "id": "https://api.weather.gov/alerts/urn:oid:2.49.0.1.840.0.fixture-cancel-003",
+        "areaDesc": "Cleveland, OK",
+        "sent": "2026-06-18T20:10:00-05:00",
+        "effective": "2026-06-18T20:10:00-05:00",
+        "onset": "2026-06-18T20:10:00-05:00",
+        "expires": "2026-06-18T23:15:00-05:00",
+        "status": "Actual",
+        "messageType": "Cancel",
+        "severity": "Extreme",
+        "certainty": "Observed",
+        "urgency": "Immediate",
+        "event": "Tornado Warning",
+        "senderName": "NWS Norman OK",
+        "headline": "Tornado Warning cancelled for Cleveland County",
+        "description": "The tornado warning for Cleveland County is cancelled.",
+        "instruction": "The warning has been cancelled. Continue to monitor local official channels for updates.",
+        "references": [
+          {
+            "identifier": "urn:oid:2.49.0.1.840.0.fixture-update-002",
+            "sender": "NWS Norman OK",
+            "sent": "2026-06-18T20:05:00-05:00"
+          }
+        ]
+      }
+    }
+  ]
+}

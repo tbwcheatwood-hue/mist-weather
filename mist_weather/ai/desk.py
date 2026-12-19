@@ -1,0 +1,767 @@
+"""Weather Desk: calculations in code, explanation in the model, citations always.
+
+Routing:
+  * alert / warning questions bypass the model completely;
+  * dry-window, gap and general answers are first computed deterministically;
+  * an opt-in local model may rephrase the deterministic answer as strict JSON;
+  * every number and citation in that JSON is validated against the validated
+    draft, otherwise the deterministic answer is returned with a reason.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+from dataclasses import replace
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
+
+from ..analysis.snapshot import build_snapshot, format_snapshot_text
+from ..util import format_local, iso_utc, to_local, to_utc, utcnow
+from .base import AdapterCancelled, AdapterError, AIAdapter, Citation, DeskAnswer, DeskRequest
+from .lmstudio import DEFAULT_LMSTUDIO_URL, LMStudioAdapter
+from .ollama import DEFAULT_OLLAMA_URL, OllamaAdapter
+from .tools import ToolError, WeatherTools
+
+DEFAULT_ALERTS_URL = "https://www.weather.gov/"
+NWS_ALERTS_API = "https://api.weather.gov/alerts/active"
+
+_GAP_RE = re.compile(
+    r"\bgap\b|\bmissing (frame|scan|data|hour|radar)\b|\bwhy (is|are) (there|this|it) (blank|empty|missing|no data)\b"
+    r"|\bblank (spot|area|region|patch)\b|\bwhy .* (blank|empty)\b",
+    re.I,
+)
+_ALERT_RE = re.compile(
+    r"\b(warning|warnings|alert|alerts|watch|watches|advisory|advisories|tornado|severe thunderstorm|flash flood|evacuat\w*|shelter)\b",
+    re.I,
+)
+_DRY_RE = re.compile(
+    r"\bdriest\b|\bdry (window|period|stretch|two[- ]hour)\b|\bbest (time|window|two[- ]hour)\b.*\b(rain|dry|outdoor)\b"
+    r"|\bleast rain\b|\blowest (rain|precipitation)\b|\bwhen .* (least|lowest) .*(rain|precip)",
+    re.I,
+)
+_NUMBER_RE = re.compile(r"(?<![\w.])-?\d+(?:\.\d+)?")
+
+
+def classify_intent(question: str) -> str:
+    """Classify a question into alerts, gap, dry_window or general."""
+    q = (question or "").strip()
+    if _ALERT_RE.search(q):
+        return "alerts"
+    if _GAP_RE.search(q):
+        return "gap"
+    if _DRY_RE.search(q):
+        return "dry_window"
+    return "general"
+
+
+def _clock(dt: datetime) -> str:
+    return dt.strftime("%I:%M %p").lstrip("0")
+
+
+def _ms(start: float) -> int:
+    return int(round((time.monotonic() - start) * 1000))
+
+
+def _normalise_number(token: str) -> str:
+    try:
+        d = Decimal(token)
+    except InvalidOperation:
+        return token
+    if d == d.to_integral():
+        return str(int(d))
+    text = format(d.normalize(), "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def extract_numbers(text: str) -> set[str]:
+    """All numeric tokens in text, normalised so 5, 5.0 and 05 compare equal."""
+    return {_normalise_number(m.group(0)) for m in _NUMBER_RE.finditer(text or "")}
+
+
+def _forecast_source_url(snapshot) -> str:
+    if snapshot is None:
+        return ""
+    if snapshot.forecast_status.url:
+        return snapshot.forecast_status.url
+    for p in snapshot.provenance:
+        product = (p.product or "").lower()
+        if "hourly" in product or "forecast" in product:
+            if p.url:
+                return p.url
+    return ""
+
+
+def _prepare_messages(question: str, snapshot_data: dict, draft: DeskAnswer) -> list[dict]:
+    allowed = [{"id": c.id, "label": c.label, "action": c.action} for c in draft.citations]
+    system = (
+        "You are the MIST Weather Desk guide. You explain; the validated data answers. "
+        "You are read-only. Never issue, upgrade, downgrade, suppress or retime a weather warning. "
+        "Use only facts and numbers in the DETERMINISTIC ANSWER. Do not add any new number, time, place, "
+        "measurement, forecast, or hazard claim. Do not calculate. Every number-bearing claim must stay "
+        "tied to the validated draft. Reply with ONLY one JSON object and no markdown: "
+        '{"headline":"...","explanation":"...","citation_ids":["..."]}. '
+        "citation_ids must be a subset of ALLOWED CITATIONS. Keep the meaning and caveats of the draft, "
+        "including any statement that a rain chance is not a guarantee. Keep the answer concise."
+    )
+    if draft.kind == "dry_window":
+        system += (
+            " The explanation must contain the hourly rain-chance percentages shown in the draft, "
+            "tie each percentage to its hour (for example '5% at 2 PM'), "
+            "and contain the exact phrase 'not a guarantee'."
+        )
+    user = (
+        f"QUESTION: {question}\n\n"
+        f"ALLOWED CITATIONS: {json.dumps(allowed, ensure_ascii=False)}\n\n"
+        f"DETERMINISTIC ANSWER (validated): {json.dumps({'headline': draft.headline, 'text': draft.text}, ensure_ascii=False)}\n\n"
+        f"STRUCTURED SNAPSHOT: {format_snapshot_text(snapshot_data)}"
+    )
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
+def _parse_model_json(raw: str) -> dict:
+    text = (raw or "").strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", text)
+        text = re.sub(r"\s*```$", "", text).strip()
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        start, end = text.find("{"), text.rfind("}")
+        if start < 0 or end <= start:
+            raise ValueError("Model did not return a JSON object.")
+        try:
+            data = json.loads(text[start:end + 1])
+        except json.JSONDecodeError as exc:
+            raise ValueError("Model returned invalid JSON.") from exc
+    if not isinstance(data, dict):
+        raise ValueError("Model JSON must be an object.")
+    return data
+
+
+def _find_wrong_place(text: str, known_places: list[str], current_label: str, draft_text: str) -> str | None:
+    """Return a different known place named by the model, unless the draft already names it.
+
+    Radar-only gap answers have no weather location loaded (``current_label`` is
+    empty), so naming the storm's town there is not a place confusion.
+    """
+    if not (current_label or "").strip():
+        return None
+    model_l = (text or "").lower()
+    draft_l = (draft_text or "").lower()
+    current_l = (current_label or "").lower()
+    current_city = current_l.split(",")[0].strip()
+    for raw in known_places or []:
+        label = str(raw).strip()
+        if not label:
+            continue
+        city = label.split(",")[0].strip()
+        label_l = label.lower()
+        city_l = city.lower()
+        if label_l == current_l or city_l == current_city:
+            continue
+        names = {label_l}
+        if len(city_l) >= 3:
+            names.add(city_l)
+        for name in names:
+            pattern = r"\b" + re.escape(name) + r"\b"
+            if re.search(pattern, draft_l):
+                continue
+            if re.search(pattern, model_l):
+                return city or label
+    return None
+
+
+def validate_model_answer(
+    raw: str,
+    draft: DeskAnswer,
+    *,
+    known_places: list[str] | None = None,
+    current_label: str = "",
+    required_numbers: set[str] | None = None,
+    required_facts: list[tuple[int, str, str]] | None = None,
+) -> tuple[str, str, list[Citation]]:
+    """Validate a model's rephrasing against the deterministic draft.
+
+    Raises ValueError with a user-facing reason when the answer is rejected.
+    """
+    data = _parse_model_json(raw)
+    headline = data.get("headline")
+    explanation = data.get("explanation")
+    citation_ids = data.get("citation_ids")
+    if not isinstance(headline, str) or not headline.strip():
+        raise ValueError("Model answer is missing a headline.")
+    if not isinstance(explanation, str) or not explanation.strip():
+        raise ValueError("Model answer is missing an explanation.")
+    if len(headline) > 180:
+        raise ValueError("Model headline is too long.")
+    if len(explanation) > 1800:
+        raise ValueError("Model explanation is too long.")
+    if len(explanation.strip()) < 20:
+        raise ValueError("Model explanation is too short to explain the validated answer.")
+    if not isinstance(citation_ids, list) or not all(isinstance(c, str) for c in citation_ids):
+        raise ValueError("Model citation_ids must be a list of strings.")
+
+    by_id = {c.id: c for c in draft.citations}
+    unknown = [c for c in citation_ids if c not in by_id]
+    if unknown:
+        raise ValueError(f"Model cited an unknown source ID: {unknown[0]}")
+    if draft.citations and not citation_ids:
+        raise ValueError("Model answer cited no sources.")
+    # Keep only the first occurrence and preserve model order.
+    seen: set[str] = set()
+    citations: list[Citation] = []
+    for cid in citation_ids:
+        if cid not in seen:
+            seen.add(cid)
+            citations.append(by_id[cid])
+
+    combined = f"{headline}\n{explanation}"
+    allowed = extract_numbers(draft.headline) | extract_numbers(draft.text)
+    invented = sorted(extract_numbers(combined) - allowed)
+    if invented:
+        raise ValueError(f"Model introduced a number not present in the validated data: {', '.join(invented[:4])}")
+    omitted_required = sorted((required_numbers or set()) - extract_numbers(explanation))
+    if omitted_required:
+        raise ValueError(
+            f"Model explanation omitted validated data values: {', '.join(omitted_required[:4])}"
+        )
+    for hour12, ampm, pop_text in required_facts or []:
+        hour_pat = rf"\b{hour12}\s*{ampm}(?:\.?m\.?)?"
+        pop_pat = rf"(?<![\d.]){re.escape(pop_text)}\s*%"
+        tied = re.search(rf"(?:{pop_pat}[^\d]{{0,20}}{hour_pat})|(?:{hour_pat}\s*(?:[:=,;\-–—]|\bis\b|\bof\b|\bhas\b(?:\s+a)?|\bwith\b(?:\s+a)?)?\s*(?:a\s+)?(?:rain\s+)?(?:chance\s+)?(?:of\s+)?{pop_pat})", explanation, re.I | re.S)
+        if not tied:
+            raise ValueError(
+                f"Model did not tie {pop_text}% to {hour12} {'PM' if ampm == 'P' else 'AM'} as validated."
+            )
+
+    wrong_place = _find_wrong_place(combined, known_places or [], current_label, f"{draft.headline}\n{draft.text}")
+    if wrong_place:
+        raise ValueError(f"Model referred to another location ({wrong_place}).")
+
+    lower = explanation.lower()
+    if draft.kind == "dry_window":
+        if "not a guarantee" not in lower:
+            raise ValueError("Model dropped the rain-chance caveat ('not a guarantee').")
+    return headline.strip(), explanation.strip(), citations
+
+
+class WeatherDesk:
+    """Deterministic-first Weather Desk with optional local model explanation."""
+
+    def __init__(self, adapter: AIAdapter | None = None, *, now_fn=utcnow):
+        self.adapter = adapter
+        self.now_fn = now_fn
+
+    @property
+    def tool_specs(self) -> list[dict]:
+        tools = WeatherTools()
+        return tools.specs()
+
+    def cancel(self) -> None:
+        if self.adapter is not None:
+            self.adapter.cancel()
+
+    def answer(self, request: DeskRequest) -> DeskAnswer:
+        start = time.monotonic()
+        now = to_utc(request.now or self.now_fn())
+        kind = classify_intent(request.question)
+        tools = WeatherTools(
+            snapshot=request.snapshot,
+            alerts=request.alerts,
+            cursor=request.cursor,
+            pack=request.pack,
+            selection=request.selection,
+            now=now,
+        )
+
+        if kind == "alerts":
+            draft = self._alerts_answer(request, tools, now)
+            return replace(draft, elapsed_ms=_ms(start), kind="alerts")
+        if kind == "dry_window":
+            draft = self._dry_answer(request, tools, now)
+        elif kind == "gap":
+            draft = self._gap_answer(request, tools, now)
+        else:
+            draft = self._general_answer(request, tools, now)
+
+        provider = (request.provider or "none").strip().lower()
+        if provider == "none":
+            return replace(draft, elapsed_ms=_ms(start))
+
+        if provider not in {"ollama", "lm_studio"}:
+            return replace(
+                draft, answer_source="deterministic_fallback",
+                fallback_reason=f"Unknown model provider '{provider}'; using the deterministic answer.",
+                elapsed_ms=_ms(start),
+            )
+        return self._ai_answer(request, draft, tools, now, start, provider)
+
+    # ---- model enhancement --------------------------------------------
+    def _ai_answer(self, request: DeskRequest, draft: DeskAnswer, tools: WeatherTools,
+                   now: datetime, start: float, provider: str) -> DeskAnswer:
+        raw = ""
+        try:
+            adapter = self.adapter
+            if adapter is None:
+                if provider == "ollama":
+                    base = request.ollama_url or os.environ.get("MIST_OLLAMA_URL") or DEFAULT_OLLAMA_URL
+                    adapter = OllamaAdapter(base, request.model, timeout=request.timeout)
+                else:
+                    base = request.lmstudio_url or os.environ.get("MIST_LMSTUDIO_URL") or DEFAULT_LMSTUDIO_URL
+                    adapter = LMStudioAdapter(base, request.model, timeout=request.timeout)
+            model_name = (request.model or getattr(adapter, "model", "") or "").strip()
+            if not model_name:
+                raise AdapterError("No local model selected. Choose a model or turn the model off.")
+            snapshot_data = build_snapshot(
+                request.snapshot, request.alerts, request.cursor, request.selection, request.pack,
+                now=now, max_hourly=24, max_daily=5,
+            )
+            messages = _prepare_messages(request.question, snapshot_data, draft)
+            raw = adapter.chat(messages, timeout=request.timeout)
+            current_label = request.snapshot.location.label if request.snapshot is not None else ""
+            required_numbers: set[str] = set()
+            required_facts: list[tuple[int, str, str]] = []
+            if draft.kind == "dry_window" and draft.highlight_period_keys and request.snapshot is not None:
+                keys = set(draft.highlight_period_keys)
+                tz_name = request.snapshot.timezone or request.snapshot.location.timezone or "UTC"
+                for p in request.snapshot.hourly:
+                    if iso_utc(p.start) in keys and p.pop_percent is not None:
+                        pop_text = _normalise_number(f"{float(p.pop_percent):g}")
+                        required_numbers.add(pop_text)
+                        local = to_local(p.start, tz_name)
+                        hour12 = local.hour % 12 or 12
+                        required_facts.append((hour12, "P" if local.hour >= 12 else "A", pop_text))
+            headline, explanation, citations = validate_model_answer(
+                raw, draft, known_places=request.known_places, current_label=current_label,
+                required_numbers=required_numbers, required_facts=required_facts,
+            )
+        except AdapterCancelled as exc:
+            return replace(
+                draft, answer_source="deterministic_fallback",
+                fallback_reason=f"Model response cancelled; showing the deterministic answer. ({exc})",
+                raw_model_text=raw, elapsed_ms=_ms(start),
+            )
+        except (AdapterError, ValueError, TimeoutError, OSError) as exc:
+            return replace(
+                draft, answer_source="deterministic_fallback",
+                fallback_reason=f"{exc} Showing the deterministic answer with sources.",
+                raw_model_text=raw, elapsed_ms=_ms(start),
+            )
+        except Exception as exc:  # noqa: BLE001 - never fail the desk on a model problem
+            return replace(
+                draft, answer_source="deterministic_fallback",
+                fallback_reason=f"Model answer could not be used ({exc}); showing the deterministic answer.",
+                raw_model_text=raw, elapsed_ms=_ms(start),
+            )
+        # Keep deterministic UI controls (highlight/period/scan links) even when
+        # the model cites only the source. They are navigation, not model claims.
+        cited_ids = {c.id for c in citations}
+        for control in draft.citations:
+            if control.action in {"show_periods", "select_period", "select_scan"} and control.id not in cited_ids:
+                citations.append(control)
+                cited_ids.add(control.id)
+        return replace(
+            draft,
+            headline=headline,
+            text=explanation,
+            citations=citations,
+            answer_source=provider,
+            fallback_reason="",
+            raw_model_text=raw,
+            elapsed_ms=_ms(start),
+        )
+
+    # ---- deterministic dry window -------------------------------------
+    def _dry_answer(self, request: DeskRequest, tools: WeatherTools, now: datetime) -> DeskAnswer:
+        snap = request.snapshot
+        if snap is None:
+            return DeskAnswer(
+                headline="No forecast is loaded",
+                text=(
+                    "MIST has no forecast for a location yet. Choose a location and let the forecast refresh, "
+                    "then ask again. No dry window is estimated without forecast periods."
+                ),
+                citations=[],
+                answer_source="deterministic",
+                kind="dry_window",
+                tool_trace=["find_driest_two_hour_window:no_snapshot"],
+            )
+        try:
+            result = tools.dry_window()
+        except ToolError as exc:
+            return DeskAnswer(
+                headline="No forecast is loaded",
+                text=f"{exc} No dry window is estimated without forecast periods.",
+                citations=[],
+                answer_source="deterministic",
+                kind="dry_window",
+                tool_trace=["find_driest_two_hour_window:error"],
+            )
+        sample = bool(getattr(snap.location, "sample", False) or snap.mode == "sample")
+        url = result.source_url or _forecast_source_url(snap) or DEFAULT_ALERTS_URL
+        source_label = "Sample hourly forecast fixture (not live)" if sample else "NWS hourly forecast"
+        citations = [Citation(id="nws_hourly_forecast", label=source_label, url=url, action="open_url")]
+        highlights: list[str] = []
+        headline = result.headline
+        text = result.explanation
+        if sample:
+            text = "Sample data, not a live forecast. " + text
+        if result.status == "best" and result.best is not None:
+            highlights = list(result.used_period_keys)
+            best = result.best
+            window = f"{_clock(best.start_local)}–{_clock(best.end_local)}"
+            if highlights:
+                citations.append(Citation(
+                    id="highlight_window",
+                    label=f"Show {window} in Today",
+                    action="show_periods",
+                    target=",".join(highlights),
+                ))
+                labels = [
+                    best.start_local.strftime("%I %p").lstrip("0"),
+                    (best.start_local.replace(minute=0, second=0, microsecond=0) + (best.end_local - best.start_local) / 2).strftime("%I %p").lstrip("0"),
+                ]
+                for idx, key in enumerate(highlights):
+                    hour = labels[idx] if idx < len(labels) else f"period {idx + 1}"
+                    citations.append(Citation(
+                        id=f"period_{idx + 1}",
+                        label=f"Select {hour} period",
+                        action="select_period",
+                        target=key,
+                    ))
+        else:
+            if "not a guarantee" not in text.lower():
+                text += " Forecast rain chances are probabilities, not a guarantee of dry conditions."
+        return DeskAnswer(
+            headline=headline,
+            text=text,
+            citations=citations,
+            highlight_period_keys=highlights,
+            answer_source="deterministic",
+            kind="dry_window",
+            tool_trace=["find_driest_two_hour_window", "get_forecast_periods"],
+        )
+
+    # ---- deterministic official alerts (never model-generated) ---------
+    def _alerts_answer(self, request: DeskRequest, tools: WeatherTools, now: datetime) -> DeskAnswer:
+        snap = request.snapshot
+        feed = request.alerts
+        tz = (snap.timezone if snap is not None else None) or "UTC"
+        trace = ["get_official_alerts", "alerts_bypass_model"]
+
+        def result(headline: str, text: str, citations: list[Citation]) -> DeskAnswer:
+            return DeskAnswer(
+                headline=headline, text=text, citations=citations,
+                answer_source="deterministic", kind="alerts", tool_trace=trace,
+            )
+
+        gov = Citation(id="nws_alerts", label="NWS alerts (weather.gov)", url=DEFAULT_ALERTS_URL, action="open_url")
+
+        if feed is None or feed.state in {"loading", ""}:
+            return result(
+                "Alert feed unavailable",
+                "Alert feed unavailable. This is not an all-clear. MIST has no current official alert data for this "
+                "location. Check weather.gov or NOAA Weather Radio for official warnings.",
+                [gov],
+            )
+        if feed.state == "unavailable":
+            detail = feed.detail.strip() or "The NWS alert feed could not be reached."
+            return result(
+                "Alert feed unavailable",
+                f"Alert feed unavailable: {detail} This is not an all-clear. MIST never treats missing alert "
+                "coverage as 'no alerts'. Check weather.gov or NOAA Weather Radio for official warnings.",
+                [gov],
+            )
+        if feed.state == "replay":
+            return result(
+                "Historical replay — alerts are not current",
+                "This is a historical replay. Archived alerts are never treated as current warnings, and no "
+                "current alert check is implied. For current warnings, leave replay and refresh the alert feed.",
+                [gov],
+            )
+        if feed.state == "sample":
+            current = feed.current_alerts()
+            if current:
+                return result(
+                    "Sample alert fixtures — not current warnings",
+                    f"Sample mode shows {len(current)} alert fixture(s) for design only. They are not current "
+                    "warnings for any real location. Check weather.gov for real alerts.",
+                    [gov],
+                )
+            return result(
+                "Sample mode — official alerts are not checked",
+                "The sample city is fixture data. MIST has not checked official alerts for any real location. "
+                "This is not an all-clear. Check weather.gov for real alerts.",
+                [gov],
+            )
+
+        current = feed.current_alerts()
+        source_url = feed.url or NWS_ALERTS_API
+        feed_citation = Citation(id="nws_alerts", label="NWS alerts feed", url=source_url, action="open_url")
+        cached = bool(feed.provenance is not None and getattr(feed.provenance, "mode", "live") == "cached")
+        stale = "Cached alert feed (stale). " if cached else ""
+
+        if feed.state == "none" or not current:
+            as_of = format_local(feed.fetched_at or feed.valid_at or now, tz, "%a %b %d, %Y %I:%M %p %Z").replace(" 0", " ")
+            extra = ""
+            if feed.alerts:
+                extra = " The feed contained only cancelled or expired alerts; none are current."
+            text = (
+                f"{stale}No active alerts returned for this location as of {as_of}.{extra} "
+                "Source: NWS alerts. This is not a guarantee of safety and does not replace official warning channels."
+            )
+            return result("No active alerts returned for this location", text, [feed_citation])
+
+        alerts = current
+        sender = alerts[0].sender_name or "issuing authority"
+        if len(alerts) == 1:
+            headline = f"Official alert: {alerts[0].event}"
+        else:
+            headline = f"{len(alerts)} active official alerts"
+        parts: list[str] = []
+        citations: list[Citation] = []
+        for i, a in enumerate(alerts):
+            authority = a.sender_name or "the issuing authority"
+            expires = format_local(a.expires, tz, "%a %b %d, %I:%M %p %Z").replace(" 0", " ") if a.expires else "not stated in the alert"
+            instruction = (a.instruction or "").strip() or "The alert did not include instruction text."
+            parts.append(
+                f"{a.event} issued by {authority}. Area: {a.area_desc or 'not stated'}. Expires: {expires}. "
+                f"Original instruction: {instruction}"
+            )
+            citations.append(Citation(
+                id=f"alert_{i + 1}_{a.source_id or 'official'}",
+                label=f"Official source: {a.event} ({authority})",
+                url=a.url or feed.url or DEFAULT_ALERTS_URL,
+                action="open_url",
+            ))
+        text = (
+            f"{stale}{' '.join(parts)} These are the issuing authority's original instructions. "
+            "MIST does not issue, upgrade, downgrade, suppress or retime warnings. "
+            "Official warnings bypass the AI guide. Source: NWS alerts."
+        )
+        return result(headline, text, citations)
+
+    # ---- deterministic radar gap explanation ---------------------------
+    def _gap_answer(self, request: DeskRequest, tools: WeatherTools, now: datetime) -> DeskAnswer:
+        gap = tools.explain_radar_gap()
+        trace = ["explain_radar_gap"]
+        if not gap.get("available"):
+            return DeskAnswer(
+                headline="No radar replay is loaded",
+                text="Load the offline storm pack or open a radar scan, then select a point or slot and ask again. "
+                     "No gap is guessed without radar data.",
+                answer_source="deterministic", kind="gap", tool_trace=trace,
+            )
+        cur = gap.get("current_frame") or {}
+        sel = gap.get("selection") or {}
+        missing_frames = gap.get("missing_frames") or []
+        citations: list[Citation] = []
+        highlight_frame = ""
+
+        # 1) A selected point outside coverage is the "gap" the user clicked.
+        if sel.get("available") and sel.get("quality") == "outside_coverage" and not sel.get("missing_frame"):
+            frame_id = sel.get("frame_id") or ""
+            label = sel.get("frame_label") or frame_id
+            highlight_frame = frame_id
+            lat, lon, z = sel.get("lat"), sel.get("lon"), sel.get("z_km")
+            coords = f"{lat:.3f}°, {lon:.3f}°" if isinstance(lat, (int, float)) and isinstance(lon, (int, float)) else "the selected point"
+            height = f"{z:g} km MSL" if isinstance(z, (int, float)) else "the selected height"
+            text = (
+                f"At {coords}, {height}, the {label} scan has no radar gate or gridded estimate. "
+                f"{sel.get('derivation') or 'No radar gate maps to this voxel.'} "
+                "This is unknown space: it can sit above the highest beam, below the lowest beam, or between sampled tilts. "
+                "MIST does not colour it and does not treat it as clear air. "
+                f"Contributing scan: {sel.get('contributing_scan') or frame_id}. "
+                "Use the citation to return to that scan and slice."
+            )
+            citations.append(Citation(
+                id=f"select_scan_{frame_id}", label=f"Return to scan {label}",
+                action="select_scan", target=frame_id,
+            ))
+            return DeskAnswer(
+                headline="Outside radar coverage — unknown space, not clear air",
+                text=text, citations=citations, highlight_frame_id=highlight_frame,
+                answer_source="deterministic", kind="gap", tool_trace=trace + ["inspect_radar_selection"],
+            )
+
+        # 2) The cursor sits on an explicit missing slot.
+        if cur.get("missing"):
+            frame_id = cur.get("frame_id") or ""
+            label = cur.get("label") or frame_id
+            reason = cur.get("reason") or "No radar frame is bundled for this slot."
+            highlight_frame = frame_id
+            text = (
+                f"The {label} slot is explicitly marked missing. {reason} "
+                "MIST does not smooth, copy or interpolate a neighboring scan into this slot, so no observation is shown. "
+                "Step to the next available scan to see real data; unknown space is not clear air."
+            )
+            citations.append(Citation(
+                id=f"select_scan_{frame_id}", label=f"Return to gap slot {label}",
+                action="select_scan", target=frame_id,
+            ))
+            idx = next((i for i, f in enumerate(request.cursor.frames) if f.frame_id == frame_id), -1) if request.cursor else -1
+            if idx >= 0:
+                later = [f for f in request.cursor.frames[idx + 1:] if not f.missing]
+                if later:
+                    nxt = later[0]
+                    citations.append(Citation(
+                        id=f"select_scan_{nxt.frame_id}", label=f"Go to next available scan {nxt.label}",
+                        action="select_scan", target=nxt.frame_id,
+                    ))
+            return DeskAnswer(
+                headline="This slot is a gap in the offline pack",
+                text=text, citations=citations, highlight_frame_id=highlight_frame,
+                answer_source="deterministic", kind="gap", tool_trace=trace,
+            )
+
+        # 3) Present frame: explain missing slots generally and any selected point.
+        if cur.get("frame_id"):
+            highlight_frame = cur["frame_id"]
+            citations.append(Citation(
+                id=f"select_scan_{cur['frame_id']}", label=f"Return to scan {cur.get('label') or cur['frame_id']}",
+                action="select_scan", target=cur["frame_id"],
+            ))
+        if missing_frames:
+            m = missing_frames[0]
+            text = (
+                f"This replay has an explicit gap at {m.get('label')}. {m.get('reason') or 'That frame is not bundled.'} "
+                "MIST leaves the slot blank instead of filling it from neighboring scans. "
+            )
+            citations.append(Citation(
+                id=f"select_scan_{m.get('frame_id', 'missing')}", label=f"Show missing slot {m.get('label')}",
+                action="select_scan", target=m.get("frame_id", ""),
+            ))
+        else:
+            text = "This replay sequence has no missing time slots. "
+        text += (
+            "Blank cells inside a frame are voxels with no mapped radar gate; they are unknown space, not clear air. "
+            "Use the citation to return to the scan and slice."
+        )
+        if sel.get("available"):
+            value = f" ({sel.get('dbz')} dBZ)" if sel.get("dbz") is not None else ""
+            text = (
+                f"The selected point at {sel.get('z_km'):g} km MSL is {str(sel.get('quality_label', '')).lower()}{value}: "
+                f"{sel.get('derivation')} " + text
+            ) if isinstance(sel.get("z_km"), (int, float)) else text
+        return DeskAnswer(
+            headline="Why the replay or volume has a gap",
+            text=text, citations=citations, highlight_frame_id=highlight_frame,
+            answer_source="deterministic", kind="gap", tool_trace=trace,
+        )
+
+    # ---- deterministic general summary ---------------------------------
+    def _general_answer(self, request: DeskRequest, tools: WeatherTools, now: datetime) -> DeskAnswer:
+        snap = request.snapshot
+        if snap is None:
+            return DeskAnswer(
+                headline="No weather data is loaded",
+                text="MIST has no forecast for a location yet. Choose a location and refresh, or open the offline storm replay. "
+                     "I will not guess conditions without data.",
+                answer_source="deterministic", kind="general",
+                tool_trace=["get_forecast_periods:no_snapshot", "get_official_alerts"],
+            )
+        tz = snap.timezone or "UTC"
+        loc = snap.location.label
+        sample = bool(getattr(snap.location, "sample", False) or snap.mode == "sample")
+        mode_note = "Sample data, not live conditions. " if sample else ""
+        parts: list[str] = [f"{loc}: "]
+        citations: list[Citation] = []
+        trace = ["get_forecast_periods"]
+
+        forecast_url = _forecast_source_url(snap)
+        if forecast_url:
+            citations.append(Citation(id="nws_hourly_forecast", label="NWS hourly forecast" if not sample else "Sample forecast fixture", url=forecast_url, action="open_url"))
+
+        obs = snap.current
+        obs_state = snap.observation_status.state
+        if obs is not None:
+            temp = f"{obs.temperature_f:g}°F" if obs.temperature_f is not None else "temperature not provided"
+            desc = obs.text_description or "conditions not described"
+            observed = format_local(obs.timestamp, tz, "%I:%M %p %Z").replace(" 0", " ")
+            parts.append(f"Current conditions at station {obs.station_id} ({obs.station_name}): {temp}, {desc}, observed {observed}. ")
+            if obs.feels_like_f is not None and obs.feels_like_basis:
+                parts.append(f"{obs.feels_like_basis} {obs.feels_like_f:.0f}°F. ")
+        else:
+            parts.append(f"No current observation is available ({obs_state}); forecast data is reported separately. ")
+
+        fs = snap.forecast_status.state
+        periods = [p for p in sorted(snap.hourly, key=lambda p: p.start) if p.end > now]
+        if not periods and snap.hourly:
+            periods = sorted(snap.hourly, key=lambda p: p.start)
+        if fs in {"fresh", "sample", "stale"} and periods:
+            periods = periods[:8]
+            first = periods[0]
+            start_lbl = format_local(first.start, tz, "%a %b %d, %I:%M %p %Z").replace(" 0", " ")
+            deg = f"{first.temperature_f:g}°F" if first.temperature_f is not None else "temperature not provided"
+            pop = f"{first.pop_percent:g}% rain chance" if first.pop_percent is not None else "rain chance not provided"
+            parts.append(f"Next forecast period ({start_lbl}): {deg}, {first.short_forecast or 'no description'}, {pop}. ")
+
+            shift_note = ""
+            base_pop = first.pop_percent
+            for p in periods[1:]:
+                if p.pop_percent is not None and p.pop_percent >= 20 and (base_pop is None or p.pop_percent >= base_pop + 15):
+                    shift_note = (
+                        f"Next rain shift: rain chance rises to {p.pop_percent:g}% at "
+                        f"{format_local(p.start, tz, '%a %b %d, %I:%M %p %Z').replace(' 0', ' ')} "
+                        f"({p.short_forecast or 'forecast period'}). "
+                    )
+                    break
+            if not shift_note:
+                base_wind = first.wind_speed_mph
+                for p in periods[1:]:
+                    wind = p.wind_gust_mph if p.wind_gust_mph is not None else p.wind_speed_mph
+                    if wind is not None and wind >= 15 and (base_wind is None or wind >= base_wind + 8):
+                        kind_word = "Gusts" if p.wind_gust_mph is not None else "Wind"
+                        shift_note = (
+                            f"Next wind shift: {kind_word.lower()} reach {wind:g} mph at "
+                            f"{format_local(p.start, tz, '%a %b %d, %I:%M %p %Z').replace(' 0', ' ')}. "
+                        )
+                        break
+            if not shift_note:
+                shift_note = "No marked shift in rain chance or wind appears in the next few forecast periods. "
+            parts.append(shift_note)
+            peaks = [p for p in periods if p.pop_percent is not None]
+            if peaks:
+                top = max(peaks, key=lambda p: p.pop_percent)
+                parts.append(f"Highest rain chance in this short window: {top.pop_percent:g}% at {format_local(top.start, tz, '%I %p').lstrip('0')}. ")
+        else:
+            state = fs if fs not in {"fresh", "sample"} else "unavailable"
+            detail = snap.forecast_status.detail.strip()
+            parts.append(f"The hourly forecast is {state}{': ' + detail if detail else ''}. ")
+
+        # Alerts: always state the feed condition independently.
+        alert_feed = request.alerts
+        if alert_feed is None:
+            parts.append("Alert feed unavailable; that is not an all-clear. ")
+            citations.append(Citation(id="nws_alerts", label="NWS alerts (weather.gov)", url=DEFAULT_ALERTS_URL, action="open_url"))
+        elif alert_feed.state == "active":
+            current = alert_feed.current_alerts()
+            if current:
+                parts.append(f"{len(current)} active official alert(s): {', '.join(a.event for a in current)}. Follow the issuing authority's original instructions. ")
+                for i, a in enumerate(current):
+                    citations.append(Citation(
+                        id=f"alert_{i + 1}_{a.source_id or 'official'}",
+                        label=f"Official source: {a.event} ({a.sender_name or 'issuing authority'})",
+                        url=a.url or alert_feed.url or DEFAULT_ALERTS_URL, action="open_url",
+                    ))
+            else:
+                parts.append("No active alerts are current in the alert feed. ")
+        elif alert_feed.state == "none":
+            parts.append("No active alerts returned for this location in the alert feed. ")
+            citations.append(Citation(id="nws_alerts", label="NWS alerts feed", url=alert_feed.url or NWS_ALERTS_API, action="open_url"))
+        elif alert_feed.state == "replay":
+            parts.append("Historical replay: archived alerts are never current. ")
+        elif alert_feed.state == "sample":
+            parts.append("Sample mode: official alerts are not checked for any real location. ")
+        else:
+            parts.append("Alert feed unavailable; that is not an all-clear. ")
+            citations.append(Citation(id="nws_alerts", label="NWS alerts (weather.gov)", url=DEFAULT_ALERTS_URL, action="open_url"))
+        trace.append("get_official_alerts")
+        return DeskAnswer(
+            headline=f"{loc} — weather summary" + (" (sample data)" if sample else ""),
+            text=mode_note + "".join(parts).strip(),
+            citations=citations,
+            answer_source="deterministic", kind="general", tool_trace=trace,
+        )

@@ -195,6 +195,8 @@ class StormLabWorkspace(QWidget):
         self.live_status = "Not fetched"
         self.live_error = ""
         self._live_loading = False
+        self._live_loading_station = ""
+        self._live_active_code = ""
         self._live_workers: dict[str, _LiveWorker] = {}
         self._live_selection: tuple[float, float, float] | None = None
         self._historical_mode = True
@@ -601,7 +603,7 @@ class StormLabWorkspace(QWidget):
                 w.set_mode_label(label)
 
     def _on_place_changed(self) -> None:
-        if not self._is_live_state():
+        if self._closed or not self._is_live_state():
             return
         # A new place has new nearest radars. Do not show the previous site's live volume.
         self._live_sites = self._load_sites()
@@ -695,10 +697,12 @@ class StormLabWorkspace(QWidget):
                 "offline",
             )
             return
-        if self._live_loading:
-            return
         station = self.live_station or "KTLX"
+        if self._live_loading and station == self._live_loading_station:
+            return
         self._live_loading = True
+        self._live_loading_station = station
+        self._live_active_code = ""
         self.live_error = ""
         self.live_status = "loading"
         self._historical_mode = False
@@ -720,6 +724,7 @@ class StormLabWorkspace(QWidget):
                 self._show_live_error(str(exc), "network")
             return
         code = uuid.uuid4().hex[:10]
+        self._live_active_code = code
         worker = _LiveWorker(code, station, self._live_loader)
         self._live_workers[code] = worker
 
@@ -741,10 +746,17 @@ class StormLabWorkspace(QWidget):
 
     def _live_worker_done(self, code: str, payload) -> None:
         self._live_workers.pop(code, None)
-        if self._closed:
+        if self._closed or code != self._live_active_code:
+            return
+        self._live_active_code = ""
+        if self._historical_mode:
+            self._live_loading = False
+            self._live_loading_station = ""
             return
         _, station, scan = payload
-        if station != self.live_station and not self._historical_mode:
+        if station != self.live_station:
+            self._live_loading = False
+            self._live_loading_station = ""
             return
         if not isinstance(scan, LiveVolumeScan):
             self._show_live_error("Radar loader returned no usable volume.", "decode_failed")
@@ -753,7 +765,12 @@ class StormLabWorkspace(QWidget):
 
     def _live_worker_failed(self, code: str, message: str) -> None:
         self._live_workers.pop(code, None)
-        if self._closed:
+        if self._closed or code != self._live_active_code:
+            return
+        self._live_active_code = ""
+        if self._historical_mode:
+            self._live_loading = False
+            self._live_loading_station = ""
             return
         self._show_live_error(message, "decode_failed")
 
@@ -762,6 +779,8 @@ class StormLabWorkspace(QWidget):
         self.live_status = "ok"
         self.live_error = ""
         self._live_loading = False
+        self._live_loading_station = ""
+        self._live_active_code = ""
         self._historical_mode = False
         if scan.station_id:
             self.live_station = scan.station_id.upper()
@@ -798,6 +817,8 @@ class StormLabWorkspace(QWidget):
 
     def _show_live_error(self, message: str, kind: str = "decode_failed") -> None:
         self._live_loading = False
+        self._live_loading_station = ""
+        self._live_active_code = ""
         self.live_status = "error"
         self.live_error = message
         self.live_volume = None
@@ -849,7 +870,11 @@ class StormLabWorkspace(QWidget):
             setter("radar")
 
     def _on_state_live_volume(self) -> None:
+        if self._closed:
+            return
         if self._historical_mode or not self._is_live_state():
+            self._live_loading = False
+            self._live_loading_station = ""
             return
         scan = getattr(self.state, "live_volume", None)
         if isinstance(scan, LiveVolumeScan):
@@ -1248,6 +1273,10 @@ class StormLabWorkspace(QWidget):
 
     def closeEvent(self, event) -> None:
         self._closed = True
+        self._live_loading = False
+        self._live_loading_station = ""
+        self._live_active_code = ""
+        self._live_workers.clear()
         try:
             self._telemetry_timer.stop()
         except Exception:

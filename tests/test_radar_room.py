@@ -653,3 +653,152 @@ def test_storm_lab_live_loader_failure_shows_banner(qapp, tmp_path, monkeypatch)
         state._weather_token += 1
         state._ai_token += 1
         qapp.processEvents()
+
+
+def _png_bytes() -> bytes:
+    from PySide6.QtCore import QBuffer, QByteArray, Qt
+    from PySide6.QtGui import QImage
+
+    img = QImage(2, 2, QImage.Format_RGBA8888)
+    img.fill(Qt.red)
+    data = QByteArray()
+    buf = QBuffer(data)
+    buf.open(QBuffer.WriteOnly)
+    img.save(buf, "PNG")
+    buf.close()
+    return bytes(data)
+
+
+def test_radar_map_discards_stale_tiles_and_bounds_image_cache(room, qapp):
+    from PySide6.QtGui import QImage
+    from mist_weather.radar.live_tiles import LiveRadarTileFrame
+
+    mv = room.map_view
+    mv._auto_fetch_tiles = False
+    now = datetime(2026, 6, 19, 12, 0, tzinfo=timezone.utc)
+    frames = [
+        LiveRadarTileFrame("f1", now, "https://tile.test/{z}/{x}/{y}.png", "rainviewer"),
+        LiveRadarTileFrame("f2", now.replace(hour=13), "https://tile.test/{z}/{x}/{y}.png", "rainviewer"),
+    ]
+    mv.set_layer_mode("live_radar")
+    mv.set_live_frames(frames)
+    old_gen = mv._tile_generation
+    stale_key = ("base", 5, 1, 2)
+    mv._tile_jobs.add(stale_key)
+
+    # A frame change invalidates the in-flight generation.
+    mv.set_live_frames(frames[1:])
+    new_key = ("base", 5, 1, 2)
+    mv._tile_jobs.add(new_key)
+    png = _png_bytes()
+    mv._on_tiles_done("old-worker", [("base", "", 5, 1, 2, png)], old_gen, [stale_key])
+    assert new_key in mv._tile_jobs
+    assert new_key not in mv._tile_images
+
+    # Results from the current generation load and clear only their own job.
+    current_gen = mv._tile_generation
+    mv._on_tiles_done("new-worker", [("base", "", 5, 1, 2, png)], current_gen, [new_key])
+    assert new_key not in mv._tile_jobs
+    assert new_key in mv._tile_images
+
+    # In-memory tile cache stays bounded during long panning sessions.
+    img = QImage()
+    assert img.loadFromData(png)
+    for i in range(150):
+        mv._remember_tile(("base", 5, i, 0), img)
+    assert len(mv._tile_images) <= mv._tile_image_limit
+
+
+def test_radar_room_hide_and_close_stop_timers_and_ignore_late_frames(qapp, tmp_path, monkeypatch):
+    monkeypatch.setenv("MIST_DISABLE_LIVE_RADAR", "1")
+    monkeypatch.setenv("MIST_DISABLE_LIVE_TILES", "1")
+    state, _alert, now = _make_live_state(tmp_path, qapp)
+    room = RadarRoomWorkspace(state)
+    room.resize(1100, 760)
+    room.show()
+    qapp.processEvents()
+    try:
+        room.set_layer("live_radar")
+        room.set_live_frames(_live_frames(now))
+        room._live_timer.start()
+        room.map_view._tile_timer.start()
+        qapp.processEvents()
+        room.hide()
+        qapp.processEvents()
+        assert not room._live_timer.isActive()
+        assert not room.map_view._tile_timer.isActive()
+        assert room._live_playing is False
+        room.show()
+        qapp.processEvents()
+        room._live_loading = True
+        room.close()
+        qapp.processEvents()
+        assert room._closed is True
+        assert not room._live_timer.isActive()
+        assert not room.map_view._tile_timer.isActive()
+        before = list(room._live_frames)
+        room._on_live_frames_ok(_live_frames(now))
+        assert room._live_frames == before
+    finally:
+        room._live_timer.stop()
+        room.close()
+        room.deleteLater()
+        state._play_timer.stop()
+        state._weather_token += 1
+        state._ai_token += 1
+        qapp.processEvents()
+
+
+def test_storm_lab_superseded_and_historical_live_results_are_ignored(qapp, tmp_path, monkeypatch):
+    import threading
+    monkeypatch.setenv("MIST_DISABLE_LIVE_RADAR", "1")
+    monkeypatch.setenv("MIST_DISABLE_LIVE_TILES", "1")
+    state, _alert, now = _make_live_state(tmp_path, qapp)
+    lab = StormLabWorkspace(state)
+    lab.show()
+    qapp.processEvents()
+    release = threading.Event()
+    started = threading.Event()
+
+    def loader(station):
+        if station == "KTLX":
+            started.set()
+            release.wait(5.0)
+            return make_test_volume("KTLX", scan_time=now)
+        return make_test_volume(station, scan_time=now)
+
+    try:
+        lab._live_loader = loader
+        lab.refresh_live()
+        assert _wait_until(qapp, lambda: started.is_set())
+        # Switch station while KTLX fetch is still in flight; KINX supersedes it.
+        idx = lab.site_combo.findData("KINX")
+        lab.site_combo.setCurrentIndex(idx)
+        assert _wait_until(qapp, lambda: lab.live_volume is not None
+                           and lab.live_volume.station_id == "KINX")
+        release.set()
+        qapp.processEvents()
+        assert _wait_until(qapp, lambda: not lab._live_loading)
+        assert lab.live_volume is not None and lab.live_volume.station_id == "KINX"
+        assert lab._historical_mode is False
+
+        # A late live result while replay is selected must not flip back to live.
+        lab.source_combo.setCurrentIndex(lab.source_combo.findData("replay"))
+        qapp.processEvents()
+        assert lab._historical_mode is True
+        lab._live_loading = True
+        state.live_volume = make_test_volume("KFDR", scan_time=now)
+        lab._on_state_live_volume()
+        qapp.processEvents()
+        assert lab._historical_mode is True
+        assert lab._live_loading is False
+        assert lab.live_volume is not None and lab.live_volume.station_id == "KINX"
+    finally:
+        release.set()
+        lab._closed = True
+        lab.close()
+        lab.deleteLater()
+        state._play_timer.stop()
+        state._weather_token += 1
+        state._ai_token += 1
+        qapp.processEvents()

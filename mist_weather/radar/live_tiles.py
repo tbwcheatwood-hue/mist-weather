@@ -30,6 +30,9 @@ IEM_RADAR_TILE_URL = (
 CARTO_DARK_URL = "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png"
 OSM_TILE_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
 USER_AGENT = "MIST-weather/0.2 (Linux desktop weather workstation; live radar tiles)"
+TILE_CACHE_MAX_FILES = 500
+TILE_CACHE_MAX_BYTES = 32 * 1024 * 1024
+_PRUNE_COUNTERS: dict[str, int] = {}
 
 ALERT_COLORS = {
     "tornado_warning": "#ff3b5c",
@@ -95,6 +98,60 @@ def _write_cache(path: Path, data: bytes) -> None:
             os.unlink(tmp)  # type: ignore[possibly-undefined]
         except Exception:
             pass
+
+
+def prune_tile_cache(
+    root: str | Path,
+    *,
+    max_files: int = TILE_CACHE_MAX_FILES,
+    max_bytes: int = TILE_CACHE_MAX_BYTES,
+) -> int:
+    """Remove oldest cached PNG tiles so one cache directory stays bounded.
+
+    Returns the number of files removed. Pruning is best-effort and never raises
+    on files that vanish or cannot be read concurrently.
+    """
+    base = Path(root)
+    entries: list[tuple[float, Path, int]] = []
+    total = 0
+    try:
+        candidates = list(base.rglob("*.png"))
+    except OSError:
+        return 0
+    for path in candidates:
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        entries.append((st.st_mtime, path, int(st.st_size)))
+        total += int(st.st_size)
+    if len(entries) <= max_files and total <= max_bytes:
+        return 0
+    entries.sort(key=lambda item: item[0])
+    removed = 0
+    remaining = len(entries)
+    for _mtime, path, size in entries:
+        if remaining <= max_files and total <= max_bytes:
+            break
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            continue
+        remaining -= 1
+        total -= size
+        removed += 1
+    return removed
+
+
+def _maybe_prune_tile_cache(root: str | Path, *, every: int = 16, **kwargs: Any) -> int:
+    """Prune every ``every`` writes so normal tile loading stays cheap."""
+    key = str(root)
+    count = _PRUNE_COUNTERS.get(key, 0) + 1
+    if count < max(1, int(every)):
+        _PRUNE_COUNTERS[key] = count
+        return 0
+    _PRUNE_COUNTERS[key] = 0
+    return prune_tile_cache(root, **kwargs)
 
 
 def _http_get(session: Any, url: str, *, timeout: float = 10.0, headers: dict | None = None):
@@ -247,6 +304,7 @@ def fetch_radar_tile_bytes(
         content = getattr(resp, "content", b"") or b""
         if code == 200 and content:
             _write_cache(path, content)
+            _maybe_prune_tile_cache(cache_root(cache) / "radar_tiles" / frame.source)
             return content
     except Exception:
         pass
@@ -281,6 +339,7 @@ def fetch_basemap_tile_bytes(
             content = getattr(resp, "content", b"") or b""
             if code == 200 and content:
                 _write_cache(path, content)
+                _maybe_prune_tile_cache(root.parent.parent)
                 return content
         except Exception:
             continue
@@ -469,6 +528,7 @@ __all__ = [
     "latlon_to_world_px",
     "point_in_alert",
     "point_in_ring",
+    "prune_tile_cache",
     "tile_center_latlon",
     "world_px_to_latlon",
 ]

@@ -557,6 +557,8 @@ class VolumeRenderWidget(QOpenGLWidget):
 
     # ---- Qt GL lifecycle ---------------------------------------------
     def initializeGL(self) -> None:
+        program = None
+        vao = None
         try:
             ctx = self.context()
             fmt = ctx.format() if ctx is not None else None
@@ -612,6 +614,21 @@ class VolumeRenderWidget(QOpenGLWidget):
             }
             self._gl_ready = True
         except Exception as exc:  # noqa: BLE001 - report to the caller for 2D fallback
+            # Release any partially created GL objects before falling back.
+            for obj in (vao, program):
+                if obj is not None:
+                    try:
+                        obj.release()
+                    except Exception:
+                        pass
+                    try:
+                        obj.deleteLater()
+                    except Exception:
+                        pass
+            self._vao = None
+            self._program = None
+            self._uniform_locs = {}
+            self._destroy_textures()
             self._gl_ready = False
             self._fail(f"GPU renderer unavailable: {exc}")
 
@@ -629,9 +646,51 @@ class VolumeRenderWidget(QOpenGLWidget):
                     tex.destroy()
                 except Exception:
                     pass
+                try:
+                    tex.deleteLater()
+                except Exception:
+                    pass
                 setattr(self, attr, None)
         self._tex_volume_dims = None
         self._tex_slice_dims = None
+        self._tex_volume_key = None
+        self._tex_slice_key = None
+        self._rgba_volume = None
+        self._rgba_slice = None
+
+    def _destroy_gl_resources(self) -> None:
+        """Release textures, VAO and shader program with a current GL context.
+
+        Safe to call when the widget was never shown or the GL context failed.
+        """
+        has_context = False
+        try:
+            ctx = self.context()
+            if ctx is not None and ctx.isValid():
+                self.makeCurrent()
+                has_context = True
+        except Exception:
+            has_context = False
+        self._destroy_textures()
+        for attr in ("_vao", "_program"):
+            obj = getattr(self, attr, None)
+            if obj is not None:
+                try:
+                    obj.release()
+                except Exception:
+                    pass
+                try:
+                    obj.deleteLater()
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+        self._uniform_locs = {}
+        self._gl_ready = False
+        if has_context:
+            try:
+                self.doneCurrent()
+            except Exception:
+                pass
 
     def _ensure_volume_texture(self, rgba: np.ndarray) -> None:
         ny, nz, nx = rgba.shape[:3]
@@ -1046,7 +1105,7 @@ class VolumeRenderWidget(QOpenGLWidget):
         super().wheelEvent(event)
 
     def closeEvent(self, event) -> None:
-        self._destroy_textures()
+        self._destroy_gl_resources()
         super().closeEvent(event)
 
 

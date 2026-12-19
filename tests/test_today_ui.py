@@ -795,3 +795,271 @@ def test_rapid_refresh_scroll_timer_does_not_use_deleted_scrollbar(app, tmp_path
     workspace.refresh()
     flush(app)
     assert workspace._hourly_scroll is not None
+
+
+# ---------------------------------------------------------------------------
+# Obsidian/teal upgrade: custom widgets, tactical pills, compact rail mode
+# ---------------------------------------------------------------------------
+def test_custom_meteorological_widgets_paint_and_report_state(app):
+    from mist_weather.contracts import SpcLocationRisk, StormCellTrack
+    from mist_weather.ui.widgets import (
+        AqiBadge,
+        AlertMiniMap,
+        DryWindowHeatbar,
+        PressureTrendBadge,
+        SevereAlertMiniMapCard,
+        SpcRiskPill,
+        SplineForecastChart,
+        StormCellPill,
+        TempRangeBar,
+        UvBadge,
+        alert_polygon_rings,
+    )
+
+    # GeoJSON polygon extraction that tolerates missing geometry.
+    geometry = {"type": "Polygon", "coordinates": [[
+        [-105.2, 39.6], [-104.8, 39.6], [-104.8, 39.9], [-105.2, 39.9], [-105.2, 39.6],
+    ]]}
+    rings = alert_polygon_rings(geometry)
+    assert len(rings) == 1 and len(rings[0]) == 5
+    assert alert_polygon_rings(None) == [] and alert_polygon_rings({"type": "Point", "coordinates": [0, 0]}) == []
+
+    # Alert mini-map + severe card with countdown and fallback polygon.
+    minimap = AlertMiniMap()
+    minimap.resize(240, 100)
+    minimap.set_geometry(geometry, (39.74, -104.99))
+    assert minimap.has_geometry and not minimap.grab().toImage().isNull()
+    minimap.set_geometry(None, (39.74, -104.99))
+    assert not minimap.has_geometry and not minimap.grab().toImage().isNull()
+    card = SevereAlertMiniMapCard()
+    card.resize(260, 190)
+    now = utcnow()
+    alert = OfficialAlert(
+        id="urn:test-watch", event="Severe Thunderstorm Watch", source_id="urn:test-watch",
+        expires=now + timedelta(hours=2, minutes=15), geometry=geometry, area_desc="Test County",
+    )
+    card.set_alert(alert, now=now, tz="America/Denver", location=(39.74, -104.99))
+    assert "SEVERE THUNDERSTORM WATCH" in card.title_label.text()
+    assert not card.event_pill.isHidden()
+    assert card.rings and len(card.rings[0]) == 5
+    assert "2h" in card.countdown.text() and "remaining" in card.countdown.text()
+    assert "EXP" in card.meta_label.text()
+    assert not card.grab().toImage().isNull()
+    card.set_alert(OfficialAlert(id="urn:x", event="Flash Flood Warning", expires=now - timedelta(minutes=1)),
+                   now=now, tz="UTC")
+    assert card.countdown.text() == "EXPIRED"
+    card.set_alert(None)
+    assert card.countdown.text() == "" and card.event_pill.isHidden()
+
+    # SPC risk pill: hidden when no risk, official colors and label otherwise.
+    spc = SpcRiskPill()
+    assert spc.isHidden()
+    spc.set_risk(SpcLocationRisk(day1_label="SLGT", day1_rank=3, day2_label=None, active_prob_tags=[]))
+    assert not spc.isHidden() and spc.text() == "SPC DAY 1 · SLGT"
+    assert spc.color == "#facc15"
+    spc.set_risk("HIGH", day=2)
+    assert spc.text() == "SPC DAY 2 · HIGH" and spc.color == "#e879f9"
+    spc.set_risk(None)
+    assert spc.isHidden()
+
+    # Storm-cell ETA pill.
+    cell_pill = StormCellPill()
+    assert cell_pill.isHidden()
+    cell = StormCellTrack(cell_id="KFTG-04", centroid_lat=39.5, centroid_lon=-104.5,
+                          peak_dbz=64.0, echo_top_km=12.4, speed_mph=28.0, heading_deg=135.0,
+                          eta_minutes=22.0, closest_approach_nm=14.0)
+    cell_pill.set_cell(cell)
+    assert not cell_pill.isHidden()
+    assert cell_pill.text() == "CELL KFTG-04 · 64 dBZ · ETA 22m"
+    cell_pill.set_cell(None)
+    assert cell_pill.isHidden()
+
+    # Metric badges.
+    aqi = AqiBadge(); uv = UvBadge(); pressure = PressureTrendBadge()
+    aqi.set_aqi(42)
+    assert aqi.text() == "AQI 42 · Good"
+    aqi.set_aqi(None)
+    assert aqi.text() == "AQI —"
+    uv.set_uv(6.4)
+    assert "UV 6.4" in uv.text() and "High" in uv.text()
+    pressure.set_trend(0.04, "inHg")
+    assert pressure.arrow == "▲" and "rising" in pressure.text()
+    pressure.set_trend(-0.03)
+    assert pressure.arrow == "▼" and "falling" in pressure.text()
+    pressure.set_trend(None)
+    assert pressure.arrow == "→"
+
+    # Temperature range bar.
+    bar = TempRangeBar()
+    bar.resize(120, 8)
+    bar.set_range(55.0, 85.0, 72.0, "F")
+    assert not bar.grab().toImage().isNull()
+    bar.set_range(None, None, None)
+    assert not bar.grab().toImage().isNull()
+
+
+def test_dry_window_heatbar_scores_favorable_and_poor_hours(app):
+    from mist_weather.ui.widgets import DryWindowHeatbar
+
+    now = datetime(2026, 6, 18, 18, 0, tzinfo=timezone.utc)  # 12 PM Denver
+    periods = [local_hour_period(18, h, pop=pop, wind=wind) for h, pop, wind in (
+        (12, 5, 6), (13, 10, 7), (14, 45, 8), (15, 8, 9), (16, 60, 12), (17, 10, 8),
+    )]
+    heatbar = DryWindowHeatbar()
+    heatbar.resize(280, 58)
+    preset = DryWindowPreset("Test", max_precip_prob=20.0, max_wind_mph=15.0, min_duration_hours=2)
+    heatbar.set_periods(periods, "America/Denver", preset=preset, now=now)
+    assert len(heatbar.segments) == 6
+    statuses = [seg["status"] for seg in heatbar.segments]
+    assert statuses == ["good", "good", "poor", "good", "poor", "good"]
+    assert heatbar.good_count == 4
+    assert heatbar.score_percent == 67
+    assert heatbar.headline_text == "67% FAVORABLE WINDOW"
+    assert "–" in heatbar.window_text
+    assert not heatbar.grab().toImage().isNull()
+
+    # Empty and all-poor inputs stay crash-free and honest.
+    heatbar.set_periods([], "UTC", preset=preset, now=now)
+    assert heatbar.score_percent is None and heatbar.segments == []
+    assert not heatbar.grab().toImage().isNull()
+    poor = [local_hour_period(18, 12, pop=95, wind=30)]
+    heatbar.set_periods(poor, "America/Denver", preset=preset, now=now)
+    assert heatbar.headline_text == "NO FAVORABLE WINDOW" and heatbar.window_text == ""
+    assert not heatbar.grab().toImage().isNull()
+
+
+def test_compact_spline_chart_paints_with_hover_and_gaps(app):
+    from mist_weather.ui.widgets import SplineForecastChart
+
+    bundle = sample_weather_bundle()
+    periods = sorted(bundle.snapshot.hourly, key=lambda p: p.start)[:48]
+    chart = SplineForecastChart()
+    chart.resize(290, 132)
+    chart.set_periods(periods, "America/Denver", temperature_unit="F")
+    assert chart.period_count() == len(periods)
+    assert chart.missing_pop_count >= 1
+    image = chart.grab().toImage()
+    assert not image.isNull()
+    # Hover crosshair path is exercised through the same index lookup used by mouseMoveEvent.
+    idx = chart.index_at(chart.width() / 2.0)
+    assert 0 <= idx < len(periods)
+    chart.hover_index = idx
+    chart.update()
+    flush(app)
+    assert not chart.grab().toImage().isNull()
+    chart.leaveEvent(None)
+    assert chart.hover_index == -1
+    chart.set_periods([], "UTC")
+    assert not chart.grab().toImage().isNull()
+
+
+def test_today_compact_rail_mode_renders_and_accepts_tactical_feeds(app, tmp_path):
+    from mist_weather.contracts import SpcLocationRisk, StormCellTrack
+    from mist_weather.ui.widgets import DryWindowHeatbar, SpcRiskPill, SplineForecastChart, StormCellPill
+
+    state = make_sample_state(tmp_path)
+    workspace = TodayWorkspace(state, compact=True)
+    workspace.resize(300, 900)
+    workspace.show()
+    flush(app)
+
+    assert workspace.compact is True
+    assert workspace.place_combo is not None
+    assert workspace.findChild(QLabel, "currentTemp").text() == "68°"
+    assert "Cedar Valley" in workspace.findChild(QLabel, "currentLocation").text()
+    assert workspace.findChild(QLabel, "dryWindowHeadline").text()
+    heatbar = workspace.findChild(DryWindowHeatbar, "dryWindowHeatbar")
+    assert heatbar is not None and workspace.heatbar is heatbar
+    assert heatbar.segments and workspace.findChild(QLabel, "dryWindowDetail").text()
+    spline = workspace.findChild(SplineForecastChart, "compactSplineChart")
+    assert spline is not None and workspace.spline_chart is spline
+    assert spline.period_count() > 0
+    assert not workspace.grab().toImage().isNull()
+
+    # Tactical feeds before/after rebuild stay wired to the pills.
+    spc_pill = workspace.findChild(SpcRiskPill, "spcRiskPill")
+    cell_pill = workspace.findChild(StormCellPill, "stormCellPill")
+    assert spc_pill is not None and spc_pill.isHidden()
+    assert cell_pill is not None and cell_pill.isHidden()
+    workspace.set_spc_risk(SpcLocationRisk(day1_label="ENH", day1_rank=4))
+    cell = StormCellTrack(cell_id="KFTG-04", centroid_lat=39.5, centroid_lon=-104.5,
+                          peak_dbz=64.0, echo_top_km=12.4, speed_mph=28.0, heading_deg=135.0,
+                          eta_minutes=22.0, closest_approach_nm=14.0)
+    workspace.set_approaching_cell(cell)
+    assert not workspace.spc_pill.isHidden()
+    assert workspace.spc_pill.text() == "SPC DAY 1 · ENH"
+    assert not workspace.cell_pill.isHidden()
+    assert workspace.cell_pill.text() == "CELL KFTG-04 · 64 dBZ · ETA 22m"
+
+    # A rebuild (e.g. refresh) must reapply the stored tactical feeds.
+    workspace.refresh()
+    flush(app)
+    assert workspace.spc_pill is not None and workspace.spc_pill.text() == "SPC DAY 1 · ENH"
+    assert workspace.cell_pill is not None and not workspace.cell_pill.isHidden()
+    assert workspace.heatbar is not None and workspace.heatbar.segments
+    assert not workspace.grab().toImage().isNull()
+
+    # Narrow width stress paint: never throws or collapses to a null image.
+    workspace.resize(260, 700)
+    flush(app)
+    assert not workspace.grab().toImage().isNull()
+
+
+def test_compact_rail_shows_active_alert_minimap_and_handles_no_snapshot(app, tmp_path):
+    from mist_weather.ui.widgets import AlertMiniMap
+
+    state = make_sample_state(tmp_path)
+    now = utcnow()
+    alert = OfficialAlert(
+        id="urn:test-watch", event="Severe Thunderstorm Watch", source_id="urn:test-watch",
+        expires=now + timedelta(hours=3, minutes=42),
+        geometry={"type": "Polygon", "coordinates": [[
+            [-105.2, 39.6], [-104.8, 39.6], [-104.8, 39.9], [-105.2, 39.9], [-105.2, 39.6],
+        ]]},
+        area_desc="Denver County",
+    )
+    state.alerts = AlertFeed(state="active", alerts=[alert], fetched_at=now, valid_at=now, detail="1 active alert")
+    workspace = TodayWorkspace(state, compact=True)
+    workspace.resize(300, 900)
+    workspace.show()
+    flush(app)
+    minimap = workspace.findChild(AlertMiniMap, "alertMiniMap")
+    assert minimap is not None and minimap.has_geometry and minimap.rings
+    assert workspace.alert_minimap is minimap
+    labels = [w.text() for w in workspace.findChildren(QLabel)]
+    assert any("SEVERE THUNDERSTORM WATCH" in text for text in labels)
+    assert any("remaining" in text for text in labels)
+    assert not workspace.grab().toImage().isNull()
+
+    # Compact mode with no snapshot keeps a clean placeholder, never stale data.
+    empty_state = AppState(home=tmp_path, offline=True, place_id=SAMPLE_PLACE.id)
+    empty_state.snapshot = None
+    empty_state.alerts = None
+    empty_state.weather_loading = False
+    empty_state.weather_error = ""
+    empty = TodayWorkspace(empty_state, compact=True)
+    empty.resize(300, 700)
+    empty.show()
+    flush(app)
+    assert empty.findChild(QLabel, "emptyStateTitle") is not None
+    assert empty.findChild(QLabel, "currentTemp") is None
+    assert not empty.grab().toImage().isNull()
+
+
+def test_full_today_exposes_spc_and_cell_pills_and_daily_range_bars(app, tmp_path):
+    from mist_weather.contracts import SpcLocationRisk, StormCellTrack
+    from mist_weather.ui.widgets import SpcRiskPill, StormCellPill, TempRangeBar
+
+    state = make_sample_state(tmp_path)
+    workspace = make_workspace(app, state)
+    assert workspace.findChild(SpcRiskPill, "spcRiskPill") is not None
+    assert workspace.findChild(StormCellPill, "stormCellPill") is not None
+    assert workspace.findChildren(TempRangeBar, "dailyTempRange")
+    workspace.set_spc_risk(SpcLocationRisk(day1_label="MRGL", day1_rank=2))
+    workspace.set_approaching_cell(StormCellTrack(cell_id="KFTG-01", peak_dbz=58.0, eta_minutes=40.0))
+    assert workspace.spc_pill is not None and workspace.spc_pill.text() == "SPC DAY 1 · MRGL"
+    assert workspace.cell_pill is not None and "ETA 40m" in workspace.cell_pill.text()
+    workspace.set_spc_risk(None)
+    workspace.set_approaching_cell(None)
+    assert workspace.spc_pill.isHidden() and workspace.cell_pill.isHidden()
+    assert not workspace.grab().toImage().isNull()

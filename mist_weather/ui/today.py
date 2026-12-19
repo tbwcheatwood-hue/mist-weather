@@ -411,7 +411,8 @@ class TodayWorkspace(QWidget):
         self._scroll_timer.setSingleShot(True)
         self._scroll_timer.timeout.connect(self._apply_pending_scroll)
         self.setObjectName("todayWorkspace")
-        self.setMinimumWidth(260 if self.compact else 640)
+        self.setMinimumWidth(240 if self.compact else 480)
+        self._narrow_columns: bool | None = None
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
         root = QVBoxLayout(self)
@@ -432,6 +433,8 @@ class TodayWorkspace(QWidget):
         subtitle = QLabel("Useful before it’s spectacular")
         subtitle.setObjectName("small")
         subtitle.setProperty("role", "todaySubtitle")
+        subtitle.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self._subtitle = subtitle
         title_col.addWidget(title)
         title_col.addWidget(subtitle)
         h.addLayout(title_col)
@@ -443,7 +446,7 @@ class TodayWorkspace(QWidget):
 
         self.place_combo = QComboBox()
         self.place_combo.setObjectName("placeCombo")
-        self.place_combo.setMinimumWidth(250)
+        self.place_combo.setMinimumWidth(170)
         self.place_combo.setAccessibleName("Choose location")
         self.place_combo.setToolTip("Choose a real U.S. city for live NWS data, or the clearly labeled sample city.")
         h.addWidget(self.place_combo)
@@ -692,18 +695,16 @@ class TodayWorkspace(QWidget):
         elif replay_mode:
             v.addWidget(self._build_replay_banner())
 
-        columns = QHBoxLayout()
-        columns.setSpacing(16)
-        columns.setAlignment(Qt.AlignTop)
-
+        narrow = self.width() < 900
+        self._narrow_columns = narrow
+        if hasattr(self, "_subtitle"):
+            self._subtitle.setVisible(not narrow)
         left = QVBoxLayout()
         left.setSpacing(12)
         left.addWidget(self._build_current_card(snapshot, sample))
         left.addWidget(self._build_supplemental_card(snapshot))
         left_wrap = QWidget()
         left_wrap.setLayout(left)
-        left_wrap.setFixedWidth(334)
-        columns.addWidget(left_wrap, 0, Qt.AlignTop)
 
         right = QVBoxLayout()
         right.setSpacing(12)
@@ -715,10 +716,26 @@ class TodayWorkspace(QWidget):
         right.addWidget(self._build_daily_card(snapshot))
         right_wrap = QWidget()
         right_wrap.setLayout(right)
-        right_wrap.setMinimumWidth(360)
-        columns.addWidget(right_wrap, 1)
 
-        v.addLayout(columns)
+        if narrow:
+            # Stacked single-column layout for narrow center panes (1280x720).
+            columns = QVBoxLayout()
+            columns.setSpacing(12)
+            columns.setAlignment(Qt.AlignTop)
+            left_wrap.setMinimumWidth(0)
+            right_wrap.setMinimumWidth(0)
+            columns.addWidget(left_wrap)
+            columns.addWidget(right_wrap)
+            v.addLayout(columns)
+        else:
+            columns = QHBoxLayout()
+            columns.setSpacing(16)
+            columns.setAlignment(Qt.AlignTop)
+            left_wrap.setFixedWidth(334)
+            columns.addWidget(left_wrap, 0, Qt.AlignTop)
+            right_wrap.setMinimumWidth(360)
+            columns.addWidget(right_wrap, 1)
+            v.addLayout(columns)
         v.addWidget(self._build_footer(snapshot, sample))
         scroll.setWidget(content)
         self.body_layout.addWidget(scroll)
@@ -726,6 +743,17 @@ class TodayWorkspace(QWidget):
 
         if self.state.selected_period_key in self._row_map:
             self._scroll_to_selected()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if self.compact or not hasattr(self, "body_layout"):
+            return
+        narrow = self.width() < 900
+        sub = getattr(self, "_subtitle", None)
+        if sub is not None and sub.isHidden() == (not narrow):
+            sub.setVisible(not narrow)
+        if self._narrow_columns is not None and narrow != self._narrow_columns:
+            QTimer.singleShot(0, self._rebuild)
 
     # ---- tactical live feeds (SPC outlook, approaching cell) ----------
     def set_spc_risk(self, risk: SpcLocationRisk | None) -> None:

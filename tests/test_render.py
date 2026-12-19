@@ -512,6 +512,8 @@ def test_colorbar_and_storm_lab_tactical_hooks_controls_transport(volume, tmp_pa
     monkeypatch.setenv("MIST_DISABLE_NOTIFY", "1")
     monkeypatch.setenv("MIST_DISABLE_LIVE_RADAR", "1")
     monkeypatch.setenv("MIST_DISABLE_LIVE_TILES", "1")
+    # This test asserts the software fallback readout; force it even on hosts with GL.
+    monkeypatch.setenv("MIST_NO_3D", "1")
     from mist_weather.contracts import LightningStrike, StormCellTrack
     from mist_weather.providers.places import SAMPLE_PLACE
     from mist_weather.radar.storm_cells import StormCellTracker

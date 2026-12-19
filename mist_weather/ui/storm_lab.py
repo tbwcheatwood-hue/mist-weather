@@ -15,6 +15,7 @@ from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -61,6 +62,100 @@ except Exception:  # pragma: no cover - only on a broken Qt install
     VolumeRenderWidget = None  # type: ignore
 
 from ..render.fallback import FallbackSliceWidget
+
+
+class _ReflowRows(QWidget):
+    """Container that wraps its children into independent rows when width is tight."""
+
+    def __init__(self, parent=None, *, h_spacing: int = 6, v_spacing: int = 6):
+        super().__init__(parent)
+        self._items: list[QWidget] = []
+        self._h = int(h_spacing)
+        self._v = int(v_spacing)
+        self._sig: tuple | None = None
+        self._busy = False
+        self._rows_layout = QVBoxLayout(self)
+        self._rows_layout.setContentsMargins(0, 0, 0, 0)
+        self._rows_layout.setSpacing(self._v)
+        self._rows: list[QHBoxLayout] = []
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
+
+    def add(self, widget: QWidget | None) -> None:
+        if widget is None:
+            return
+        self._items.append(widget)
+        self._reflow(force=True)
+
+    def refresh(self) -> None:
+        self._reflow(force=True)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._reflow()
+
+    def _clear_rows(self) -> None:
+        while self._rows_layout.count():
+            item = self._rows_layout.takeAt(0)
+            lay = item.layout()
+            if lay is not None:
+                while lay.count():
+                    li = lay.takeAt(0)
+                    w = li.widget()
+                    if w is not None:
+                        w.setParent(self)
+                        w.hide()
+            else:
+                w = item.widget()
+                if w is not None:
+                    w.setParent(self)
+                    w.hide()
+        self._rows = []
+
+    def _reflow(self, force: bool = False) -> None:
+        if self._busy:
+            return
+        width = max(1, self.width())
+        rows: list[list[QWidget]] = []
+        cur: list[QWidget] = []
+        used = 0
+        for w in self._items:
+            if bool(w.property("reflow_hidden")):
+                continue
+            need = max(24, min(int(w.sizeHint().width()), 230))
+            if cur and used + need + self._h > width:
+                rows.append(cur)
+                cur = []
+                used = 0
+            cur.append(w)
+            used += need + self._h
+        if cur:
+            rows.append(cur)
+        sig = tuple(tuple(id(w) for w in row) for row in rows)
+        if not force and sig == self._sig:
+            return
+        self._sig = sig
+        self._busy = True
+        try:
+            self._clear_rows()
+            for row in rows:
+                row_lay = QHBoxLayout()
+                row_lay.setContentsMargins(0, 0, 0, 0)
+                row_lay.setSpacing(self._h)
+                for w in row:
+                    w.setParent(self)
+                    row_lay.addWidget(w)
+                    w.show()
+                row_lay.addStretch(1)
+                self._rows_layout.addLayout(row_lay)
+                self._rows.append(row_lay)
+            for w in self._items:
+                if bool(w.property("reflow_hidden")):
+                    if w.parent() is None:
+                        w.setParent(self)
+                    w.hide()
+        finally:
+            self._busy = False
+        self.updateGeometry()
 
 
 class ColorbarWidget(QWidget):
@@ -299,6 +394,7 @@ class StormLabWorkspace(QWidget):
         self._sync_slice()
         self._sync_play_state()
         self._sync_transport()
+        self._apply_responsive_layout()
 
         # Periodic renderer telemetry (FPS + GPU vs fallback).
         self._telemetry_timer = QTimer(self)
@@ -325,9 +421,11 @@ class StormLabWorkspace(QWidget):
         hl.setContentsMargins(12, 8, 12, 8)
         hl.setSpacing(6)
 
-        top_row = QHBoxLayout()
-        top_row.setSpacing(10)
-        titles = QVBoxLayout()
+        header_flow = _ReflowRows(h_spacing=6, v_spacing=6)
+        self._header_flow = header_flow
+        titles_wrap = QWidget()
+        titles = QVBoxLayout(titles_wrap)
+        titles.setContentsMargins(0, 0, 0, 0)
         titles.setSpacing(0)
         self.title_label = QLabel("STORM LAB 3D · KTLX")
         self.title_label.setStyleSheet(f"font-size: 13px; font-weight: 800; color: {TEXT_PRIMARY}; letter-spacing: 0.6px;")
@@ -335,90 +433,97 @@ class StormLabWorkspace(QWidget):
         self.subtitle_label = QLabel("VOLUMETRIC CELL SCAN · VCP —")
         self.subtitle_label.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px; font-weight: 600; letter-spacing: 0.5px;")
         titles.addWidget(self.subtitle_label)
-        top_row.addLayout(titles, 0)
+        titles_wrap.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
+        header_flow.add(titles_wrap)
 
+        loc_wrap = QWidget()
+        loc_lay = QHBoxLayout(loc_wrap)
+        loc_lay.setContentsMargins(0, 0, 0, 0)
+        loc_lay.setSpacing(4)
         loc_label = QLabel("LOC")
         loc_label.setObjectName("small")
-        top_row.addWidget(loc_label)
+        loc_lay.addWidget(loc_label)
         self.location_combo = QComboBox()
         self.location_combo.setObjectName("stormLocationSwitcher")
-        self.location_combo.setMinimumWidth(150)
+        self.location_combo.setMinimumWidth(120)
+        self.location_combo.setMinimumContentsLength(10)
+        self.location_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.location_combo.setAccessibleName("Choose location for Storm Lab")
         self.location_combo.setToolTip("Switch the active location. Today, Radar Room and Storm Lab stay in sync.")
         self.location_combo.currentIndexChanged.connect(self._on_location_combo_changed)
-        top_row.addWidget(self.location_combo, 0)
+        loc_lay.addWidget(self.location_combo)
+        header_flow.add(loc_wrap)
 
         self.source_combo = QComboBox()
         self.source_combo.setToolTip("Choose the latest live NEXRAD volume or a historical storm replay.")
         self.source_combo.addItem("Live NEXRAD (latest scan)", "live")
         self.source_combo.addItem("Historical Storm Replays · KTLX 20 May 2013", "replay")
-        self.source_combo.setMinimumWidth(190)
-        top_row.addWidget(self.source_combo, 1)
+        self.source_combo.setMinimumWidth(130)
+        self.source_combo.setMinimumContentsLength(14)
+        self.source_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        header_flow.add(self.source_combo)
         self.site_combo = QComboBox()
         self.site_combo.setToolTip("Nearest WSR-88D radar sites for the active location. Pick one to load its latest volume.")
-        self.site_combo.setMinimumWidth(150)
-        top_row.addWidget(self.site_combo, 1)
+        self.site_combo.setMinimumWidth(110)
+        self.site_combo.setMinimumContentsLength(10)
+        self.site_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        header_flow.add(self.site_combo)
 
         self.timestep_label = QLabel("TIMESTEP: 12:15 PM MST (0m ago)")
         self.timestep_label.setStyleSheet(
             f"color: {TEXT_SECONDARY}; font-size: 10px; font-weight: 700; padding: 3px 8px; "
             "background: rgba(45,212,191,0.08); border: 1px solid rgba(45,212,191,0.25); border-radius: 5px;"
         )
-        top_row.addWidget(self.timestep_label, 0)
+        header_flow.add(self.timestep_label)
 
         self.mode_pill = Pill("HISTORICAL REPLAY", "amber")
-        top_row.addWidget(self.mode_pill)
+        header_flow.add(self.mode_pill)
         self.render_pill = Pill("GPU", "muted")
-        top_row.addWidget(self.render_pill)
-        hl.addLayout(top_row)
+        header_flow.add(self.render_pill)
 
-        tools_row = QHBoxLayout()
-        tools_row.setSpacing(6)
         self.data_btn = QPushButton("Data View")
         self.data_btn.setProperty("role", "seg")
         self.data_btn.setProperty("active", "true")
         self.data_btn.setToolTip("Instrument colours and gridded estimates only. No illustrative clouds.")
         self.data_btn.clicked.connect(lambda: self.set_cinematic(False))
-        tools_row.addWidget(self.data_btn)
+        header_flow.add(self.data_btn)
         self.cine_btn = QPushButton("Cinematic")
         self.cine_btn.setProperty("role", "seg")
         self.cine_btn.setToolTip("Adds atmospheric lighting and illustrative clouds. Clouds are labelled as not measured.")
         self.cine_btn.clicked.connect(lambda: self.set_cinematic(True))
-        tools_row.addWidget(self.cine_btn)
+        header_flow.add(self.cine_btn)
         self.view_pill = Pill("DATA VIEW", "muted")
-        tools_row.addWidget(self.view_pill)
-        tools_row.addSpacing(6)
+        header_flow.add(self.view_pill)
         self.lightning_chip = QPushButton("LIGHTNING PULSES")
         self.lightning_chip.setProperty("role", "chip")
         self.lightning_chip.setCheckable(True)
         self.lightning_chip.setChecked(True)
         self.lightning_chip.setToolTip("Toggle lightning flash illumination on the volumetric storm and baseplate.")
         self.lightning_chip.toggled.connect(self.set_show_lightning)
-        tools_row.addWidget(self.lightning_chip)
+        header_flow.add(self.lightning_chip)
         self.cones_chip = QPushButton("CELL CONES")
         self.cones_chip.setProperty("role", "chip")
         self.cones_chip.setCheckable(True)
         self.cones_chip.setChecked(True)
         self.cones_chip.setToolTip("Toggle tracked storm-cell motion vectors and forecast cones.")
         self.cones_chip.toggled.connect(self.set_show_cell_cones)
-        tools_row.addWidget(self.cones_chip)
-        tools_row.addSpacing(6)
+        header_flow.add(self.cones_chip)
         self.live_info_label = QLabel("Live scan: waiting for radar site")
         self.live_info_label.setObjectName("small")
         self.live_info_label.setWordWrap(False)
         self.live_info_label.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px;")
-        tools_row.addWidget(self.live_info_label, 1)
+        header_flow.add(self.live_info_label)
         self.live_refresh_btn = QPushButton("Refresh live scan")
         self.live_refresh_btn.setProperty("role", "ghost")
         self.live_refresh_btn.setToolTip("Fetch the newest NEXRAD Level II volume from NOAA's public S3 mirror (background worker).")
         self.live_refresh_btn.clicked.connect(self.refresh_live)
-        tools_row.addWidget(self.live_refresh_btn)
+        header_flow.add(self.live_refresh_btn)
         self.fallback_btn = QPushButton("Use 2D fallback")
         self.fallback_btn.setProperty("role", "ghost")
         self.fallback_btn.setToolTip("Force the QPainter 2D slice fallback, the same path used when OpenGL 3.3 is unavailable.")
         self.fallback_btn.clicked.connect(self._force_fallback_view)
-        tools_row.addWidget(self.fallback_btn)
-        hl.addLayout(tools_row)
+        header_flow.add(self.fallback_btn)
+        hl.addWidget(header_flow)
         root.addWidget(header)
 
         # ---- Viewport + live banner ----------------------------------
@@ -509,8 +614,14 @@ class StormLabWorkspace(QWidget):
         dl.setContentsMargins(12, 8, 12, 8)
         dl.setSpacing(6)
 
-        controls_row = QHBoxLayout()
-        controls_row.setSpacing(14)
+        self._controls_grid = QGridLayout()
+        self._controls_grid.setContentsMargins(0, 0, 0, 0)
+        self._controls_grid.setHorizontalSpacing(14)
+        self._controls_grid.setVerticalSpacing(6)
+        self._controls_host = QWidget()
+        self._controls_host.setLayout(self._controls_grid)
+        self._controls_blocks: list[QWidget] = []
+        self._controls_cols = -1
         # dBZ threshold.
         thr_col = QVBoxLayout()
         thr_col.setSpacing(2)
@@ -531,7 +642,11 @@ class StormLabWorkspace(QWidget):
         self.threshold_slider.valueChanged.connect(self._on_threshold)
         self.threshold_slider.setMinimumWidth(180)
         thr_col.addWidget(self.threshold_slider)
-        controls_row.addLayout(thr_col, 2)
+        thr_wrap = QWidget()
+        thr_wrap.setLayout(thr_col)
+        thr_wrap.setMinimumWidth(150)
+        thr_wrap.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self._controls_blocks.append(thr_wrap)
 
         # Cut-plane / RHI.
         cut_col = QVBoxLayout()
@@ -540,6 +655,7 @@ class StormLabWorkspace(QWidget):
         cut_lbl = QLabel("CUT-PLANE ELEVATION / RHI")
         cut_lbl.setObjectName("small")
         cut_lbl.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 9px; font-weight: 700; letter-spacing: 0.5px;")
+        self._cut_caption = cut_lbl
         cut_top.addWidget(cut_lbl)
         cut_top.addStretch(1)
         self.slice_axis_combo = QComboBox()
@@ -551,6 +667,8 @@ class StormLabWorkspace(QWidget):
         self.slice_axis_label = QLabel("Latitude")
         self.slice_axis_label.setObjectName("small")
         self.slice_axis_label.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px;")
+        # Redundant with the axis combo text ("Latitude cut (E–W)"); hidden to fit the deck.
+        self.slice_axis_label.setVisible(False)
         cut_top.addWidget(self.slice_axis_label)
         self.slice_label = QLabel("35.340°N")
         self.slice_label.setStyleSheet(f"color: {ACCENT}; font-weight: 800; font-size: 11px;")
@@ -562,7 +680,11 @@ class StormLabWorkspace(QWidget):
         self.slice_slider.valueChanged.connect(self._on_slice_slider)
         self.slice_slider.setMinimumWidth(180)
         cut_col.addWidget(self.slice_slider)
-        controls_row.addLayout(cut_col, 2)
+        cut_wrap = QWidget()
+        cut_wrap.setLayout(cut_col)
+        cut_wrap.setMinimumWidth(220)
+        cut_wrap.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self._controls_blocks.append(cut_wrap)
 
         # Elevation lock.
         elev_col = QVBoxLayout()
@@ -585,7 +707,11 @@ class StormLabWorkspace(QWidget):
         self.elevation_slider.setToolTip("Constant-altitude plane in km MSL. Moving it turns the elevation lock on.")
         self.elevation_slider.valueChanged.connect(self._on_elevation_slider)
         elev_col.addWidget(self.elevation_slider)
-        controls_row.addLayout(elev_col, 1)
+        elev_wrap = QWidget()
+        elev_wrap.setLayout(elev_col)
+        elev_wrap.setMinimumWidth(140)
+        elev_wrap.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self._controls_blocks.append(elev_wrap)
 
         # Renderer readout.
         rend_col = QVBoxLayout()
@@ -598,16 +724,20 @@ class StormLabWorkspace(QWidget):
         self.render_status.setWordWrap(True)
         self.render_status.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px;")
         rend_col.addWidget(self.render_status)
-        controls_row.addLayout(rend_col, 1)
-        dl.addLayout(controls_row)
+        rend_wrap = QWidget()
+        rend_wrap.setLayout(rend_col)
+        rend_wrap.setMinimumWidth(140)
+        rend_wrap.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self._controls_blocks.append(rend_wrap)
+        dl.addWidget(self._controls_host)
 
         # Camera presets + Data/Cinematic view row.
-        cam_row = QHBoxLayout()
-        cam_row.setSpacing(5)
+        cam_flow = _ReflowRows(h_spacing=5, v_spacing=5)
+        self._cam_flow = cam_flow
         cam_lbl = QLabel("CAMERA")
         cam_lbl.setObjectName("small")
         cam_lbl.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 9px; font-weight: 700;")
-        cam_row.addWidget(cam_lbl)
+        cam_flow.add(cam_lbl)
         self.camera_buttons: dict[str, QPushButton] = {}
         for key, label in (
             ("perspective", "PERSPECTIVE"),
@@ -627,26 +757,25 @@ class StormLabWorkspace(QWidget):
                 "orbit_lock": "Lock to the orbit camera preset.",
             }[key])
             b.clicked.connect(lambda _=False, k=key: self._preset(k))
-            cam_row.addWidget(b)
+            cam_flow.add(b)
             self.camera_buttons[key] = b
-        cam_row.addStretch(1)
         # Legacy controls kept for API compatibility.
         self.reset_btn = QPushButton("Reset view")
         self.reset_btn.setProperty("role", "ghost")
         self.reset_btn.setToolTip("Reset the camera (double-click the view also resets it).")
         self.reset_btn.clicked.connect(self._reset_view)
-        cam_row.addWidget(self.reset_btn)
+        cam_flow.add(self.reset_btn)
         self.pitch_label = QLabel("24°")
         self.pitch_label.setObjectName("small")
-        cam_row.addWidget(self.pitch_label)
+        cam_flow.add(self.pitch_label)
         self.pitch_slider = QSlider(Qt.Horizontal)
         self.pitch_slider.setRange(4, 84)
         self.pitch_slider.setValue(24)
         self.pitch_slider.setFixedWidth(90)
         self.pitch_slider.setToolTip("Raise or lower the camera angle above the storm.")
         self.pitch_slider.valueChanged.connect(self._on_pitch)
-        cam_row.addWidget(self.pitch_slider)
-        dl.addLayout(cam_row)
+        cam_flow.add(self.pitch_slider)
+        dl.addWidget(cam_flow)
 
         # Full-width 10-75 dBZ colorbar.
         self.colorbar = ColorbarWidget()
@@ -730,6 +859,90 @@ class StormLabWorkspace(QWidget):
                 self.state.liveVolumeChanged.connect(self._on_state_live_volume)
             except Exception:
                 pass
+
+    # ---- responsive layout -------------------------------------------
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._apply_responsive_layout()
+
+    def _reflow_controls(self, cols: int) -> None:
+        grid = getattr(self, "_controls_grid", None)
+        blocks = getattr(self, "_controls_blocks", None)
+        if grid is None or not blocks:
+            return
+        cols = max(1, int(cols))
+        if cols == getattr(self, "_controls_cols", -1):
+            return
+        self._controls_cols = cols
+        while grid.count():
+            grid.takeAt(0)
+        for c in range(4):
+            grid.setColumnStretch(c, 0)
+        for i, blk in enumerate(blocks):
+            r, c = divmod(i, cols)
+            grid.addWidget(blk, r, c)
+        if cols >= 4:
+            for c, s in enumerate((4, 8, 4, 5)):
+                grid.setColumnStretch(c, s)
+        else:
+            grid.setColumnStretch(0, 3)
+            grid.setColumnStretch(1, 2)
+
+    def _apply_responsive_layout(self) -> None:
+        w = int(self.width())
+        h = int(self.height())
+        if w <= 0:
+            return
+        narrow = w < 950
+        for attr, visible in (
+            ("subtitle_label", not narrow),
+            ("timestep_label", not narrow),
+            ("view_pill", not narrow),
+            ("live_info_label", not narrow),
+            ("render_pill", not narrow),
+            ("reset_btn", not narrow),
+            ("pitch_label", not narrow),
+            ("pitch_slider", not narrow),
+            ("_cut_caption", not narrow),
+            ("slice_axis_label", not narrow),
+        ):
+            wdg = getattr(self, attr, None)
+            if wdg is None:
+                continue
+            wdg.setProperty("reflow_hidden", not visible)
+            if wdg.parent() is None and not visible:
+                # Hide unparented optionals now; the flow reparents them safely.
+                wdg.setVisible(False)
+            elif wdg.isHidden() == bool(visible):
+                wdg.setVisible(bool(visible))
+        for attr, max_w, min_w in (
+            ("location_combo", 150 if narrow else 16777215, 120 if narrow else 150),
+            ("source_combo", 160 if narrow else 16777215, 130 if narrow else 190),
+            ("site_combo", 130 if narrow else 16777215, 110 if narrow else 150),
+        ):
+            wdg = getattr(self, attr, None)
+            if wdg is None:
+                continue
+            policy = (QComboBox.AdjustToMinimumContentsLengthWithIcon if narrow
+                      else QComboBox.AdjustToContents)
+            if wdg.sizeAdjustPolicy() != policy:
+                wdg.setSizeAdjustPolicy(policy)
+            if wdg.maximumWidth() != max_w:
+                wdg.setMaximumWidth(max_w)
+            if wdg.minimumWidth() != min_w:
+                wdg.setMinimumWidth(min_w)
+        flow = getattr(self, "_header_flow", None)
+        if flow is not None:
+            flow.refresh()
+        cam = getattr(self, "_cam_flow", None)
+        if cam is not None:
+            cam.refresh()
+        self._reflow_controls(4 if w >= 1050 else 2)
+        if h > 0:
+            insp = getattr(self, "inspector", None)
+            show_insp = h >= 620
+            if insp is not None and insp.isHidden() == bool(show_insp):
+                insp.setVisible(bool(show_insp))
 
     # ---- state/mode helpers ------------------------------------------
     def _is_live_state(self) -> bool:

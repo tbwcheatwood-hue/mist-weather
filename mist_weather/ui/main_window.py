@@ -142,14 +142,24 @@ class SettingsDialog(QDialog):
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 16, 18, 14)
         root.setSpacing(12)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        body = QWidget()
+        body.setObjectName("settingsBody")
+        form = QVBoxLayout(body)
+        form.setContentsMargins(0, 0, 8, 0)
+        form.setSpacing(12)
 
         title = QLabel("Settings")
         title.setObjectName("pageTitle")
-        root.addWidget(title)
+        form.addWidget(title)
         note = QLabel("Changes are stored in your local MIST config. No cloud account or API key is used.")
         note.setObjectName("small")
         note.setWordWrap(True)
-        root.addWidget(note)
+        form.addWidget(note)
 
         # Units
         units = QFrame()
@@ -178,7 +188,7 @@ class SettingsDialog(QDialog):
         ul.addRow("Pressure", self.pressure_combo)
         ul.addRow("Distance", self.distance_combo)
         ul.addRow("Precipitation", self.precip_combo)
-        root.addWidget(units)
+        form.addWidget(units)
 
         # Polling
         poll = QFrame()
@@ -202,7 +212,7 @@ class SettingsDialog(QDialog):
         pl.addRow("Alerts polling interval", self.poll_alerts_spin)
         pl.addRow("Radar polling interval", self.poll_radar_spin)
         pl.addRow("Forecast / current polling", self.poll_forecast_spin)
-        root.addWidget(poll)
+        form.addWidget(poll)
 
         # AI
         ai = QFrame()
@@ -237,7 +247,7 @@ class SettingsDialog(QDialog):
         ai_note.setObjectName("small")
         ai_note.setWordWrap(True)
         al.addRow(ai_note)
-        root.addWidget(ai)
+        form.addWidget(ai)
 
         # Tray + notifications
         tray_box = QFrame()
@@ -257,7 +267,9 @@ class SettingsDialog(QDialog):
         for w in (self.notify_warning_check, self.notify_watch_check, self.notify_advisories_check,
                   self.tray_enabled_check, self.minimize_to_tray_check, self.close_to_tray_check):
             tl.addRow(w)
-        root.addWidget(tray_box)
+        form.addWidget(tray_box)
+        scroll.setWidget(body)
+        root.addWidget(scroll, 1)
 
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
         buttons.button(QDialogButtonBox.Save).setProperty("role", "primary")
@@ -265,6 +277,21 @@ class SettingsDialog(QDialog):
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
         self.load_from_config(config)
+        # Fit shorter laptop screens (1280x720): the form scrolls inside the dialog.
+        try:
+            from PySide6.QtGui import QGuiApplication
+            screen = QGuiApplication.primaryScreen()
+            if screen is not None:
+                avail = screen.availableGeometry()
+                h = max(420, min(880, int(avail.height()) - 60))
+                parent = self.parentWidget()
+                if parent is not None and parent.height() > 0:
+                    h = max(420, min(h, int(parent.height()) - 20))
+                w = max(520, min(580, int(avail.width()) - 80))
+                self.setMaximumHeight(h)
+                self.resize(w, h)
+        except Exception:
+            pass
 
     def load_from_config(self, config) -> None:
         c = config
@@ -1965,7 +1992,7 @@ class MainWindow(QMainWindow):
         self.telemetry_rail_scroll.setWidgetResizable(True)
         self.telemetry_rail_scroll.setFrameShape(QFrame.NoFrame)
         self.telemetry_rail_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.telemetry_rail_scroll.setMinimumWidth(262)
+        self.telemetry_rail_scroll.setMinimumWidth(240)
         self.telemetry_rail_scroll.setMaximumWidth(380)
         self.telemetry_rail = self._build_telemetry_rail()
         self.telemetry_rail_scroll.setWidget(self.telemetry_rail)
@@ -1995,6 +2022,8 @@ class MainWindow(QMainWindow):
         self.workstation_splitter.setStretchFactor(1, 1)
         self.workstation_splitter.setStretchFactor(2, 0)
         self.workstation_splitter.setSizes([300, 900, 340])
+        self._splitter_user_moved = False
+        self.workstation_splitter.splitterMoved.connect(self._on_splitter_moved)
         cr.addWidget(self.workstation_splitter)
         outer.addWidget(self.content_row, 1)
 
@@ -2339,6 +2368,40 @@ class MainWindow(QMainWindow):
                 updated.setText(f"Updated\n{txt}")
             else:
                 updated.setText("Updated\n—")
+
+    # ---- responsive workstation layout --------------------------------
+    def _on_splitter_moved(self, *_args) -> None:
+        self._splitter_user_moved = True
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._apply_responsive_layout()
+
+    def _apply_responsive_layout(self) -> None:
+        """Keep the three-pane workstation readable on 1280x720 and 1080p screens."""
+        w = int(self.width())
+        h = int(self.height())
+        if w <= 0 or h <= 0:
+            return
+        compact = w < 1440
+        dock = getattr(self, "timeline_dock", None)
+        if dock is not None:
+            show_dock = h >= 780
+            if dock.isHidden() == show_dock:
+                dock.setVisible(show_dock)
+        split = getattr(self, "workstation_splitter", None)
+        ai = getattr(self, "ai_pane", None)
+        if split is None or ai is None or getattr(self.state, "presentation", False):
+            return
+        if getattr(self, "_splitter_user_moved", False):
+            return
+        sizes = split.sizes()
+        if len(sizes) != 3 or ai.isHidden():
+            return
+        target_l, target_r = (262, 306) if compact else (300, 340)
+        if abs(sizes[0] - target_l) > 4 or abs(sizes[2] - target_r) > 4:
+            center = max(320, w - target_l - target_r - 6)
+            split.setSizes([target_l, center, target_r])
 
     # ---- severe-tactical stream wiring ---------------------------------
     def _wire_tactical_streams(self) -> None:
@@ -2982,8 +3045,9 @@ class MainWindow(QMainWindow):
                     sizes = self.workstation_splitter.sizes()
                     if len(sizes) == 3 and sizes[2] < 40:
                         total = max(1, sum(sizes))
-                        center = max(320, total - sizes[0] - 340)
-                        self.workstation_splitter.setSizes([sizes[0], center, 340])
+                        target_r = 306 if self.width() < 1440 else 340
+                        center = max(320, total - sizes[0] - target_r)
+                        self.workstation_splitter.setSizes([sizes[0], center, target_r])
                 except Exception:
                     pass
         self.ai_btn.blockSignals(True)

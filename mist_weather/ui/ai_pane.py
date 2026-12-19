@@ -287,7 +287,7 @@ class AIPane(QFrame):
         super().__init__(parent)
         self.state = state
         self.setObjectName("aiPane")
-        self.setMinimumWidth(330)
+        self.setMinimumWidth(280)
         self.setMaximumWidth(410)
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
         self._settings_open = False
@@ -486,6 +486,11 @@ class AIPane(QFrame):
             btn.clicked.connect(lambda _=False, q=question: self.submit_question(q))
             quick_grid.addWidget(btn, idx // 2, idx % 2)
             desk_buttons.append(btn)
+        quick_grid.setColumnStretch(0, 1)
+        quick_grid.setColumnStretch(1, 1)
+        self._quick_grid = quick_grid
+        self._quick_desk_buttons = desk_buttons
+        self._quick_cols = 2
         # Canonical action keys (and legacy aliases used by earlier tests).
         self.quick_buttons = {
             "Morning Brief": desk_buttons[0],
@@ -534,6 +539,31 @@ class AIPane(QFrame):
         foot.setObjectName("small")
         foot.setWordWrap(True)
         root.addWidget(foot)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._reflow_quick_actions()
+
+    def _reflow_quick_actions(self) -> None:
+        """Use one column for the quick actions when the AI rail is narrow."""
+        grid = getattr(self, "_quick_grid", None)
+        btns = getattr(self, "_quick_desk_buttons", None)
+        if grid is None or not btns:
+            return
+        cols = 1 if int(self.width()) < 350 else 2
+        if cols == getattr(self, "_quick_cols", 2):
+            return
+        self._quick_cols = cols
+        for btn in btns:
+            grid.removeWidget(btn)
+        for c in range(2):
+            grid.setColumnStretch(c, 0)
+        for i, btn in enumerate(btns):
+            grid.addWidget(btn, i // cols, i % cols)
+            btn.show()
+        grid.setColumnStretch(0, 1)
+        if cols == 2:
+            grid.setColumnStretch(1, 1)
 
     def _build_settings_panel(self) -> QFrame:
         panel = Card(alt=True)

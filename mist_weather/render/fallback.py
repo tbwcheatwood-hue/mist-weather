@@ -116,7 +116,7 @@ class FallbackSliceWidget(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setMinimumSize(520, 380)
+        self.setMinimumSize(240, 160)
         self.setFocusPolicy(Qt.StrongFocus)
         self.setCursor(Qt.CrossCursor)
         self.setMouseTracking(True)

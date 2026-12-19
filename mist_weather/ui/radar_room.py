@@ -423,7 +423,7 @@ class RadarMapView(QWidget):
     def __init__(self, state, parent=None):
         super().__init__(parent)
         self.state = state
-        self.setMinimumSize(420, 360)
+        self.setMinimumSize(260, 220)
         self.setFocusPolicy(Qt.StrongFocus)
         self.setMouseTracking(True)
         self.setCursor(Qt.OpenHandCursor)
@@ -2401,45 +2401,53 @@ class RadarRoomWorkspace(QWidget):
         self._live_timer = QTimer(self)
         self._live_timer.setInterval(750)
         self._live_timer.timeout.connect(self._advance_live)
-        self.setMinimumSize(760, 540)
+        self.setMinimumSize(500, 360)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 14, 18, 14)
         root.setSpacing(10)
 
-        # ---- header ---------------------------------------------------
-        head = QHBoxLayout()
-        head.setSpacing(10)
+        # ---- header (two rows so it fits narrow center panes) ---------
+        head_box = QVBoxLayout()
+        head_box.setSpacing(4)
+        head_top = QHBoxLayout()
+        head_top.setSpacing(8)
         titles = QVBoxLayout()
         titles.setSpacing(1)
         title = QLabel("Radar Room")
         title.setObjectName("pageTitle")
         subtitle = QLabel("A map that tells you what you are looking at.")
         subtitle.setObjectName("muted")
+        subtitle.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self._radar_subtitle = subtitle
         titles.addWidget(title)
         titles.addWidget(subtitle)
-        head.addLayout(titles)
-        head.addStretch(1)
-        loc_label = QLabel("LOCATION")
-        loc_label.setObjectName("small")
-        head.addWidget(loc_label)
-        self.location_combo = QComboBox()
-        self.location_combo.setObjectName("radarLocationSwitcher")
-        self.location_combo.setMinimumWidth(190)
-        self.location_combo.setAccessibleName("Choose location for Radar Room")
-        self.location_combo.setToolTip("Switch the active location. Today, Radar Room and Storm Lab stay in sync.")
-        self.location_combo.currentIndexChanged.connect(self._on_location_combo_changed)
-        head.addWidget(self.location_combo)
+        head_top.addLayout(titles, 1)
         self.observed_pill = Pill("OBSERVED", "blue")
         self.mode_pill = Pill("HISTORICAL REPLAY", "amber")
         self.spc_risk_pill = Pill("SPC", "muted")
         self.spc_risk_pill.setVisible(False)
         self.spc_risk_pill.setToolTip("Active NOAA SPC convective outlook risk for the selected location (from parsed SPC polygons).")
-        head.addWidget(self.observed_pill, 0, Qt.AlignVCenter)
-        head.addWidget(self.mode_pill, 0, Qt.AlignVCenter)
-        head.addWidget(self.spc_risk_pill, 0, Qt.AlignVCenter)
-        root.addLayout(head)
+        head_top.addWidget(self.observed_pill, 0, Qt.AlignVCenter)
+        head_top.addWidget(self.mode_pill, 0, Qt.AlignVCenter)
+        head_box.addLayout(head_top)
+        head_bottom = QHBoxLayout()
+        head_bottom.setSpacing(8)
+        loc_label = QLabel("LOCATION")
+        loc_label.setObjectName("small")
+        head_bottom.addWidget(loc_label)
+        self.location_combo = QComboBox()
+        self.location_combo.setObjectName("radarLocationSwitcher")
+        self.location_combo.setMinimumWidth(160)
+        self.location_combo.setAccessibleName("Choose location for Radar Room")
+        self.location_combo.setToolTip("Switch the active location. Today, Radar Room and Storm Lab stay in sync.")
+        self.location_combo.currentIndexChanged.connect(self._on_location_combo_changed)
+        head_bottom.addWidget(self.location_combo)
+        head_bottom.addWidget(self.spc_risk_pill, 0, Qt.AlignVCenter)
+        head_bottom.addStretch(1)
+        head_box.addLayout(head_bottom)
+        root.addLayout(head_box)
 
         # ---- map + side panel ----------------------------------------
         body = QHBoxLayout()
@@ -2776,6 +2784,37 @@ class RadarRoomWorkspace(QWidget):
                 QTimer.singleShot(150, self._auto_refresh_live)
         else:
             self._enable_layer_toggles("replay")
+
+    # ---- responsive layout -------------------------------------------
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._apply_responsive_layout()
+
+    def _apply_responsive_layout(self) -> None:
+        narrow = int(self.width()) < 900
+        side = getattr(self, "side_scroll", None)
+        if side is not None:
+            target = 230 if narrow else 234
+            if side.width() != target:
+                side.setFixedWidth(target)
+        hint = getattr(self, "compare_hint", None)
+        if hint is not None:
+            hint.setVisible(not narrow)
+        cursor_hint = getattr(self, "cursor_hint", None)
+        if cursor_hint is not None:
+            cursor_hint.setVisible(not narrow)
+        slider = getattr(self, "opacity_slider", None)
+        if slider is not None:
+            slider.setFixedWidth(96 if narrow else 140)
+        scrub = getattr(self, "live_scrubber", None)
+        if scrub is not None:
+            scrub.setMinimumWidth(110 if narrow else 170)
+        combo = getattr(self, "compare_combo", None)
+        if combo is not None:
+            combo.setMinimumWidth(96 if narrow else 132)
+        sub = getattr(self, "_radar_subtitle", None)
+        if sub is not None:
+            sub.setVisible(not narrow)
 
     # ---- public helpers used by the shell and tests ------------------
     def set_spc_polygons(self, polygons: list[SpcOutlookPolygon] | None) -> None:

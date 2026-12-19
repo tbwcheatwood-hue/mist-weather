@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 import os
 import re
+import time
 import unicodedata
 from typing import Any
 
@@ -450,15 +451,41 @@ def _location_from_dict(raw: Any) -> SavedLocation | None:
 
 
 def _session_get_json(session: Any, url: str, *, params: dict[str, Any] | None = None,
-                      timeout: float = 8.0) -> Any:
-    response = session.get(url, headers=_headers(), timeout=timeout, params=params)
-    status = int(getattr(response, "status_code", 200))
-    if status >= 400:
-        raise GeocodeError(f"HTTP {status} from geocoding service")
-    try:
-        return response.json()
-    except Exception as exc:  # noqa: BLE001
-        raise GeocodeError("Geocoding service returned invalid JSON") from exc
+                      timeout: float = 8.0, max_retries: int = 2,
+                      retry_delay: float = 0.25,
+                      sleep_fn: Any = None) -> Any:
+    """GET JSON with bounded retries for transient network/HTTP failures."""
+    attempts = max(1, int(max_retries) + 1)
+    sleeper = sleep_fn or time.sleep
+    last_error = "request failed"
+    for attempt in range(attempts):
+        try:
+            response = session.get(url, headers=_headers(), timeout=timeout, params=params)
+        except Exception as exc:  # noqa: BLE001 - requests/fake-session errors
+            last_error = f"{type(exc).__name__}: {exc}"
+            if attempt < attempts - 1:
+                sleeper(retry_delay * (2 ** attempt))
+                continue
+            raise GeocodeError(f"Geocoding request failed: {last_error}") from exc
+        status = int(getattr(response, "status_code", 200))
+        if status in (429, 500, 502, 503, 504) and attempt < attempts - 1:
+            delay = retry_delay * (2 ** attempt)
+            if status == 429:
+                try:
+                    retry_after = float((getattr(response, "headers", {}) or {}).get("Retry-After", ""))
+                    delay = max(delay, min(retry_after, 5.0))
+                except (TypeError, ValueError):
+                    pass
+            sleeper(delay)
+            last_error = f"HTTP {status} from geocoding service"
+            continue
+        if status >= 400:
+            raise GeocodeError(f"HTTP {status} from geocoding service")
+        try:
+            return response.json()
+        except Exception as exc:  # noqa: BLE001
+            raise GeocodeError("Geocoding service returned invalid JSON") from exc
+    raise GeocodeError(last_error)
 
 
 def _from_open_meteo(item: dict[str, Any], state_hint: str = "") -> SavedLocation | None:

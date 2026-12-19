@@ -1279,3 +1279,129 @@ def test_state_refresh_alerts_and_supplemental_roundtrip(qapp, tmp_path, monkeyp
     state.refresh_alerts()
     assert state.alerts is fake_feed
     assert any("Alerts refreshed" in s for s in statuses)
+
+
+# ---- Audit regressions: cache safety, retries, config bools, state races ----
+def test_corrupt_cache_database_is_backed_up_and_rebuilt(tmp_path):
+    path = tmp_path / "mist.db"
+    path.write_bytes(b"this is not a sqlite database")
+    cache = MistCache(path)
+    cache.put_cache("ok", "test", {"v": 1}, fetched_at=NOW)
+    assert cache.get_cache("ok").payload == {"v": 1}
+    assert (tmp_path / "mist.db.corrupt").exists()
+
+
+def test_http_cache_evicts_old_entries_and_keeps_stats_bounded(tmp_path):
+    cache = MistCache(tmp_path / "mist.db", max_http_entries=2)
+    rows = []
+    for i in range(3):
+        url = f"https://example.test/{i}"
+        sess = HttpFakeSession({url: FakeHttpResponse(payload={"i": i})})
+        result = cache.cached_get(f"k{i}", url, ttl=60, session=sess,
+                                  now=NOW + timedelta(minutes=i), timeout=5.0)
+        assert result.ok
+        rows.append(url)
+    stats = cache.http_cache_stats()
+    assert stats["entries"] == 2
+    assert cache._http_row("k0") is None
+    assert cache._http_row("k1") is not None and cache._http_row("k2") is not None
+    body_files = list((tmp_path / "cache" / "http").glob("*.bin"))
+    assert len(body_files) == 2
+
+
+def test_geocoding_retries_transient_503_then_succeeds(monkeypatch):
+    payload = {"results": [{
+        "name": "Dallas", "latitude": 33.9163, "longitude": -84.8278,
+        "country_code": "US", "admin1": "Georgia", "timezone": "America/New_York",
+    }]}
+    sess = HttpFakeSession({places_mod.GEO_URL: [
+        FakeHttpResponse(503, {"error": "busy"}),
+        FakeHttpResponse(200, payload),
+    ]})
+    sleeps: list[float] = []
+    locs = places_mod.search_places("Dallas, GA", cache=None, session=sess,
+                                    use_cache=False, limit=2)
+    assert len(locs) == 1 and locs[0].region == "GA"
+    geo_calls = [c for c in sess.calls if c["url"] == places_mod.GEO_URL]
+    assert len(geo_calls) == 2
+    assert all(c["timeout"] == 8.0 for c in geo_calls)
+    # Direct helper uses an injected sleeper and stays bounded on persistent 429.
+    class _AlwaysBusy:
+        calls = 0
+        def get(self, url, **kwargs):
+            type(self).calls += 1
+            return FakeHttpResponse(429, headers={"Retry-After": "1"})
+    with pytest.raises(places_mod.GeocodeError):
+        places_mod._session_get_json(_AlwaysBusy(), "https://example.test",
+                                     max_retries=1, retry_delay=0.01, sleep_fn=sleeps.append)
+    assert _AlwaysBusy.calls == 2 and len(sleeps) == 1
+
+
+def test_config_string_booleans_do_not_flip_truthiness():
+    cfg = config_mod.config_from_dict({
+        "saved_locations": [],
+        "offline": "false", "notify_watch": "no", "notify_advisories": "1",
+    })
+    assert cfg.offline is False and cfg.notify_watch is False and cfg.notify_advisories is True
+
+
+def test_sample_place_never_loads_in_live_mode(qapp, tmp_path, monkeypatch):
+    state = _sync_state(monkeypatch, tmp_path, offline=True, mode="live",
+                        place_id=SAMPLE_PLACE.id)
+    assert state.place.sample is True
+    assert state.app_mode == AppMode.REPLAY
+    state.app_mode = AppMode.LIVE
+    state.load_place(SAMPLE_PLACE)
+    assert state.app_mode == AppMode.REPLAY
+    assert state.mode_label() in {"SAMPLE DATA", "LOADING", "REPLAY MODE"}
+
+
+def test_old_location_radar_results_are_discarded_after_switch(qapp, tmp_path, monkeypatch):
+    state = _sync_state(monkeypatch, tmp_path, offline=False)
+    pending: list = []
+    state._run = lambda fn, on_done, on_error=None: pending.append((fn, on_done, on_error))
+    monkeypatch.setattr("mist_weather.radar.live_tiles.fetch_live_radar_frames",
+                        lambda cache=None, **kw: [{"frame": "old"}])
+    monkeypatch.setattr("mist_weather.radar.live_nexrad.fetch_live_volume",
+                        lambda site, cache_dir=None, **kw: {"old": "volume"})
+    state.refresh_radar()
+    radar_callbacks = [(done, err) for _fn, done, err in pending]
+    pending.clear()
+    state.load_place(MOORE)
+    for done, err in radar_callbacks:
+        done([{"frame": "stale"}])
+        if err:
+            err("stale error")
+    assert state.live_radar_frames == []
+    assert state.live_volume is None
+    assert state.live_radar_status == "Not fetched"
+    assert state.live_volume_status == "Not fetched"
+
+
+def test_cancel_ai_suppresses_late_stream_chunks(qapp, tmp_path, monkeypatch):
+    state = _sync_state(monkeypatch, tmp_path, offline=True)
+    chunks: list = []
+    state.aiStreamChunk.connect(chunks.append)
+    captured: dict = {}
+
+    class _FakeDesk:
+        def cancel(self):
+            captured["cancelled"] = True
+
+        def answer_stream(self, request):
+            captured["callback"] = request.stream_callback
+            return object()
+
+    monkeypatch.setattr("mist_weather.state.WeatherDesk", _FakeDesk)
+    pending: list = []
+    state._run = lambda fn, on_done, on_error=None: pending.append((fn, on_done, on_error))
+    state.ask("What is the weather?")
+    fn, _done, _err = pending[0]
+    fn()
+    callback = captured["callback"]
+    callback("before")
+    assert chunks == ["before"]
+    state.cancel_ai()
+    callback("late")
+    assert chunks == ["before"]
+    assert captured.get("cancelled") is True

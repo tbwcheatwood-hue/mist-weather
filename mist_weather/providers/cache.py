@@ -11,7 +11,9 @@ import json
 import os
 import shutil
 import sqlite3
+import tempfile
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -75,7 +77,8 @@ class CacheResult:
 class MistCache:
     """Thread-safe SQLite store. A connection is opened per operation."""
 
-    def __init__(self, path: str | Path | None = None, *, home: str | Path | None = None):
+    def __init__(self, path: str | Path | None = None, *, home: str | Path | None = None,
+                 max_http_entries: int = 256, max_http_bytes: int = 64 * 1024 * 1024):
         if path is None:
             base = Path(home).expanduser() if home is not None else default_data_dir()
             base.mkdir(parents=True, exist_ok=True)
@@ -91,7 +94,20 @@ class MistCache:
         self.path = Path(path)
         self._cache_root = Path(cache_root)
         self._lock = threading.RLock()
-        self._init_schema()
+        self._max_http_entries = max(1, int(max_http_entries))
+        self._max_http_bytes = max(1024, int(max_http_bytes))
+        try:
+            self._init_schema()
+        except sqlite3.DatabaseError:
+            # Recover from a truncated/corrupt database instead of failing boot.
+            for suffix in ("", "-wal", "-shm"):
+                source = Path(str(self.path) + suffix)
+                if source.exists():
+                    try:
+                        os.replace(source, Path(str(self.path) + ".corrupt" + suffix))
+                    except OSError:
+                        pass
+            self._init_schema()
         self._cache_root.mkdir(parents=True, exist_ok=True)
 
     def cache_dir(self) -> Path:
@@ -103,8 +119,21 @@ class MistCache:
         conn.execute("PRAGMA busy_timeout = 15000")
         return conn
 
+    @contextmanager
+    def _connection(self):
+        """Yield a connection, commit/rollback, and always close it."""
+        conn = self._connect()
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
     def _init_schema(self) -> None:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             try:
                 conn.execute("PRAGMA journal_mode = WAL")
             except sqlite3.DatabaseError:
@@ -147,7 +176,7 @@ class MistCache:
 
     # ---- cache ---------------------------------------------------------
     def get_cache(self, key: str, kind: str | None = None) -> CacheEntry | None:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             row = conn.execute(
                 "SELECT key, kind, fetched_at, payload, url FROM cache WHERE key = ?", (key,)
             ).fetchone()
@@ -179,7 +208,7 @@ class MistCache:
     ) -> None:
         stamp = (fetched_at or utcnow()).isoformat()
         text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             conn.execute(
                 "INSERT INTO cache(key, kind, fetched_at, payload, url) VALUES (?, ?, ?, ?, ?) "
                 "ON CONFLICT(key) DO UPDATE SET kind=excluded.kind, fetched_at=excluded.fetched_at, "
@@ -188,11 +217,11 @@ class MistCache:
             )
 
     def delete_cache(self, key: str) -> None:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             conn.execute("DELETE FROM cache WHERE key = ?", (key,))
 
     def clear_cache(self) -> None:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             conn.execute("DELETE FROM cache")
             conn.execute("DELETE FROM http_cache")
         http_dir = self._cache_root / "http"
@@ -205,7 +234,7 @@ class MistCache:
         return self._cache_root / "http" / f"{digest}.bin"
 
     def _http_row(self, key: str) -> sqlite3.Row | None:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             return conn.execute("SELECT * FROM http_cache WHERE key = ?", (key,)).fetchone()
 
     def cached_get(
@@ -257,6 +286,7 @@ class MistCache:
                                error="Offline mode and no cached copy is available")
 
         sess = session
+        owns_session = sess is None
         if sess is None:
             import requests
             sess = requests.Session()
@@ -274,7 +304,7 @@ class MistCache:
             response = sess.get(url, headers=req_headers, timeout=timeout, params=params)
             status = int(getattr(response, "status_code", 200))
             if status == 304 and body is not None and row is not None:
-                with self._lock, self._connect() as conn:
+                with self._lock, self._connection() as conn:
                     conn.execute("UPDATE http_cache SET fetched_at = ? WHERE key = ?", (stamp.isoformat(), key))
                 fetched_at = stamp
                 return _cached_result(stale=False, from_cache=True, status=304)
@@ -297,10 +327,20 @@ class MistCache:
                     etag = last_mod = content_type = ""
                 target = self._http_body_path(key)
                 target.parent.mkdir(parents=True, exist_ok=True)
-                tmp = target.with_name(target.name + ".tmp")
-                tmp.write_bytes(content_bytes)
-                os.replace(tmp, target)
-                with self._lock, self._connect() as conn:
+                fd, tmp_name = tempfile.mkstemp(prefix=target.name + ".", suffix=".tmp", dir=str(target.parent))
+                try:
+                    with os.fdopen(fd, "wb") as fh:
+                        fh.write(content_bytes)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    os.replace(tmp_name, target)
+                except Exception:
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+                    raise
+                with self._lock, self._connection() as conn:
                     conn.execute(
                         "INSERT INTO http_cache(key, url, fetched_at, etag, last_modified, status, content_type, body_file) "
                         "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
@@ -311,10 +351,17 @@ class MistCache:
                     )
                 body = content_bytes
                 fetched_at = stamp
+                self._prune_http_cache()
                 return _cached_result(stale=False, from_cache=False, status=status)
             error = f"HTTP {status} from {url}"
         except Exception as exc:  # noqa: BLE001 - network and fake-session errors
             error = f"{type(exc).__name__}: {exc}"
+        finally:
+            if owns_session:
+                try:
+                    sess.close()
+                except Exception:
+                    pass
 
         if body is not None and allow_stale:
             return _cached_result(stale=True, from_cache=True, status=int(row["status"]) if row is not None else 200,
@@ -322,8 +369,40 @@ class MistCache:
         return CacheResult(key=key, url=url, body=None, fetched_at=fetched_at, stale=True,
                            from_cache=False, status=0, error=error)
 
+    def _prune_http_cache(self) -> None:
+        """Keep the HTTP body cache bounded by entry count and total bytes."""
+        removed_paths: list[Path] = []
+        with self._lock, self._connection() as conn:
+            rows = conn.execute(
+                "SELECT key, body_file FROM http_cache ORDER BY fetched_at DESC"
+            ).fetchall()
+            kept = 0
+            kept_bytes = 0
+            drop_keys: list[str] = []
+            for row in rows:
+                path = Path(row["body_file"]) if row["body_file"] else self._http_body_path(row["key"])
+                if not path.is_absolute():
+                    path = self._cache_root / path
+                try:
+                    size = path.stat().st_size if path.exists() else 0
+                except OSError:
+                    size = 0
+                if kept < self._max_http_entries and (kept == 0 or kept_bytes + size <= self._max_http_bytes):
+                    kept += 1
+                    kept_bytes += size
+                else:
+                    drop_keys.append(row["key"])
+                    removed_paths.append(path)
+            for key in drop_keys:
+                conn.execute("DELETE FROM http_cache WHERE key = ?", (key,))
+        for path in removed_paths:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
     def http_cache_stats(self) -> dict[str, Any]:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             row = conn.execute("SELECT COUNT(*) AS n FROM http_cache").fetchone()
         total_bytes = 0
         http_dir = self._cache_root / "http"
@@ -337,7 +416,7 @@ class MistCache:
                 "cache_dir": str(self._cache_root)}
 
     def cache_stats(self) -> dict[str, Any]:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             rows = conn.execute(
                 "SELECT kind, COUNT(*) AS n, COALESCE(SUM(LENGTH(payload)), 0) AS bytes FROM cache GROUP BY kind"
             ).fetchall()
@@ -353,7 +432,7 @@ class MistCache:
     def prune_cache(self, kind: str, *, keep: int = 32) -> int:
         """Keep the newest ``keep`` records of one kind. Returns rows removed."""
         keep = max(0, int(keep))
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             cur = conn.execute(
                 "DELETE FROM cache WHERE kind = ? AND key NOT IN ("
                 "SELECT key FROM cache WHERE kind = ? ORDER BY fetched_at DESC LIMIT ?)",
@@ -363,7 +442,7 @@ class MistCache:
 
     # ---- settings ------------------------------------------------------
     def get_setting(self, key: str, default: Any = None) -> Any:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
         if row is None:
             return default
@@ -374,7 +453,7 @@ class MistCache:
 
     def set_setting(self, key: str, value: Any) -> None:
         text = json.dumps(value, ensure_ascii=False)
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             conn.execute(
                 "INSERT INTO settings(key, value) VALUES (?, ?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -382,7 +461,7 @@ class MistCache:
             )
 
     def all_settings(self) -> dict[str, Any]:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             rows = conn.execute("SELECT key, value FROM settings").fetchall()
         result: dict[str, Any] = {}
         for row in rows:
@@ -394,7 +473,7 @@ class MistCache:
 
     # ---- favorites -----------------------------------------------------
     def list_favorites(self) -> list[Place]:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             rows = conn.execute(
                 "SELECT id, name, region, lat, lon, timezone FROM favorites ORDER BY created_at, name"
             ).fetchall()
@@ -409,7 +488,7 @@ class MistCache:
     def add_favorite(self, place: Place) -> None:
         if place.sample:
             raise ValueError("A sample place cannot be saved as a real favorite.")
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             conn.execute(
                 "INSERT INTO favorites(id, name, region, lat, lon, timezone, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(id) DO UPDATE SET name=excluded.name, region=excluded.region, lat=excluded.lat, "
@@ -418,5 +497,5 @@ class MistCache:
             )
 
     def remove_favorite(self, place_id: str) -> None:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             conn.execute("DELETE FROM favorites WHERE id = ?", (place_id,))

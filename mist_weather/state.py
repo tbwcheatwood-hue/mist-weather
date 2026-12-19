@@ -157,6 +157,9 @@ class AppState(QObject):
             chosen_mode = AppMode.LIVE
         else:
             chosen_mode = AppMode.from_value(saved_mode)
+        if self.place.sample and chosen_mode == AppMode.LIVE:
+            # A fixture city can never be a LIVE session, even with an explicit mode.
+            chosen_mode = AppMode.REPLAY
         self.app_mode: AppMode = chosen_mode
         self.radar_sites: list[RadarSite] = []
         if self.location_configured:
@@ -330,17 +333,33 @@ class AppState(QObject):
                 loc.is_home = True
         self.cache.set_setting("last_place_id", location_id)
 
+    def _invalidate_live_radar(self) -> None:
+        """Drop in-flight live radar results and clear stale frames/volumes."""
+        self._radar_token += 1
+        if self.live_radar_frames or self.live_radar_status != "Not fetched":
+            self.live_radar_frames = []
+            self.live_radar_status = "Not fetched"
+            self.liveRadarChanged.emit()
+        if self.live_volume is not None or self.live_volume_status != "Not fetched":
+            self.live_volume = None
+            self.live_volume_status = "Not fetched"
+            self.liveVolumeChanged.emit()
+
     def load_place(self, place: Place) -> None:
         """Load one location. Previous location data is cleared before loading."""
         self._weather_token += 1
+        self._alerts_token += 1
         token = self._weather_token
+        if place.sample and self.app_mode == AppMode.LIVE:
+            self.app_mode = AppMode.REPLAY
+            self.cache.set_setting("app_mode", AppMode.REPLAY.value)
+            self.appModeChanged.emit(AppMode.REPLAY)
         self.place = place
         self.location_configured = bool(place.id) and place.id != "unconfigured"
         self.snapshot = None
         self.supplemental = None
         self.alerts = None
-        self.live_volume = None
-        self.live_volume_status = "Not fetched"
+        self._invalidate_live_radar()
         self.weather_error = ""
         self.weather_loading = True
         self.last_answer = None
@@ -571,12 +590,16 @@ class AppState(QObject):
             target = self.saved_locations[0]
         if target is None:
             self._weather_token += 1
+            self._alerts_token += 1
+            self._invalidate_live_radar()
             self.place = _UNCONFIGURED_PLACE
             self.location_configured = False
             self.snapshot = None
             self.alerts = None
             self.supplemental = None
             self.weather_loading = False
+            self.weather_error = ""
+            self.last_answer = None
             self.radar_sites = []
             self.snapshotChanged.emit()
             self.alertsChanged.emit()
@@ -658,7 +681,7 @@ class AppState(QObject):
             return live_tiles.fetch_live_radar_frames(cache=cache)
 
         def frames_done(frames):
-            if token != self._radar_token:
+            if token != self._radar_token or place.id != self.place.id:
                 return
             self.live_radar_frames = list(frames or [])
             self.live_radar_status = (f"{len(self.live_radar_frames)} frames" if self.live_radar_frames
@@ -667,7 +690,7 @@ class AppState(QObject):
             self.pollingStatus.emit(f"Live radar refreshed for {place.label}: {self.live_radar_status}.")
 
         def frames_failed(message):
-            if token != self._radar_token:
+            if token != self._radar_token or place.id != self.place.id:
                 return
             self.live_radar_frames = []
             self.live_radar_status = f"Live radar unavailable: {message}"
@@ -687,14 +710,14 @@ class AppState(QObject):
                 return live_nexrad.fetch_live_volume(site, cache_dir=cache.cache_dir())
 
             def volume_done(volume):
-                if token != self._radar_token:
+                if token != self._radar_token or place.id != self.place.id:
                     return
                 self.live_volume = volume
                 self.live_volume_status = getattr(volume, "detail", "") or getattr(volume, "status", "ok") or "ok"
                 self.liveVolumeChanged.emit()
 
             def volume_failed(message):
-                if token != self._radar_token:
+                if token != self._radar_token or place.id != self.place.id:
                     return
                 self.live_volume = None
                 self.live_volume_status = f"Live volume unavailable ({site}): {message}"
@@ -743,6 +766,8 @@ class AppState(QObject):
         radar_summary = self._radar_summary()
 
         def emit_chunk(chunk):
+            if token != self._ai_token:
+                return
             try:
                 self.aiStreamChunk.emit(chunk)
             except RuntimeError:

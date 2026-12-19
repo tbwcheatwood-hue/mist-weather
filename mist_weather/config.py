@@ -180,6 +180,18 @@ def _base_config() -> AppConfig:
     return cfg
 
 
+def _as_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in {"1", "true", "yes", "on"}:
+            return True
+        if text in {"0", "false", "no", "off", ""}:
+            return False
+    return bool(value)
+
+
 def config_from_dict(data: Any) -> AppConfig:
     """Build an AppConfig from possibly-old or partial JSON. Never raises on bad keys."""
     cfg = _base_config()
@@ -231,7 +243,7 @@ def config_from_dict(data: Any) -> AppConfig:
             except (TypeError, ValueError):
                 pass
         elif name in _BOOL_FIELDS:
-            cfg.__dict__[name] = bool(value)
+            cfg.__dict__[name] = _as_bool(value)
 
     raw_presets = data.get("dry_window_presets")
     if isinstance(raw_presets, list):

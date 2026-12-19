@@ -7,6 +7,7 @@ application already owns.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import asdict
 from datetime import datetime
 from typing import Any
@@ -68,11 +69,11 @@ _SPECS: list[dict] = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "preset_name": {"type": "string"},
-                    "max_precip_prob": {"type": "number"},
-                    "max_wind_mph": {"type": "number"},
-                    "min_temp_f": {"type": "number"},
-                    "max_temp_f": {"type": "number"},
+                    "preset_name": {"type": "string", "maxLength": 80},
+                    "max_precip_prob": {"type": "number", "minimum": 0, "maximum": 100},
+                    "max_wind_mph": {"type": "number", "minimum": 0, "maximum": 250},
+                    "min_temp_f": {"type": "number", "minimum": -150, "maximum": 200},
+                    "max_temp_f": {"type": "number", "minimum": -150, "maximum": 200},
                     "min_duration_hours": {"type": "integer", "minimum": 1, "maximum": 8},
                 },
                 "additionalProperties": False,
@@ -87,10 +88,10 @@ _SPECS: list[dict] = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "frame_id": {"type": "string"},
-                    "lat": {"type": "number"},
-                    "lon": {"type": "number"},
-                    "z_km": {"type": "number"},
+                    "frame_id": {"type": "string", "maxLength": 128},
+                    "lat": {"type": "number", "minimum": -90, "maximum": 90},
+                    "lon": {"type": "number", "minimum": -180, "maximum": 180},
+                    "z_km": {"type": "number", "minimum": -2, "maximum": 100},
                 },
                 "additionalProperties": False,
             },
@@ -231,11 +232,59 @@ class WeatherTools:
         items.extend(dict(s) for s in self.extra_specs)
         return items
 
+    def _validate_arguments(self, name: str, args: dict[str, Any]) -> None:
+        """Strictly validate tool arguments against the declared JSON schema."""
+        spec = next((s for s in self.specs() if s.get("function", {}).get("name") == name), None)
+        schema = spec.get("function", {}).get("parameters") if spec else None
+        if not isinstance(schema, dict):
+            return
+        properties = schema.get("properties") or {}
+        if schema.get("additionalProperties") is False:
+            unknown = sorted(set(args) - set(properties))
+            if unknown:
+                raise ToolError(f"Unknown arguments for {name}: {', '.join(unknown)}")
+        for key, value in args.items():
+            prop = properties.get(key)
+            if not isinstance(prop, dict):
+                continue
+            expected = prop.get("type")
+            if expected == "integer":
+                if isinstance(value, bool) or not isinstance(value, int):
+                    raise ToolError(f"{key} must be an integer.")
+                lo, hi = prop.get("minimum"), prop.get("maximum")
+                if lo is not None and value < lo:
+                    raise ToolError(f"{key} must be at least {lo}.")
+                if hi is not None and value > hi:
+                    raise ToolError(f"{key} must be at most {hi}.")
+            elif expected == "number":
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    raise ToolError(f"{key} must be a finite number.")
+                number = float(value)
+                if not math.isfinite(number):
+                    raise ToolError(f"{key} must be a finite number.")
+                lo, hi = prop.get("minimum"), prop.get("maximum")
+                if lo is not None and number < lo:
+                    raise ToolError(f"{key} must be at least {lo}.")
+                if hi is not None and number > hi:
+                    raise ToolError(f"{key} must be at most {hi}.")
+            elif expected == "string":
+                if not isinstance(value, str):
+                    raise ToolError(f"{key} must be a string.")
+                max_len = prop.get("maxLength")
+                if max_len is not None and len(value) > max_len:
+                    raise ToolError(f"{key} must be at most {max_len} characters.")
+
     def call(self, name: str, arguments: dict[str, Any] | None = None) -> dict:
-        """Dispatch one allow-listed tool with a small, typed argument check."""
+        """Dispatch one allow-listed tool with a strict, typed argument check."""
         if name not in self.ALLOWED:
             raise ToolError(f"Unknown or disallowed tool: {name!r}. Tools are read-only.")
-        args = dict(arguments or {})
+        if arguments is None:
+            args: dict[str, Any] = {}
+        elif isinstance(arguments, dict):
+            args = dict(arguments)
+        else:
+            raise ToolError("Tool arguments must be a JSON object.")
+        self._validate_arguments(name, args)
         try:
             if name == "get_forecast_periods":
                 limit = int(args.get("limit", 12))
@@ -525,6 +574,8 @@ class WeatherTools:
             )
         except (TypeError, ValueError) as exc:
             raise ToolError(f"Invalid preset values: {exc}") from exc
+        if preset.min_temp_f is not None and preset.max_temp_f is not None and preset.min_temp_f > preset.max_temp_f:
+            raise ToolError("min_temp_f must not exceed max_temp_f.")
         try:
             result = self.dry_window(preset)
         except TypeError as exc:

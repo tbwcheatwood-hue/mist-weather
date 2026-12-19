@@ -47,10 +47,22 @@ class OllamaAdapter(AIAdapter):
             resp = self.session.get(f"{self.base_url}/api/tags", timeout=timeout or min(self.timeout, 5.0))
         except Exception as exc:  # requests.RequestException, HTTPException, OSError
             raise AdapterError(f"Could not reach Ollama: {exc}") from exc
-        if getattr(resp, "status_code", 200) >= 400:
-            raise AdapterError(f"Ollama returned HTTP {resp.status_code}")
-        data = resp.json()
-        return [str(m.get("name", "")) for m in data.get("models", []) if m.get("name")]
+        try:
+            if getattr(resp, "status_code", 200) >= 400:
+                raise AdapterError(f"Ollama returned HTTP {resp.status_code}")
+            try:
+                data = resp.json()
+            except Exception as exc:  # noqa: BLE001 - malformed JSON from local server
+                raise AdapterError(f"Ollama returned invalid JSON: {exc}") from exc
+            models = data.get("models") if isinstance(data, dict) else None
+            if not isinstance(models, list):
+                raise AdapterError("Ollama returned an invalid model list.")
+            return [
+                str(m.get("name", "")) for m in models
+                if isinstance(m, dict) and m.get("name")
+            ]
+        finally:
+            _close(resp)
 
     def stream_chat(
         self,
@@ -94,8 +106,10 @@ class OllamaAdapter(AIAdapter):
             _emit(callback, AIStreamChunk(kind="error", error=str(err), provider=self.provider, model=self.model))
             raise err from exc
 
+        self._set_active_response(resp)
         content: list[str] = []
         index = 0
+        saw_done = False
         try:
             if getattr(resp, "status_code", 200) >= 400:
                 body = ""
@@ -110,22 +124,27 @@ class OllamaAdapter(AIAdapter):
                 lines = resp.iter_lines()
             for line in lines:
                 if event.is_set():
-                    _close(resp)
                     raise AdapterCancelled("Model request cancelled.")
                 if time.monotonic() > deadline:
-                    _close(resp)
                     raise AdapterError(f"Ollama request timed out after {read_timeout:g} s.")
                 if not line:
                     continue
                 if isinstance(line, bytes):
                     line = line.decode("utf-8", errors="replace")
+                line = line.strip()
+                if not line:
+                    continue
                 try:
                     chunk = json.loads(line)
                 except json.JSONDecodeError as exc:
                     raise AdapterError("Ollama returned a non-JSON stream chunk.") from exc
+                if not isinstance(chunk, dict):
+                    raise AdapterError("Ollama returned a non-object stream chunk.")
                 if chunk.get("error"):
                     raise AdapterError(f"Ollama error: {chunk['error']}")
-                message = chunk.get("message") or {}
+                message = chunk.get("message")
+                if not isinstance(message, dict):
+                    message = {}
                 piece = message.get("content")
                 if piece:
                     text_piece = str(piece)
@@ -138,7 +157,12 @@ class OllamaAdapter(AIAdapter):
                 elif message.get("thinking"):
                     saw_reasoning_only = True
                 if chunk.get("done"):
+                    saw_done = True
                     break
+            if event.is_set():
+                raise AdapterCancelled("Model request cancelled.")
+            if not saw_done:
+                raise AdapterError("Ollama stream ended before the done marker.")
         except AdapterError as exc:
             _emit(callback, AIStreamChunk(kind="error", error=str(exc), provider=self.provider, model=self.model))
             raise
@@ -150,6 +174,7 @@ class OllamaAdapter(AIAdapter):
             _emit(callback, AIStreamChunk(kind="error", error=str(err), provider=self.provider, model=self.model))
             raise err from exc
         finally:
+            self._clear_active_response(resp)
             _close(resp)
 
         if event.is_set():

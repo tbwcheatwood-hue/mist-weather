@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -21,7 +22,9 @@ from mist_weather.ai import (
     AdapterCancelled,
     AdapterError,
     Citation,
+    DeskAnswer,
     DeskRequest,
+    ToolError,
     LMStudioAdapter,
     OllamaAdapter,
     WeatherDesk,
@@ -36,7 +39,11 @@ from mist_weather.ai.base import (
     make_adapter,
     validate_endpoint_url,
 )
-from mist_weather.ai.desk import validate_model_answer
+from mist_weather.ai.desk import (
+    _compact_prompt_snapshot,
+    _prepare_messages,
+    validate_model_answer,
+)
 from mist_weather.analysis.dry_window import find_driest_two_hour_window
 from mist_weather.analysis.snapshot import build_snapshot
 from mist_weather.contracts import (
@@ -1258,12 +1265,37 @@ def test_ai_pane_quick_actions_model_bar_settings_validation_and_streaming(qapp)
     assert pane._stream_card is None
     assert pane._answer_cards and any("<b>Final</b>" in lbl.text() for lbl in pane._answer_cards[-1].findChildren(QLabel))
 
+    # Late chunks from a finished/cancelled request must not reopen a stream card.
+    state.aiStreamChunk.emit(AIStreamChunk(kind="token", text="stale-after-answer"))
+    qapp.processEvents()
+    assert pane._stream_card is None
+
     pane._on_busy(True)
     assert pane.cancel_btn.text() == "Stop"
+    state.aiStreamChunk.emit(AIStreamChunk(kind="token", text="partial stream"))
+    qapp.processEvents()
+    assert pane._stream_card is not None
     pane._on_cancel_clicked()
     assert state.cancelled is True
     assert "Stopped" in pane.busy_label.text()
+    assert pane._stream_card is None
+    state.aiStreamChunk.emit(AIStreamChunk(kind="token", text="late cancel chunk"))
+    qapp.processEvents()
+    assert pane._stream_card is None
     pane._on_busy(False)
+
+    # Stale async model-list callbacks cannot overwrite a newer provider request.
+    pane.ai_check.setChecked(True)
+    callbacks = []
+    state.list_ai_models = lambda provider, done, base_url=None: callbacks.append(done)
+    pane._load_models(force=True)
+    stale_done = callbacks[-1]
+    pane._load_models(force=True)
+    assert len(callbacks) == 2
+    stale_done(["stale-model"], "")
+    assert all(pane.model_combo.itemText(i) != "stale-model" for i in range(pane.model_combo.count()))
+    callbacks[-1](["fresh-model"], "")
+    assert any(pane.model_combo.itemText(i) == "fresh-model" for i in range(pane.model_combo.count()))
     pane.close()
 
     html_out = render_markdown("[bad](javascript:alert(1)) <script>alert(1)</script> **bold** `x`")
@@ -1271,3 +1303,235 @@ def test_ai_pane_quick_actions_model_bar_settings_validation_and_streaming(qapp)
     assert "&lt;script&gt;" in html_out and "<b>bold</b>" in html_out and "<code" in html_out
     safe = render_markdown("# Heading\n- item\n[source](https://weather.gov)")
     assert 'href="https://weather.gov"' in safe and "• item" in safe
+    unsafe_img = render_markdown("![x](https://evil.example/a.png) <img src=https://evil.example/b.png>")
+    assert "<img" not in unsafe_img.lower() and "<script" not in unsafe_img.lower()
+
+
+def test_endpoint_validation_rejects_malformed_urls_cleanly():
+    bad_urls = (
+        "http://[::1", "http://127.0.0.1:abc", "http://127.0.0.1:0", "http://127.0.0.1:70000",
+        "http://127.0.0.1:11434?x=1", "http://127.0.0.1:11434/v1#frag",
+        "http://127.0.0.1:11434/a b", "http://127.0.0.1:11434/v1\nX", "http://",
+    )
+    for bad in bad_urls:
+        with pytest.raises(ValueError):
+            validate_endpoint_url(bad)
+        with pytest.raises(ValueError):
+            validate_loopback_url(bad)
+    with pytest.raises(ValueError):
+        make_adapter(AIEndpointConfig(provider="ollama", base_url="http://127.0.0.1:99999", model="m"))
+
+
+def test_cancel_aborts_active_stream_and_signals_external_event():
+    class BlockingResponse(FakeResponse):
+        def __init__(self):
+            super().__init__(lines=[])
+            self.started = threading.Event()
+            self.unblock = threading.Event()
+
+        def iter_lines(self, decode_unicode=False):
+            yield json.dumps({"message": {"content": "part"}, "done": False})
+            self.started.set()
+            if not self.unblock.wait(2.0):
+                raise AssertionError("cancel did not unblock the response")
+            yield json.dumps({"message": {"content": "never"}, "done": True})
+
+        def close(self):
+            self.closed = True
+            self.unblock.set()
+
+    resp = BlockingResponse()
+    adapter = OllamaAdapter("http://127.0.0.1:11434", "m", session=FakeSession(post_response=resp))
+    external = threading.Event()
+    chunks = []
+    errors = []
+
+    def run():
+        try:
+            adapter.stream_chat([{"role": "user", "content": "x"}], timeout=5,
+                                cancel_event=external, callback=chunks.append)
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            errors.append(exc)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    assert resp.started.wait(1.0)
+    adapter.cancel()
+    thread.join(1.5)
+    assert not thread.is_alive()
+    assert resp.closed and external.is_set()
+    assert errors and isinstance(errors[0], AdapterCancelled)
+    assert all(c.text != "never" for c in chunks if c.kind == "token")
+
+
+def test_adapters_reject_incomplete_or_malformed_streams_and_wrong_chunks():
+    incomplete = FakeResponse(lines=[json.dumps({"message": {"content": "Hello"}, "done": False})])
+    ad = OllamaAdapter("http://127.0.0.1:11434", "m", session=FakeSession(post_response=incomplete))
+    chunks = []
+    with pytest.raises(AdapterError, match="done marker"):
+        ad.stream_chat([{"role": "user", "content": "x"}], callback=chunks.append)
+    assert [c.kind for c in chunks] == ["token", "error"]
+    assert incomplete.closed
+
+    wrong = FakeResponse(lines=[json.dumps([1, 2])])
+    ad2 = OllamaAdapter("http://127.0.0.1:11434", "m", session=FakeSession(post_response=wrong))
+    chunks2 = []
+    with pytest.raises(AdapterError, match="non-object"):
+        ad2.stream_chat([{"role": "user", "content": "x"}], callback=chunks2.append)
+    assert [c.kind for c in chunks2] == ["error"] and wrong.closed
+
+    # Multi-line SSE data events are joined until the event is complete.
+    split_sse = [
+        'data: {"choices":[{"delta":',
+        'data: {"content":"Hi"}}]}',
+        "",
+        "data: [DONE]",
+    ]
+    sse_resp = FakeResponse(lines=split_sse)
+    lm = LMStudioAdapter("http://127.0.0.1:1234/v1", "local-model", session=FakeSession(post_response=sse_resp))
+    tokens = []
+    assert lm.stream_chat([{"role": "user", "content": "x"}], timeout=5, callback=tokens.append) == "Hi"
+    assert [c.kind for c in tokens] == ["token", "done"] and sse_resp.closed
+
+    bad_sse = FakeResponse(lines=['data: {"choices":[{"delta":{"content":"cut"}}]}'])
+    lm2 = LMStudioAdapter("http://127.0.0.1:1234/v1", "local-model", session=FakeSession(post_response=bad_sse))
+    chunks3 = []
+    with pytest.raises(AdapterError, match="ended before completion"):
+        lm2.stream_chat([{"role": "user", "content": "x"}], timeout=5, callback=chunks3.append)
+    assert [c.kind for c in chunks3] == ["token", "error"] and bad_sse.closed
+
+    malformed = FakeResponse(lines=["data: {not json", ""])
+    lm3 = LMStudioAdapter("http://127.0.0.1:1234/v1", "local-model", session=FakeSession(post_response=malformed))
+    with pytest.raises(AdapterError, match="non-JSON"):
+        lm3.stream_chat([{"role": "user", "content": "x"}], timeout=5)
+    assert malformed.closed
+
+    wrong_sse = FakeResponse(lines=["data: []", "data: [DONE]"])
+    lm4 = LMStudioAdapter("http://127.0.0.1:1234/v1", "local-model", session=FakeSession(post_response=wrong_sse))
+    with pytest.raises(AdapterError, match="non-object"):
+        lm4.stream_chat([{"role": "user", "content": "x"}], timeout=5)
+    assert wrong_sse.closed
+
+
+class BadJsonResponse(FakeResponse):
+    def json(self):
+        raise ValueError("bad json")
+
+
+def test_adapters_wrap_malformed_model_lists_and_close_responses():
+    bad_list = FakeResponse({"models": "oops"})
+    ollama = OllamaAdapter("http://127.0.0.1:11434", "m", session=FakeSession(get_response=bad_list))
+    with pytest.raises(AdapterError, match="invalid model list"):
+        ollama.list_models()
+    assert bad_list.closed
+
+    bad_json = BadJsonResponse()
+    ollama2 = OllamaAdapter("http://127.0.0.1:11434", "m", session=FakeSession(get_response=bad_json))
+    with pytest.raises(AdapterError, match="invalid JSON"):
+        ollama2.list_models()
+    assert bad_json.closed
+
+    lm_bad = FakeResponse({"data": "oops"})
+    lm = LMStudioAdapter("http://127.0.0.1:1234/v1", "m", session=FakeSession(get_response=lm_bad))
+    with pytest.raises(AdapterError, match="invalid model list"):
+        lm.list_models()
+    assert lm_bad.closed
+
+    lm_bad_json = BadJsonResponse()
+    lm2 = LMStudioAdapter("http://127.0.0.1:1234/v1", "m", session=FakeSession(get_response=lm_bad_json))
+    with pytest.raises(AdapterError, match="invalid JSON"):
+        lm2.list_models()
+    assert lm_bad_json.closed
+
+    chat_bad = FakeResponse({"choices": "oops"})
+    lm3 = LMStudioAdapter("http://127.0.0.1:1234/v1", "m", session=FakeSession(post_response=chat_bad))
+    with pytest.raises(AdapterError, match="no choices"):
+        lm3.chat([{"role": "user", "content": "x"}])
+    assert chat_bad.closed
+
+    chat_bad_json = BadJsonResponse()
+    lm4 = LMStudioAdapter("http://127.0.0.1:1234/v1", "m", session=FakeSession(post_response=chat_bad_json))
+    with pytest.raises(AdapterError, match="invalid JSON"):
+        lm4.chat([{"role": "user", "content": "x"}])
+    assert chat_bad_json.closed
+
+
+def test_tools_schema_validation_rejects_bad_model_arguments():
+    tools = WeatherTools(snapshot=make_snapshot(), now=NOW)
+    for args in ({"limit": True}, {"limit": 1.5}, {"limit": "5"}, {"limit": 999}, {"unknown": 1}):
+        with pytest.raises(ToolError):
+            tools.call("get_forecast_periods", args)
+    with pytest.raises(ToolError):
+        tools.call("get_forecast_periods", [1, 2])  # type: ignore[arg-type]
+    for args in (
+        {"max_precip_prob": 101}, {"max_precip_prob": float("nan")},
+        {"min_duration_hours": 0}, {"min_duration_hours": 9},
+        {"max_wind_mph": -1}, {"min_temp_f": 100, "max_temp_f": 50},
+    ):
+        with pytest.raises(ToolError):
+            tools.call("find_dry_window_preset", args)
+    for args in (
+        {"lat": 95, "lon": 0, "z_km": 1}, {"lat": 0, "lon": 181, "z_km": 1},
+        {"lat": float("inf"), "lon": 0, "z_km": 1}, {"lat": 0, "lon": 0, "z_km": 500},
+    ):
+        with pytest.raises(ToolError):
+            tools.call("inspect_radar_selection", args)
+
+
+def test_prompt_compaction_bounds_large_snapshot_and_alerts():
+    draft = DeskAnswer(
+        headline="Lowest forecast rain chance: 2–4 PM", text="Hourly rain chances: 5% at 2 PM. Not a guarantee.",
+        citations=[Citation(id="nws", label="NWS")], highlight_period_keys=["2026-06-18T20:00:00Z"],
+    )
+    large_hourly = [
+        {"start": f"2026-06-18T{h:02d}:00:00Z", "start_local": f"h{h}", "temperature_f": 70.0,
+         "pop_percent": 5, "wind_speed_mph": 5, "short_forecast": "x" * 500, "source_id": "nws"}
+        for h in range(24)
+    ]
+    large_hourly.append({"start": "2026-06-18T20:00:00Z", "start_local": "2 PM", "pop_percent": 5,
+                         "temperature_f": 70.0, "wind_speed_mph": 5, "short_forecast": "selected"})
+    snapshot_data = {
+        "hourly": large_hourly, "active_forecast_periods": large_hourly,
+        "daily": [{"name": f"Day {i}", "short_forecast": "y" * 300} for i in range(10)],
+        "alerts": {
+            "state": "active", "detail": "x" * 100,
+            "items": [{"id": f"a{i}", "event": "Severe Thunderstorm Warning", "headline": "z" * 400,
+                       "description": "SECRET_LONG_ALERT_TEXT " + "d" * 2000, "instruction": "i" * 1000}
+                      for i in range(20)],
+            "historical_items": [{"event": "Old", "description": "h" * 1000} for _ in range(20)],
+        },
+        "radar": {"mode": "replay", "frames": [{"label": "f" * 500} for _ in range(100)]},
+        "provenance": [{"source_id": "s", "url": "https://x", "notes": "n" * 500} for _ in range(20)],
+        "source_ids": [f"s{i}" for i in range(100)],
+    }
+    compact = _compact_prompt_snapshot(snapshot_data, draft)
+    assert len(compact["hourly"]) <= 8 and len(compact["daily"]) <= 5
+    assert len(compact["alerts"]["items"]) <= 3 and len(compact["alerts"]["historical_items"]) <= 2
+    assert "description" not in compact["alerts"]["items"][0]
+    assert len(json.dumps(compact)) < 9000
+    messages = _prepare_messages("Why is there a gap?", snapshot_data, draft)
+    user_prompt = messages[1]["content"]
+    assert len(user_prompt) < 10000
+    assert "2026-06-18T20:00:00Z" in user_prompt
+    assert "SECRET_LONG_ALERT_TEXT" not in user_prompt
+    # The original validated snapshot stays intact for tools.
+    assert len(snapshot_data["hourly"]) == 25 and len(snapshot_data["alerts"]["items"]) == 20
+
+
+def test_answer_stream_does_not_forward_duplicate_adapter_error_chunks():
+    class ErrorChunkAdapter(StreamingScriptedAdapter):
+        def stream_chat(self, messages, *, timeout=None, cancel_event=None, callback=None):
+            self.calls.append(messages)
+            callback(AIStreamChunk(kind="token", text="partial", provider=self.provider, model=self.model))
+            callback(AIStreamChunk(kind="error", error="boom", provider=self.provider, model=self.model))
+            raise AdapterError("boom")
+
+    chunks = []
+    answer = WeatherDesk(adapter=ErrorChunkAdapter()).answer_stream(
+        dry_request(provider="ollama", model="fake-model", stream_callback=chunks.append)
+    )
+    kinds = [c.kind for c in chunks]
+    assert "error" not in kinds
+    assert kinds == ["token", "reset", "done"]
+    assert answer.answer_source == "deterministic_fallback" and "boom" in answer.fallback_reason
+    assert len([c for c in chunks if c.kind == "reset"]) == 1

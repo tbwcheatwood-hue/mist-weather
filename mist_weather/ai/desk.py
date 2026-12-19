@@ -153,11 +153,19 @@ def _compact_prompt_snapshot(snapshot_data: dict, draft: DeskAnswer) -> dict:
         if period not in selected:
             selected.append(period)
 
+    def clip(value, limit: int):
+        if isinstance(value, str) and len(value) > limit:
+            return value[:limit - 3] + "..."
+        return value
+
     def compact_hour(period: dict) -> dict:
-        return {k: period.get(k) for k in (
+        out = {k: period.get(k) for k in (
             "start", "start_local", "temperature_f", "pop_percent", "wind_speed_mph",
             "wind_gust_mph", "short_forecast", "source_id",
         ) if k in period}
+        if "short_forecast" in out:
+            out["short_forecast"] = clip(out["short_forecast"], 160)
+        return out
 
     compact_hours = [compact_hour(p) for p in selected[:8] if isinstance(p, dict)]
     if "active_forecast_periods" in data:
@@ -166,11 +174,38 @@ def _compact_prompt_snapshot(snapshot_data: dict, draft: DeskAnswer) -> dict:
         data["hourly"] = compact_hours
 
     def compact_day(period: dict) -> dict:
-        return {k: period.get(k) for k in (
+        out = {k: period.get(k) for k in (
             "name", "start_local", "temperature_f", "pop_percent", "wind_speed_mph", "short_forecast",
         ) if k in period}
+        if "short_forecast" in out:
+            out["short_forecast"] = clip(out["short_forecast"], 160)
+        return out
 
     data["daily"] = [compact_day(p) for p in list(data.get("daily") or [])[:5] if isinstance(p, dict)]
+    alerts = data.get("alerts")
+    if isinstance(alerts, dict):
+        def compact_alert(item: dict) -> dict:
+            out = {k: item.get(k) for k in ("id", "event", "severity", "lifecycle", "headline", "expires")
+                   if k in item}
+            for key in ("headline", "event"):
+                value = out.get(key)
+                if isinstance(value, str) and len(value) > 120:
+                    out[key] = value[:117] + "..."
+            return out
+
+        compact_alerts = dict(alerts)
+        if "detail" in compact_alerts:
+            compact_alerts["detail"] = clip(compact_alerts["detail"], 160)
+        items = alerts.get("items")
+        if isinstance(items, list):
+            compact_alerts["items"] = [compact_alert(a) for a in items[:3] if isinstance(a, dict)]
+        historical = alerts.get("historical_items")
+        if isinstance(historical, list):
+            compact_alerts["historical_items"] = [
+                {k: a.get(k) for k in ("event", "lifecycle", "expires") if k in a}
+                for a in historical[:2] if isinstance(a, dict)
+            ]
+        data["alerts"] = compact_alerts
     radar = data.get("radar")
     if isinstance(radar, dict):
         keep = ("mode", "layer", "units", "slice", "cursor_frame_id", "cursor_time", "cursor_missing")
@@ -619,8 +654,9 @@ class WeatherDesk:
                 _emit(emit, chunk)
             elif chunk.kind == "status":
                 _emit(emit, chunk)
-            elif chunk.kind == "error":
-                _emit(emit, chunk)
+            # Adapter error chunks are terminal noise here: failed() emits the
+            # single reset chunk with the user-facing reason and deterministic
+            # fallback, so forwarding error as well would duplicate the notice.
 
         def failed(reason: str) -> DeskAnswer:
             final = replace(

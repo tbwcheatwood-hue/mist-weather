@@ -10,11 +10,12 @@ drawn as current.
 from __future__ import annotations
 
 import math
+import os
 from datetime import datetime
 from typing import Callable, Iterable
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QObject, QPointF, QRunnable, QRectF, QSize, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -44,7 +45,10 @@ from ..contracts import (
     QUALITY_GRIDDED,
     QUALITY_NONE,
     AlertFeed,
+    AppMode,
     DerivedVolume,
+    LiveRadarTileFrame,
+    OfficialAlert,
     VolumeSample,
 )
 from ..radar.colormap import dbz_to_rgb, legend_entries
@@ -212,10 +216,76 @@ def rgba_to_qimage(rgba: np.ndarray) -> QImage:
     return QImage(rgba.data, w, h, w * 4, QImage.Format_RGBA8888).copy()
 
 
+class _TileSignals(QObject):
+    done = Signal(str, list)
+
+
+class _TileFetchWorker(QRunnable):
+    """Background loader for dark basemap and live radar tiles."""
+
+    def __init__(self, code: str, jobs: list[dict], cache):
+        super().__init__()
+        self.code = code
+        self.jobs = jobs
+        self.cache = cache
+        self.signals = _TileSignals()
+
+    def run(self) -> None:
+        from ..radar.live_tiles import fetch_basemap_tile_bytes, fetch_radar_tile_bytes
+
+        out: list[tuple] = []
+        for job in self.jobs:
+            try:
+                if job["kind"] == "base":
+                    data = fetch_basemap_tile_bytes(int(job["x"]), int(job["y"]), int(job["z"]), cache=self.cache)
+                else:
+                    data = fetch_radar_tile_bytes(job["frame"], int(job["x"]), int(job["y"]), int(job["z"]), cache=self.cache)
+            except Exception:
+                data = b""
+            if data:
+                out.append((job["kind"], job.get("frame_id", ""), int(job["z"]), int(job["x"]), int(job["y"]), data))
+        try:
+            self.signals.done.emit(self.code, out)
+        except RuntimeError:
+            pass
+
+
+class _LiveFrameSignals(QObject):
+    ok = Signal(object)
+    failed = Signal(str)
+
+
+class _LiveFramesRunnable(QRunnable):
+    def __init__(self):
+        super().__init__()
+        self.signals = _LiveFrameSignals()
+
+    def run(self) -> None:
+        from ..radar.live_tiles import fetch_live_radar_frames
+
+        try:
+            frames = fetch_live_radar_frames()
+        except Exception as exc:  # noqa: BLE001
+            try:
+                self.signals.failed.emit(str(exc))
+            except RuntimeError:
+                pass
+        else:
+            try:
+                if frames:
+                    self.signals.ok.emit(frames)
+                else:
+                    self.signals.failed.emit("live radar frame index unavailable")
+            except RuntimeError:
+                pass
+
+
 class RadarMapView(QWidget):
-    """Pan/zoom 2D map with replay reflectivity, comparison and picking."""
+    """Pan/zoom 2D map with live tiles, replay reflectivity, comparison and picking."""
 
     sampleChanged = Signal(object)   # VolumeSample | None
+    liveLocationPicked = Signal(float, float, object)   # lat, lon, alert | None
+    liveTilesUpdated = Signal()
 
     def __init__(self, state, parent=None):
         super().__init__(parent)
@@ -229,7 +299,7 @@ class RadarMapView(QWidget):
             "Pan with drag, zoom with the mouse wheel, double-click to reset. "
             "Click the reflectivity layer to inspect a value."
         )
-        self.layer_mode = "replay"           # replay | live
+        self.layer_mode = "replay"           # replay | live (alerts only) | live_radar
         self.opacity = 1.0
         self.compare = False
         self.frame_b = ""
@@ -245,6 +315,27 @@ class RadarMapView(QWidget):
         self._split_drag = False
         self._image_cache: dict[tuple, QImage] = {}
         self._place_key: tuple | None = None
+        # Live radar tile state.
+        self.live_frames: list[LiveRadarTileFrame] = []
+        self.live_frame_index = 0
+        self.live_status = ""
+        self.live_error = ""
+        self.show_reflectivity = True
+        self.show_alerts = True
+        self.show_locations = True
+        self.show_radar_sites = True
+        self.show_labels = True
+        self.show_range_rings = True
+        self.current_alert: OfficialAlert | None = None
+        self.last_live_pick: tuple[float, float, OfficialAlert | None] | None = None
+        self._tile_images: dict[tuple, QImage] = {}
+        self._tile_jobs: set[tuple] = set()
+        self._tile_workers: dict[str, _TileFetchWorker] = {}
+        self._auto_fetch_tiles = os.environ.get("MIST_DISABLE_LIVE_TILES", "").strip().lower() not in {"1", "true", "yes"}
+        self._tile_timer = QTimer(self)
+        self._tile_timer.setSingleShot(True)
+        self._tile_timer.setInterval(160)
+        self._tile_timer.timeout.connect(self._start_tile_fetch)
 
     # ---- view controls ------------------------------------------------
     def set_opacity(self, value: float) -> None:
@@ -260,14 +351,171 @@ class RadarMapView(QWidget):
         self.update()
 
     def set_layer_mode(self, mode: str) -> None:
-        if mode not in {"replay", "live"}:
+        if mode not in {"replay", "live", "live_radar"}:
             return
         self.layer_mode = mode
         self.compare = False if mode != "replay" else self.compare
         self.selected = None
         self.last_sample = None
+        self.last_live_pick = None
+        self.current_alert = None
         self.frame_b = ""
+        if mode == "live_radar":
+            self.live_frames = []
+            self.live_frame_index = 0
+            self.live_error = ""
         self.reset_view()
+        if mode == "live_radar" and self._auto_fetch_tiles:
+            self._tile_timer.start()
+
+    # ---- live radar layer controls -----------------------------------
+    def set_live_frames(self, frames: list[LiveRadarTileFrame], index: int | None = None) -> None:
+        self.live_frames = list(frames or [])
+        if index is None:
+            past = [i for i, f in enumerate(self.live_frames) if not f.is_forecast]
+            index = past[-1] if past else (len(self.live_frames) - 1 if self.live_frames else 0)
+        self.live_frame_index = max(0, min(len(self.live_frames) - 1, int(index))) if self.live_frames else 0
+        self.live_error = ""
+        self._tile_images.clear()
+        self._tile_jobs.clear()
+        if self.layer_mode == "live_radar" and self._auto_fetch_tiles:
+            self._tile_timer.start()
+        self.update()
+
+    def set_live_frame_index(self, index: int) -> None:
+        if not self.live_frames:
+            self.live_frame_index = 0
+            return
+        idx = max(0, min(len(self.live_frames) - 1, int(index)))
+        if idx != self.live_frame_index:
+            self.live_frame_index = idx
+            self.update()
+
+    def current_live_frame(self) -> LiveRadarTileFrame | None:
+        if 0 <= self.live_frame_index < len(self.live_frames):
+            return self.live_frames[self.live_frame_index]
+        return None
+
+    def set_live_status(self, text: str, *, error: bool = False) -> None:
+        if error:
+            self.live_error = text
+        else:
+            self.live_error = ""
+        self.live_status = text
+        self.update()
+
+    def set_layer_visibility(self, name: str, visible: bool) -> None:
+        if hasattr(self, name):
+            setattr(self, name, bool(visible))
+            self.update()
+
+    def _show_title_text(self) -> bool:
+        title = os.environ.get("MIST_MAP_TILE_HOST", "")
+        return bool(title)
+
+    def _tile_zoom(self) -> tuple[int, float]:
+        clat, _ = self._center_lat_lon()
+        ppk = self.px_per_km()
+        coslat = max(0.15, math.cos(math.radians(clat)))
+        # Web-Mercator pixels per km near the map centre.
+        raw = ppk * 360.0 * 111.32 * coslat / 256.0
+        z = int(math.floor(math.log2(max(1e-6, raw))))
+        z = max(3, min(15, z))
+        merc_ppk = (256.0 * (2 ** z)) / (360.0 * 111.32 * coslat)
+        factor = ppk / max(1e-9, merc_ppk)
+        return z, factor
+
+    def _tile_screen_rect(self, tx: int, ty: int, z: int, cxw: float, cyw: float, factor: float) -> QRectF:
+        x0 = self.width() / 2.0 + self.pan_x + (tx * 256.0 - cxw) * factor
+        y0 = self.height() / 2.0 + self.pan_y + (ty * 256.0 - cyw) * factor
+        size = 256.0 * factor
+        return QRectF(x0, y0, size + 0.5, size + 0.5)
+
+    def _visible_live_tiles(self) -> tuple[int, float, float, float, list[tuple[int, int]]]:
+        from ..radar.live_tiles import latlon_to_world_px
+
+        clat, clon = self._center_lat_lon()
+        z, factor = self._tile_zoom()
+        cxw, cyw = latlon_to_world_px(clat, clon, z)
+        n = 2 ** z
+        w, h = self.width(), self.height()
+        tiles: list[tuple[int, int]] = []
+        seen: set[tuple[int, int]] = set()
+        for sx, sy in ((0, 0), (w, 0), (0, h), (w, h), (w / 2, h / 2)):
+            wx = cxw + (sx - w / 2.0 - self.pan_x) / max(1e-9, factor)
+            wy = cyw + (sy - h / 2.0 - self.pan_y) / max(1e-9, factor)
+            tx = max(0, min(n - 1, int(wx // 256.0)))
+            ty = max(0, min(n - 1, int(wy // 256.0)))
+            if (tx, ty) not in seen:
+                seen.add((tx, ty))
+                tiles.append((tx, ty))
+        return z, factor, cxw, cyw, tiles
+
+    def _start_tile_fetch(self) -> None:
+        if self.layer_mode != "live_radar" or not self._auto_fetch_tiles:
+            return
+        if self._tile_workers or self.width() < 10 or self.height() < 10:
+            return
+        z, factor, cxw, cyw, corner_tiles = self._visible_live_tiles()
+        if not corner_tiles:
+            return
+        xs = [t[0] for t in corner_tiles]
+        ys = [t[1] for t in corner_tiles]
+        n = 2 ** z
+        tiles = [(x, y) for x in range(max(0, min(xs)), min(n - 1, max(xs)) + 1)
+                 for y in range(max(0, min(ys)), min(n - 1, max(ys)) + 1)]
+        frame = self.current_live_frame()
+        jobs: list[dict] = []
+        for tx, ty in tiles[:12]:
+            bkey = ("base", z, tx, ty)
+            if bkey not in self._tile_images and bkey not in self._tile_jobs:
+                jobs.append({"kind": "base", "z": z, "x": tx, "y": ty})
+                self._tile_jobs.add(bkey)
+            if self.show_reflectivity and frame is not None and frame.source != "":
+                rkey = ("radar", frame.frame_id, z, tx, ty)
+                if rkey not in self._tile_images and rkey not in self._tile_jobs:
+                    jobs.append({"kind": "radar", "frame": frame, "frame_id": frame.frame_id, "z": z, "x": tx, "y": ty})
+                    self._tile_jobs.add(rkey)
+        if not jobs:
+            return
+        import uuid
+
+        code = uuid.uuid4().hex[:8]
+        cache = getattr(self.state, "cache", None)
+        worker = _TileFetchWorker(code, jobs, cache)
+        self._tile_workers[code] = worker
+
+        def done(c: str, results: list, w=worker):
+            try:
+                self._on_tiles_done(c, results)
+            except RuntimeError:
+                pass
+
+        worker.signals.done.connect(done)
+        QThreadPool.globalInstance().start(worker)
+
+    def _on_tiles_done(self, code: str, results: list) -> None:
+        self._tile_workers.pop(code, None)
+        loaded = False
+        for kind, frame_id, z, x, y, data in results:
+            img = QImage()
+            if img.loadFromData(data):
+                key = (kind, z, x, y) if kind == "base" else (kind, frame_id, z, x, y)
+                self._tile_images[key] = img
+                self._tile_jobs.discard(key)
+                loaded = True
+        # Clear any jobs that produced no bytes so a later view can retry.
+        for key in list(self._tile_jobs):
+            if isinstance(key, tuple) and len(key) < 5 and key[0] == "base":
+                if all(not (r[0] == "base" and (r[2], r[3], r[4]) == (key[1], key[2], key[3])) for r in results):
+                    self._tile_jobs.discard(key)
+            elif isinstance(key, tuple) and len(key) >= 5 and key[0] == "radar":
+                if all(not (r[0] == "radar" and r[1] == key[1] and (r[2], r[3], r[4]) == (key[2], key[3], key[4])) for r in results):
+                    self._tile_jobs.discard(key)
+        if loaded:
+            self.update()
+            self.liveTilesUpdated.emit()
+
 
     def reset_view(self) -> None:
         self.zoom = 1.0
@@ -302,7 +550,7 @@ class RadarMapView(QWidget):
         return min(lats), max(lats), min(lons), max(lons)
 
     def _center_lat_lon(self) -> tuple[float, float]:
-        if self.layer_mode == "live":
+        if self.layer_mode in {"live", "live_radar"}:
             lat, lon, _ = self._place()
             return lat, lon
         return self._storm_center()
@@ -310,7 +558,10 @@ class RadarMapView(QWidget):
     def _base_px_per_km(self) -> float:
         w, h = max(1, self.width()), max(1, self.height())
         clat, clon = self._center_lat_lon()
-        if self.layer_mode == "live":
+        if self.layer_mode == "live_radar":
+            lat_km = 300.0
+            lon_km = 300.0
+        elif self.layer_mode == "live":
             bounds = self._alert_bounds()
             if bounds is not None:
                 lat0, lat1, lon0, lon1 = bounds
@@ -491,9 +742,28 @@ class RadarMapView(QWidget):
             if self._split_drag:
                 self._dragged = True
             if not self._dragged:
-                sample = self.sample_at_screen(pos.x(), pos.y())
-                if sample is None and self.layer_mode == "replay":
-                    self.sampleChanged.emit(None)
+                if self.layer_mode == "live_radar":
+                    lat, lon = self.screen_to_latlon(pos.x(), pos.y())
+                    alert = None
+                    feed = self.state.alerts
+                    if self.show_alerts and feed is not None:
+                        try:
+                            from ..radar.live_tiles import find_alert_at
+
+                            alert = find_alert_at(feed, lat, lon)
+                        except Exception:
+                            alert = None
+                    self.selected = (float(lat), float(lon))
+                    self.current_alert = alert
+                    self.last_live_pick = (float(lat), float(lon), alert)
+                    self.liveLocationPicked.emit(float(lat), float(lon), alert)
+                    self.update()
+                else:
+                    sample = self.sample_at_screen(pos.x(), pos.y())
+                    if sample is None and self.layer_mode == "replay":
+                        self.sampleChanged.emit(None)
+            elif self.layer_mode == "live_radar" and self._auto_fetch_tiles:
+                self._tile_timer.start()
             self._press_pos = None
             self._last_pos = None
             self._dragged = False
@@ -524,6 +794,8 @@ class RadarMapView(QWidget):
         ppk = self.px_per_km()
         self.pan_x = pos.x() - self.width() / 2.0 - (before[1] - clon) * self._km_per_lon_deg() * ppk
         self.pan_y = pos.y() - self.height() / 2.0 + (before[0] - clat) * 111.32 * ppk
+        if self.layer_mode == "live_radar" and self._auto_fetch_tiles:
+            self._tile_timer.start()
         self.update()
         event.accept()
 
@@ -809,9 +1081,185 @@ class RadarMapView(QWidget):
             path = geometry_to_path(alert.geometry, self.latlon_to_screen)
             if path.isEmpty():
                 continue
-            p.setBrush(QColor(255, 92, 92, 56))
-            p.setPen(QPen(QColor("#ff9b9b"), 1.8))
+            alpha = int(round(56.0 * max(0.0, min(1.0, self.opacity))))
+            p.setBrush(QColor(255, 92, 92, alpha))
+            pen_col = QColor("#ff9b9b")
+            pen_col.setAlpha(int(round(255.0 * max(0.15, min(1.0, self.opacity)))))
+            p.setPen(QPen(pen_col, 1.8))
             p.drawPath(path)
+
+    def _draw_tile_image(self, p: QPainter, img: QImage, rect: QRectF, opacity: float = 1.0) -> None:
+        if img.isNull() or opacity <= 0.0:
+            return
+        p.save()
+        if opacity < 0.999:
+            p.setOpacity(opacity)
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        p.drawImage(rect, img)
+        p.restore()
+
+    def _draw_live_tiles(self, p: QPainter, *, kind: str = "base") -> bool:
+        """Draw cached vector-tile images for the current view. No network in paint."""
+        z, factor, cxw, cyw, corner_tiles = self._visible_live_tiles()
+        if not corner_tiles:
+            return False
+        xs = [t[0] for t in corner_tiles]
+        ys = [t[1] for t in corner_tiles]
+        n = 2 ** z
+        frame = self.current_live_frame()
+        frame_id = frame.frame_id if frame is not None else ""
+        any_drawn = False
+        for tx in range(max(0, min(xs)), min(n - 1, max(xs)) + 1):
+            for ty in range(max(0, min(ys)), min(n - 1, max(ys)) + 1):
+                key = ("base", z, tx, ty) if kind == "base" else ("radar", frame_id, z, tx, ty)
+                img = self._tile_images.get(key)
+                if img is None:
+                    continue
+                rect = self._tile_screen_rect(tx, ty, z, cxw, cyw, factor)
+                self._draw_tile_image(p, img, rect, 1.0 if kind == "base" else max(0.0, min(1.0, self.opacity)))
+                any_drawn = True
+        return any_drawn
+
+    def _draw_live_warning(self, p: QPainter, text: str) -> None:
+        w, h = self.width(), self.height()
+        f = QFont("DejaVu Sans", 9)
+        f.setBold(True)
+        p.setFont(f)
+        fm = p.fontMetrics()
+        box_w = min(w - 60.0, max(320.0, fm.horizontalAdvance(text) + 36.0))
+        box = QRectF((w - box_w) / 2.0, h - 96.0, box_w, 38.0)
+        p.setPen(QPen(QColor("#8a5057"), 1.2))
+        p.setBrush(QColor(24, 18, 22, 235))
+        p.drawRoundedRect(box, 9, 9)
+        p.setPen(QColor("#ffd0d0"))
+        p.drawText(box, Qt.AlignCenter | Qt.TextWordWrap, text)
+
+    def _paint_live_radar(self, p: QPainter) -> None:
+        w, h = self.width(), self.height()
+        bg = QLinearGradient(0, 0, 0, h)
+        bg.setColorAt(0.0, QColor("#091521"))
+        bg.setColorAt(1.0, QColor("#070f19"))
+        p.fillRect(self.rect(), QBrush(bg))
+        drew_base = self._draw_live_tiles(p, kind="base")
+        clat, clon = self._center_lat_lon()
+        if not drew_base:
+            ppk = self.px_per_km()
+            lat_span = max(0.2, (h / 2.0 + 20.0) / (111.32 * max(1.0, ppk)))
+            lon_span = max(0.2, (w / 2.0 + 40.0) / (111.32 * max(1.0, abs(math.cos(math.radians(clat)))) * max(1.0, ppk)))
+            self._draw_grid(p, clat - lat_span, clat + lat_span, clon - lon_span, clon + lon_span,
+                            0.1 if lat_span < 1.2 else 0.25)
+
+        frame = self.current_live_frame()
+        drew_radar = False
+        if self.show_reflectivity and frame is not None:
+            drew_radar = self._draw_live_tiles(p, kind="radar")
+        if self.show_reflectivity and frame is None:
+            pass  # explicit live warning is drawn below; never show a fake frame
+        elif self.show_reflectivity and not drew_radar and frame is not None and self._tile_jobs:
+            # Tiles are still loading: label it as loading, not clear air.
+            f = QFont("DejaVu Sans", 8)
+            p.setFont(f)
+            p.setPen(QColor(MUTED))
+            p.drawText(QRectF(16, h - 58, w - 32, 18), Qt.AlignLeft | Qt.AlignVCenter, "Loading live radar tiles…")
+
+        # Radar range rings around the active location.
+        ppk = self.px_per_km()
+        if self.show_range_rings:
+            c = self.latlon_to_screen(clat, clon)
+            p.setBrush(Qt.NoBrush)
+            for ring_km in (25, 50, 100, 150):
+                radius = ring_km * ppk
+                if 18 <= radius <= max(w, h) * 1.3:
+                    pen = QPen(QColor(150, 185, 215, 58), 1.0, Qt.DashLine)
+                    p.setPen(pen)
+                    p.drawEllipse(c, radius, radius)
+                    if self.show_labels:
+                        p.setPen(QColor(150, 175, 198, 160))
+                        f = QFont("DejaVu Sans", 7)
+                        p.setFont(f)
+                        p.drawText(QPointF(c.x() + 4, c.y() - radius - 3), f"{ring_km} km")
+
+        # Official NWS alert polygons, colour-coded by severity.
+        feed = self.state.alerts
+        if self.show_alerts and feed is not None:
+            from ..radar.live_tiles import alert_severity_color
+
+            for alert in feed.current_alerts():
+                path = geometry_to_path(alert.geometry, self.latlon_to_screen)
+                if path.isEmpty():
+                    continue
+                color = QColor(alert_severity_color(alert))
+                fill = QColor(color)
+                fill.setAlpha(58 if alert is not self.current_alert else 92)
+                p.setBrush(fill)
+                pen = QPen(color, 2.6 if alert is self.current_alert else 1.7)
+                p.setPen(pen)
+                p.drawPath(path)
+
+        # Saved locations and nearest radar sites.
+        if self.show_locations:
+            for loc in (getattr(self.state, "saved_locations", None) or []):
+                llat, llon = float(getattr(loc, "lat", 0.0)), float(getattr(loc, "lon", 0.0))
+                if getattr(loc, "is_sample", False):
+                    continue
+                q = self.latlon_to_screen(llat, llon)
+                if not (-40 <= q.x() <= w + 40 and -40 <= q.y() <= h + 40):
+                    continue
+                p.setPen(QPen(QColor("#07101a"), 2.0))
+                p.setBrush(QColor("#7cc8ff"))
+                p.drawEllipse(q, 4.0, 4.0)
+                if self.show_labels:
+                    label = getattr(loc, "label", None) or getattr(loc, "name", "")
+                    f = QFont("DejaVu Sans", 8)
+                    p.setFont(f)
+                    p.setPen(QColor(4, 10, 18, 230))
+                    p.drawText(QRectF(q.x() - 70 + 1, q.y() + 7 + 1, 140, 15), Qt.AlignHCenter, str(label))
+                    p.setPen(QColor("#b9dcf5"))
+                    p.drawText(QRectF(q.x() - 70, q.y() + 7, 140, 15), Qt.AlignHCenter, str(label))
+
+        sites = getattr(self.state, "radar_sites", None)
+        if not sites:
+            try:
+                from ..providers.places import nearest_radar_sites
+
+                place = getattr(self.state, "place", None)
+                if place is not None:
+                    sites = nearest_radar_sites(place.lat, place.lon, limit=3)
+            except Exception:
+                sites = []
+        if self.show_radar_sites and sites:
+            for site in sites:
+                slat, slon = float(site.lat), float(site.lon)
+                q = self.latlon_to_screen(slat, slon)
+                if not (-50 <= q.x() <= w + 50 and -50 <= q.y() <= h + 50):
+                    continue
+                p.save()
+                p.translate(q)
+                p.rotate(45)
+                p.setPen(QPen(QColor("#07101a"), 2.0))
+                p.setBrush(QColor("#ffd166"))
+                p.drawRect(QRectF(-5.0, -5.0, 10.0, 10.0))
+                p.restore()
+                if self.show_labels:
+                    f = QFont("DejaVu Sans", 8)
+                    f.setBold(True)
+                    p.setFont(f)
+                    p.setPen(QColor(4, 10, 18, 235))
+                    sid = getattr(site, "station_id", "")
+                    p.drawText(QRectF(q.x() - 34 + 1, q.y() - 24 + 1, 68, 14), Qt.AlignHCenter, sid)
+                    p.setPen(QColor("#ffe0a3"))
+                    p.drawText(QRectF(q.x() - 34, q.y() - 24, 68, 14), Qt.AlignHCenter, sid)
+
+        # Active place pin and selected live pick.
+        plat, plon, plabel = self._place()
+        self._draw_pin(p, plat, plon, plabel if self.show_labels else "")
+        if self.selected is not None:
+            self._draw_selected(p)
+
+        # Explicit status when no frames or the feed is unavailable.
+        if self.show_reflectivity and not self.live_frames:
+            msg = self.live_error or self.live_status or "Live radar frames are not loaded."
+            self._draw_live_warning(p, f"LIVE RADAR UNAVAILABLE — {msg}")
 
     def _draw_chrome(self, p: QPainter) -> None:
         w, h = self.width(), self.height()
@@ -819,7 +1267,21 @@ class RadarMapView(QWidget):
         f.setBold(True)
         f.setLetterSpacing(QFont.AbsoluteSpacing, 0.8)
         p.setFont(f)
-        if self.layer_mode == "replay":
+        if self.layer_mode == "live_radar":
+            frame = self.current_live_frame()
+            _, _, label = self._place()
+            if frame is not None and frame.is_forecast:
+                title = "LIVE RADAR  ·  NOWCAST (FORECAST)  ·  REFLECTIVITY (dBZ)"
+                title_col = AMBER
+            else:
+                title = "LIVE RADAR  ·  OBSERVED  ·  REFLECTIVITY (dBZ)"
+                title_col = "#7cc8ff"
+            if frame is not None:
+                src = (frame.attribution or frame.source or "live radar").split("/")[0].strip()
+                sub = f"{label} · {frame.label or 'live'} · {src} · units dBZ, not rainfall rate"
+            else:
+                sub = f"{label} · no live radar frame available · not clear air"
+        elif self.layer_mode == "replay":
             title = "OBSERVED  ·  HISTORICAL REPLAY  ·  REFLECTIVITY (dBZ)"
             title_col = AMBER
             sub = "KTLX · 20 May 2013 · column-maximum reflectivity · units dBZ"
@@ -868,10 +1330,20 @@ class RadarMapView(QWidget):
         p.setFont(f3)
         p.drawText(QRectF(x0, y0 - 19, max(60.0, length), 14), Qt.AlignLeft | Qt.AlignVCenter, f"{km} km")
 
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if self.layer_mode == "live_radar" and self._auto_fetch_tiles:
+            self._tile_timer.start()
+
     def paintEvent(self, event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
         p.setRenderHint(QPainter.TextAntialiasing, True)
+        if self.layer_mode == "live_radar":
+            self._paint_live_radar(p)
+            self._draw_chrome(p)
+            p.end()
+            return
         self._draw_basemap(p)
 
         if self.layer_mode == "replay":
@@ -1124,13 +1596,88 @@ class InspectorPanel(QFrame):
         self.source_label.setText(f"Source: {feed.url or 'api.weather.gov/alerts/active'}")
 
 
+    def set_live_pick(self, place_label: str, lat: float, lon: float, dist_km: float, bearing_deg: float,
+                      alert: OfficialAlert | None, feed: AlertFeed | None) -> None:
+        """Inspector content for a live radar map click or alert-popup selection."""
+        if alert is not None:
+            from ..radar.live_tiles import alert_category
+
+            cat = alert_category(alert)
+            label = {
+                "tornado_warning": "TORNADO WARNING",
+                "severe_warning": "SEVERE WEATHER WARNING",
+                "flash_flood_warning": "FLASH FLOOD WARNING",
+                "watch": "WATCH",
+                "advisory": "ADVISORY",
+            }.get(cat, "OFFICIAL ALERT")
+            tone_name = "red" if "warning" in cat else ("amber" if cat == "watch" else "blue")
+            self.quality_pill.set_state(label, tone_name)
+            self.title_label.setText(alert.event)
+            self.value_label.setText(label.replace("WARNING", "Warn").replace("ADVISORY", "Adv").title())
+            self.value_label.setStyleSheet("font-size: 22px; font-weight: 700; color: #ffb3b3;" if "warning" in cat else "font-size: 22px; font-weight: 700; color: #ffe2ad;")
+            expiry = format_utc(alert.expires or alert.ends, "%a %b %d, %H:%M UTC")
+            where = f"{dist_km:.1f} km {bearing_deg:.0f}° from {place_label}"
+            self.meta_label.setText(
+                f"{_fmt_coord(lat, lon)} · {where}\n"
+                f"Expires {expiry} · Severity {alert.severity} · {alert.sender_name or 'issuing authority'}"
+            )
+            parts: list[str] = []
+            if alert.headline:
+                parts.append(alert.headline.strip())
+            if alert.area_desc:
+                parts.append("Area: " + alert.area_desc.strip())
+            desc = (alert.description or "").strip()
+            if desc:
+                parts.append(desc if len(desc) <= 520 else desc[:517].rstrip() + "…")
+            instr = (alert.instruction or "").strip()
+            if instr:
+                parts.append("Original instruction: " + (instr if len(instr) <= 520 else instr[:517].rstrip() + "…"))
+            self.body_label.setText("\n\n".join(parts) or "Official alert text was not included in the feed.")
+            self.source_label.setText(
+                f"Source: NWS official alerts feed · {alert.url or (feed.url if feed is not None else '')} · MIST does not issue or edit alerts."
+            )
+            return
+        cat_label = "LIVE RADAR"
+        self.quality_pill.set_state(cat_label, "live")
+        self.title_label.setText("Map location (live radar)")
+        self.value_label.setText(f"{dist_km:.1f} km")
+        self.value_label.setStyleSheet("font-size: 26px; font-weight: 700; color: #f3f7fb;")
+        self.meta_label.setText(
+            f"{_fmt_coord(lat, lon)} · {dist_km:.1f} km at {bearing_deg:.0f}° from {place_label}\n"
+            "Click an alert polygon to open its official headline, expiry and instruction."
+        )
+        if feed is None:
+            msg = "Alert feed not loaded. This is not an all-clear."
+        elif feed.state == "unavailable":
+            msg = (feed.detail or "Alert feed unavailable.") + " This is not an all-clear."
+        elif feed.state == "none":
+            msg = "No active alerts returned for this location as of the feed time."
+        else:
+            with_geom = sum(1 for a in feed.current_alerts() if a.geometry is not None)
+            no_geom = len(feed.current_alerts()) - with_geom
+            msg = "No active alert polygon covers this point."
+            if no_geom:
+                msg += f" {no_geom} active alert(s) have no geometry; read them in the alert panel."
+        self.body_label.setText(msg)
+        self.source_label.setText("Source: NWS official alerts feed; live reflectivity from RainViewer/IEM. Units dBZ, not rainfall rate.")
+
+
 class RadarRoomWorkspace(QWidget):
-    """Radar Room workspace: map, layers, shared cursor controls, inspector."""
+    """Radar Room workspace: live radar tiles, replay, shared cursor, inspector."""
 
     def __init__(self, state, parent=None):
         super().__init__(parent)
         self.state = state
         self.layer_mode = "replay"
+        self._live_frames: list[LiveRadarTileFrame] = []
+        self._live_index = 0
+        self._live_playing = False
+        self._live_loading = False
+        self._live_worker_code = ""
+        self._live_runnable: _LiveFramesRunnable | None = None
+        self._live_timer = QTimer(self)
+        self._live_timer.setInterval(750)
+        self._live_timer.timeout.connect(self._advance_live)
         self.setMinimumSize(760, 540)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
@@ -1202,8 +1749,38 @@ class RadarRoomWorkspace(QWidget):
         self.btn_layer_live.setAccessibleName("Live location with official alerts")
         self.btn_layer_replay.clicked.connect(lambda: self.set_layer("replay"))
         self.btn_layer_live.clicked.connect(lambda: self.set_layer("live"))
+        self.btn_layer_live_radar = QPushButton("Live radar · observed + nowcast")
+        self.btn_layer_live_radar.setProperty("role", "seg")
+        self.btn_layer_live_radar.setProperty("active", False)
+        self.btn_layer_live_radar.setToolTip("Keyless live animated radar composites from RainViewer (past 2 h + nowcast), with IEM composite fallback.")
+        self.btn_layer_live_radar.setAccessibleName("Live radar tiles, observed and forecast")
+        self.btn_layer_live_radar.clicked.connect(lambda: self.set_layer("live_radar"))
         lc.addWidget(self.btn_layer_replay)
+        lc.addWidget(self.btn_layer_live_radar)
         lc.addWidget(self.btn_layer_live)
+        lc.addWidget(HLine())
+        toggle_title = QLabel("MAP LAYERS")
+        toggle_title.setObjectName("sectionTitle")
+        lc.addWidget(toggle_title)
+        self.toggle_reflectivity = QPushButton("Base Reflectivity")
+        self.toggle_alerts = QPushButton("Alert Polygons")
+        self.toggle_locations = QPushButton("Saved Locations")
+        self.toggle_radar_sites = QPushButton("Radar Sites")
+        self.toggle_labels = QPushButton("Labels")
+        for btn, tip in (
+            (self.toggle_reflectivity, "Show or hide the radar reflectivity layer (dBZ)."),
+            (self.toggle_alerts, "Show or hide official NWS alert polygons, colour-coded by severity."),
+            (self.toggle_locations, "Show or hide saved location markers."),
+            (self.toggle_radar_sites, "Show or hide nearby WSR-88D radar site markers."),
+            (self.toggle_labels, "Show or hide map labels and station IDs."),
+        ):
+            btn.setCheckable(True)
+            btn.setChecked(True)
+            btn.setProperty("role", "toggle")
+            btn.setToolTip(tip)
+            btn.setAccessibleName(tip)
+            btn.toggled.connect(self._apply_layer_toggles)
+            lc.addWidget(btn)
         lc.addWidget(HLine())
         legend_title = QLabel("REFLECTIVITY")
         legend_title.setObjectName("sectionTitle")
@@ -1251,10 +1828,10 @@ class RadarRoomWorkspace(QWidget):
         for b in (self.btn_prev, self.btn_play, self.btn_next, self.btn_latest):
             b.setFocusPolicy(Qt.TabFocus)
             row1.addWidget(b)
-        self.btn_prev.clicked.connect(lambda: self.state.step_cursor(-1, include_missing=True))
-        self.btn_next.clicked.connect(lambda: self.state.step_cursor(1, include_missing=True))
-        self.btn_play.clicked.connect(self.state.toggle_play)
-        self.btn_latest.clicked.connect(self._jump_latest)
+        self.btn_prev.clicked.connect(lambda: self._on_transport("prev"))
+        self.btn_next.clicked.connect(lambda: self._on_transport("next"))
+        self.btn_play.clicked.connect(lambda: self._on_transport("play"))
+        self.btn_latest.clicked.connect(lambda: self._on_transport("latest"))
         row1.addSpacing(6)
         self.frame_label = QLabel("")
         self.frame_label.setStyleSheet(f"color: {AMBER}; font-size: 12px; font-weight: 700;")
@@ -1299,6 +1876,33 @@ class RadarRoomWorkspace(QWidget):
         row2.addWidget(self.compare_hint)
         row2.addStretch(1)
         cl.addLayout(row2)
+
+        # Live radar transport + scrubber (visible only in live radar mode).
+        self.live_controls = QWidget()
+        live_row = QHBoxLayout(self.live_controls)
+        live_row.setContentsMargins(0, 0, 0, 0)
+        live_row.setSpacing(8)
+        self.live_time_label = QLabel("LIVE RADAR")
+        self.live_time_label.setStyleSheet(f"color: {AMBER}; font-size: 12px; font-weight: 700;")
+        live_row.addWidget(self.live_time_label)
+        self.live_scrubber = QSlider(Qt.Horizontal)
+        self.live_scrubber.setRange(0, 0)
+        self.live_scrubber.setMinimumWidth(170)
+        self.live_scrubber.setToolTip("Scrub past 2 hours of observed frames and the short-range nowcast.")
+        self.live_scrubber.setAccessibleName("Live radar frame scrubber")
+        self.live_scrubber.valueChanged.connect(self._on_live_scrubber)
+        live_row.addWidget(self.live_scrubber)
+        self.live_status_label = QLabel("Live radar: waiting for frames")
+        self.live_status_label.setObjectName("small")
+        self.live_status_label.setWordWrap(True)
+        live_row.addWidget(self.live_status_label, 1)
+        self.live_retry_btn = QPushButton("Retry live radar")
+        self.live_retry_btn.setProperty("role", "ghost")
+        self.live_retry_btn.setToolTip("Fetch the live radar frame index again (keyless RainViewer/IEM).")
+        self.live_retry_btn.clicked.connect(self.refresh_live)
+        live_row.addWidget(self.live_retry_btn)
+        self.live_controls.setVisible(False)
+        cl.addWidget(self.live_controls)
         root.addWidget(controls)
 
         # ---- connections ---------------------------------------------
@@ -1306,30 +1910,75 @@ class RadarRoomWorkspace(QWidget):
         self.compare_button.toggled.connect(self._on_compare_toggled)
         self.compare_combo.currentIndexChanged.connect(self._on_compare_combo)
         self.map_view.sampleChanged.connect(self._on_sample)
+        self.map_view.liveLocationPicked.connect(self._on_live_picked)
         state.cursorChanged.connect(self._on_cursor_changed)
         state.playingChanged.connect(self._on_playing_changed)
         state.alertsChanged.connect(self._on_alerts_changed)
         state.snapshotChanged.connect(self._on_snapshot_changed)
         if hasattr(state, "settingsChanged"):
             state.settingsChanged.connect(self._on_settings_changed)
+        if hasattr(state, "liveRadarChanged"):
+            try:
+                state.liveRadarChanged.connect(self._on_live_radar_changed)
+            except Exception:
+                pass
+        if hasattr(state, "appModeChanged"):
+            try:
+                state.appModeChanged.connect(self._on_app_mode_changed)
+            except Exception:
+                pass
 
         self._populate_compare_combo()
         self._on_cursor_changed()
         self._on_playing_changed(bool(getattr(state, "playing", False)))
+        # Live app mode starts on live radar tiles; replay/sample/offline keeps the archive.
+        if self._is_live_app():
+            self.set_layer("live_radar")
+            frames = list(getattr(state, "live_radar_frames", None) or [])
+            if frames:
+                self.set_live_frames(frames)
+            else:
+                QTimer.singleShot(150, self._auto_refresh_live)
+        else:
+            self._enable_layer_toggles("replay")
 
     # ---- public helpers used by the shell and tests ------------------
+    def _is_live_app(self) -> bool:
+        mode = getattr(self.state, "app_mode", None)
+        is_live = mode == AppMode.LIVE or getattr(mode, "value", None) == "live"
+        if not is_live or bool(getattr(self.state, "offline", False)):
+            return False
+        place = getattr(self.state, "place", None)
+        if place is None or bool(getattr(place, "sample", False)):
+            return False
+        return True
+
     def set_layer(self, mode: str) -> None:
-        if mode not in {"replay", "live"}:
+        if mode not in {"replay", "live", "live_radar"}:
             return
         self.layer_mode = mode
         self.map_view.set_layer_mode(mode)
         _set_active(self.btn_layer_replay, mode == "replay")
         _set_active(self.btn_layer_live, mode == "live")
+        _set_active(self.btn_layer_live_radar, mode == "live_radar")
         self.compare_button.blockSignals(True)
         self.compare_button.setChecked(False)
         self.compare_button.blockSignals(False)
         self.compare_combo.setVisible(False)
         self.compare_hint.setVisible(False)
+        self.compare_button.setEnabled(mode == "replay")
+        self.compare_button.setToolTip(
+            "Compare the shared cursor frame (A) with another frame (B) using a draggable split."
+            if mode == "replay" else "Two-frame comparison is available in Historical Replay only."
+        )
+        for b in (self.btn_prev, self.btn_next, self.btn_latest, self.btn_play):
+            b.setEnabled(mode != "live")
+            if mode != "replay":
+                b.setToolTip("Replay transport is for the historical timeline; live radar uses the live scrubber."
+                             if mode == "live_radar" else "Archival replay transport is hidden in the alerts-only live layer.")
+        self._stop_live_playback()
+        self.live_controls.setVisible(mode == "live_radar")
+        self._enable_layer_toggles(mode)
         if mode == "replay":
             self.observed_pill.set_state("OBSERVED", "blue")
             self.mode_pill.set_state("HISTORICAL REPLAY", "amber")
@@ -1337,7 +1986,7 @@ class RadarRoomWorkspace(QWidget):
                 "Vector basemap: MIST, no third-party tiles; radar: NOAA NEXRAD Level II KTLX, 20 May 2013, derived dBZ."
             )
             self._on_cursor_changed()
-        else:
+        elif mode == "live":
             self.mode_pill.set_state("LIVE LOCATION", "live")
             self.observed_pill.set_state("OFFICIAL ALERTS", "red")
             self.attribution_label.setText(
@@ -1346,8 +1995,277 @@ class RadarRoomWorkspace(QWidget):
             self.frame_label.setText("Archived radar hidden")
             self.gap_pill.setVisible(False)
             self.inspector.set_alerts(self.state.alerts)
+        else:
+            self.observed_pill.set_state("OBSERVED · LIVE", "blue")
+            self.mode_pill.set_state("LIVE RADAR", "live")
+            self.attribution_label.setText(
+                "Radar: RainViewer live + nowcast composite (IEM NEXRAD fallback) · Basemap: CARTO Dark Matter / OpenStreetMap · Alerts: NOAA NWS · dBZ, not rainfall rate."
+            )
+            self.gap_pill.setVisible(False)
+            frames = list(getattr(self.state, "live_radar_frames", None) or [])
+            if frames and not self._live_frames:
+                self.set_live_frames(frames)
+            elif self._live_frames:
+                self.set_live_frames(self._live_frames)
+            self._update_live_controls()
+            if not self._live_frames:
+                self.inspector.set_hint("Live radar: click the map to inspect a location, or an alert polygon to open its official details.")
         self._on_playing_changed(bool(getattr(self.state, "playing", False)))
         self.map_view.update()
+
+    def _enable_layer_toggles(self, mode: str) -> None:
+        in_live = mode == "live_radar"
+        for btn, active, tip in (
+            (self.toggle_reflectivity, in_live, "Show or hide the radar reflectivity layer (dBZ)."),
+            (self.toggle_alerts, in_live, "Show or hide official NWS alert polygons, colour-coded by severity."),
+            (self.toggle_locations, in_live, "Show or hide saved location markers (live radar map)."),
+            (self.toggle_radar_sites, in_live, "Show or hide nearby WSR-88D radar site markers (live radar map)."),
+            (self.toggle_labels, in_live, "Show or hide map labels and station IDs (live radar map)."),
+        ):
+            btn.setEnabled(active)
+            btn.setToolTip(tip if active else "Available on the live radar layer; the archived replay has a fixed KTLX region.")
+        self.map_view.show_reflectivity = bool(self.toggle_reflectivity.isChecked()) if in_live else True
+        self.map_view.show_alerts = bool(self.toggle_alerts.isChecked()) if in_live else False
+        self.map_view.show_locations = bool(self.toggle_locations.isChecked()) if in_live else False
+        self.map_view.show_radar_sites = bool(self.toggle_radar_sites.isChecked()) if in_live else False
+        self.map_view.show_labels = bool(self.toggle_labels.isChecked()) if in_live else True
+
+    def _apply_layer_toggles(self, *_args) -> None:
+        if self.layer_mode != "live_radar":
+            return
+        self.map_view.show_reflectivity = bool(self.toggle_reflectivity.isChecked())
+        self.map_view.show_alerts = bool(self.toggle_alerts.isChecked())
+        self.map_view.show_locations = bool(self.toggle_locations.isChecked())
+        self.map_view.show_radar_sites = bool(self.toggle_radar_sites.isChecked())
+        self.map_view.show_labels = bool(self.toggle_labels.isChecked())
+        if not self.map_view.show_reflectivity:
+            self.map_view._tile_images = {k: v for k, v in self.map_view._tile_images.items() if k[0] == "base"}
+        self.map_view.update()
+
+    # ---- live radar layer --------------------------------------------
+    def set_live_frames(self, frames: list[LiveRadarTileFrame], index: int | None = None) -> None:
+        self._live_frames = list(frames or [])
+        if index is None:
+            past = [i for i, f in enumerate(self._live_frames) if not f.is_forecast]
+            index = past[-1] if past else (len(self._live_frames) - 1 if self._live_frames else 0)
+        self._live_index = max(0, min(len(self._live_frames) - 1, int(index))) if self._live_frames else 0
+        self._live_loading = False
+        self.map_view.set_live_frames(self._live_frames, self._live_index)
+        self._update_live_controls()
+
+    def _update_live_controls(self) -> None:
+        n = len(self._live_frames)
+        self.live_scrubber.blockSignals(True)
+        self.live_scrubber.setRange(0, max(0, n - 1))
+        self.live_scrubber.setValue(self._live_index)
+        self.live_scrubber.setEnabled(n > 1)
+        self.live_scrubber.blockSignals(False)
+        frame = self._current_live_frame()
+        if frame is not None:
+            tag = "NOWCAST (FORECAST)" if frame.is_forecast else "OBSERVED"
+            self.live_time_label.setText(f"{frame.label or 'Live'} · {tag}")
+            self.live_status_label.setText(
+                f"LIVE RADAR · {tag} · {n} frame(s) · {n - self._live_index} to end · dBZ, not rainfall rate"
+            )
+            self.live_status_label.setStyleSheet(f"color: {AMBER if frame.is_forecast else MUTED}; font-size: 11px;")
+            self.live_retry_btn.setVisible(False)
+        elif self._live_loading:
+            self.live_time_label.setText("LIVE RADAR · loading")
+            self.live_status_label.setStyleSheet(f"color: {MUTED}; font-size: 11px;")
+            self.live_status_label.setText("Requesting live radar frame index from RainViewer/IEM…")
+            self.live_retry_btn.setVisible(False)
+        else:
+            self.live_time_label.setText("LIVE RADAR · unavailable")
+            msg = self.map_view.live_error or self.map_view.live_status or "No live radar frames returned"
+            self.live_status_label.setStyleSheet("color: #ffb3b3; font-size: 11px;")
+            self.live_status_label.setText(f"LIVE RADAR UNAVAILABLE — {msg}")
+            self.live_retry_btn.setVisible(True)
+        if self.layer_mode == "live_radar":
+            self.frame_label.setText(self.live_time_label.text())
+            for b in (self.btn_prev, self.btn_next, self.btn_latest, self.btn_play):
+                b.setEnabled(bool(n))
+            if not n and not self._live_playing:
+                self.btn_play.setText("Play")
+
+    def _current_live_frame(self) -> LiveRadarTileFrame | None:
+        if 0 <= self._live_index < len(self._live_frames):
+            return self._live_frames[self._live_index]
+        return None
+
+    def _set_live_index(self, index: int) -> None:
+        if not self._live_frames:
+            return
+        idx = max(0, min(len(self._live_frames) - 1, int(index)))
+        self._live_index = idx
+        self.map_view.set_live_frame_index(idx)
+        self._update_live_controls()
+
+    def _on_live_scrubber(self, value: int) -> None:
+        if self.layer_mode != "live_radar":
+            return
+        self._stop_live_playback()
+        self._set_live_index(int(value))
+
+    def _advance_live(self) -> None:
+        if self.layer_mode != "live_radar" or not self._live_frames:
+            self._stop_live_playback()
+            return
+        self._set_live_index((self._live_index + 1) % len(self._live_frames))
+
+    def _stop_live_playback(self) -> None:
+        if self._live_timer.isActive():
+            self._live_timer.stop()
+        self._live_playing = False
+        if self.layer_mode == "live_radar":
+            self.btn_play.setText("Play")
+
+    def _on_transport(self, action: str) -> None:
+        if self.layer_mode == "live_radar":
+            if action == "play":
+                if not self._live_frames:
+                    return
+                if self._live_playing:
+                    self._stop_live_playback()
+                else:
+                    self._live_playing = True
+                    self._live_timer.start()
+                    self.btn_play.setText("Pause")
+            elif action == "prev":
+                self._stop_live_playback()
+                if self._live_frames:
+                    self._set_live_index((self._live_index - 1) % len(self._live_frames))
+            elif action == "next":
+                self._stop_live_playback()
+                if self._live_frames:
+                    self._set_live_index((self._live_index + 1) % len(self._live_frames))
+            elif action == "latest":
+                self._stop_live_playback()
+                if self._live_frames:
+                    past = [i for i, f in enumerate(self._live_frames) if not f.is_forecast]
+                    self._set_live_index(past[-1] if past else len(self._live_frames) - 1)
+            return
+        if action == "prev":
+            self.state.step_cursor(-1, include_missing=True)
+        elif action == "next":
+            self.state.step_cursor(1, include_missing=True)
+        elif action == "play":
+            self.state.toggle_play()
+        elif action == "latest":
+            self._jump_latest()
+
+    def _auto_refresh_live(self) -> None:
+        if self.layer_mode != "live_radar" or not self._is_live_app():
+            return
+        if os.environ.get("MIST_DISABLE_LIVE_RADAR", "").strip().lower() in {"1", "true", "yes"}:
+            return
+        if not self._live_frames and not self._live_loading:
+            self.refresh_live()
+
+    def refresh_live(self) -> None:
+        """Load live radar frames in a background worker (never on the UI thread)."""
+        if self.layer_mode != "live_radar":
+            # Explicit retry/live action from another layer switches to live radar.
+            self.set_layer("live_radar")
+        if not self._is_live_app():
+            self.map_view.set_live_status("Live radar needs online LIVE mode with a real location.", error=True)
+            self._live_loading = False
+            self._update_live_controls()
+            return
+        if self._live_loading:
+            return
+        state_refresh = getattr(self.state, "refresh_radar", None)
+        if callable(state_refresh) and hasattr(self.state, "live_radar_frames"):
+            self._live_loading = True
+            self.map_view.set_live_status("Requesting live radar frames…", error=False)
+            self._update_live_controls()
+            try:
+                state_refresh()
+            except Exception as exc:  # noqa: BLE001
+                self._live_loading = False
+                self.map_view.set_live_status(str(exc), error=True)
+                self._update_live_controls()
+            return
+        self._live_loading = True
+        self.map_view.set_live_status("Requesting live radar frames…", error=False)
+        self._update_live_controls()
+        runnable = _LiveFramesRunnable()
+        self._live_runnable = runnable
+
+        def ok(frames):
+            try:
+                self._on_live_frames_ok(frames)
+            except RuntimeError:
+                pass
+
+        def failed(message):
+            try:
+                self._on_live_frames_failed(message)
+            except RuntimeError:
+                pass
+
+        runnable.signals.ok.connect(ok)
+        runnable.signals.failed.connect(failed)
+        QThreadPool.globalInstance().start(runnable)
+
+    def _on_live_frames_ok(self, frames) -> None:
+        self._live_loading = False
+        self._live_runnable = None
+        if not frames:
+            self._on_live_frames_failed("No live radar frames returned")
+            return
+        self.map_view.set_live_status("", error=False)
+        self.set_live_frames(list(frames))
+        # Keep state's cached frame list in sync when available (no signal recursion).
+        try:
+            if hasattr(self.state, "live_radar_frames"):
+                self.state.live_radar_frames = list(frames)
+        except Exception:
+            pass
+
+    def _on_live_frames_failed(self, message: str) -> None:
+        self._live_loading = False
+        self._live_runnable = None
+        self._live_frames = []
+        self.map_view.set_live_frames([])
+        self.map_view.set_live_status(str(message), error=True)
+        self._update_live_controls()
+
+    def _on_live_radar_changed(self) -> None:
+        if self.layer_mode != "live_radar":
+            return
+        frames = list(getattr(self.state, "live_radar_frames", None) or [])
+        status = str(getattr(self.state, "live_radar_status", "") or "")
+        self._live_loading = False
+        if frames:
+            self.map_view.set_live_status(status or "", error=False)
+            self.set_live_frames(frames)
+        elif status:
+            self._on_live_frames_failed(status.replace("Live radar unavailable: ", ""))
+
+    def _on_app_mode_changed(self, _mode=None) -> None:
+        if self._is_live_app() and self.layer_mode == "replay":
+            self.set_layer("live_radar")
+            frames = list(getattr(self.state, "live_radar_frames", None) or [])
+            if frames:
+                self.set_live_frames(frames)
+            else:
+                self._auto_refresh_live()
+        elif not self._is_live_app() and self.layer_mode == "live_radar":
+            self.set_layer("replay")
+
+    def _on_live_picked(self, lat: float, lon: float, alert) -> None:
+        if self.layer_mode != "live_radar":
+            return
+        place = getattr(self.state, "place", None)
+        try:
+            from ..radar.live_tiles import bearing_deg, haversine_km
+
+            dist = haversine_km(place.lat, place.lon, lat, lon) if place is not None else 0.0
+            bearing = bearing_deg(place.lat, place.lon, lat, lon) if place is not None else 0.0
+        except Exception:
+            dist, bearing = 0.0, 0.0
+        label = getattr(place, "label", "location") if place is not None else "location"
+        self.inspector.set_live_pick(label, lat, lon, dist, bearing, alert, self.state.alerts)
 
     def _jump_latest(self) -> None:
         present = self.state.cursor.present_indices()
@@ -1412,6 +2330,8 @@ class RadarRoomWorkspace(QWidget):
         self.map_view.set_compare(True, frame_id)
 
     def _on_cursor_changed(self) -> None:
+        if self.layer_mode == "live_radar":
+            return
         cur = self.state.cursor.current()
         self._populate_compare_combo(preferred=self.map_view.frame_b if self.map_view.compare else None)
         if cur is None:
@@ -1446,9 +2366,19 @@ class RadarRoomWorkspace(QWidget):
         self.map_view.update()
 
     def _on_playing_changed(self, playing: bool) -> None:
+        if self.layer_mode == "live_radar":
+            self.btn_play.setText("Pause" if self._live_playing else "Play")
+            self.btn_play.setEnabled(bool(self._live_frames))
+            self.btn_prev.setEnabled(bool(self._live_frames))
+            self.btn_next.setEnabled(bool(self._live_frames))
+            self.btn_latest.setEnabled(bool(self._live_frames))
+            return
         active = bool(playing) and self.layer_mode == "replay"
         self.btn_play.setText("Pause" if active else "Play")
         self.btn_play.setEnabled(self.layer_mode == "replay")
+        self.btn_prev.setEnabled(self.layer_mode == "replay")
+        self.btn_next.setEnabled(self.layer_mode == "replay")
+        self.btn_latest.setEnabled(self.layer_mode == "replay")
 
     def _on_sample(self, sample: VolumeSample | None) -> None:
         if self.layer_mode != "replay":
@@ -1465,12 +2395,22 @@ class RadarRoomWorkspace(QWidget):
     def _on_alerts_changed(self) -> None:
         if self.layer_mode == "live":
             self.inspector.set_alerts(self.state.alerts)
+        elif self.layer_mode == "live_radar":
+            pick = self.map_view.last_live_pick
+            if pick is not None:
+                self._on_live_picked(*pick)
         self.map_view.update()
 
     def _on_snapshot_changed(self) -> None:
         if self.layer_mode == "live":
             self.inspector.set_alerts(self.state.alerts)
             self.map_view.update()
+        elif self.layer_mode == "live_radar":
+            if self._is_live_app():
+                frames = list(getattr(self.state, "live_radar_frames", None) or [])
+                if frames and not self._live_frames:
+                    self.set_live_frames(frames)
+                self.map_view.update()
 
     def _on_settings_changed(self) -> None:
         self.legend.update()

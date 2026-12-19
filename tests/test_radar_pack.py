@@ -7,7 +7,7 @@ import json
 import numpy as np
 import pytest
 
-from mist_weather.contracts import QUALITY_GATE, QUALITY_GRIDDED, QUALITY_NONE
+from mist_weather.contracts import QUALITY_GATE, QUALITY_GRIDDED, QUALITY_NONE, LiveVolumeScan
 from mist_weather.radar.pack import StormPack, grid_latlon, sample_composite, sample_volume
 
 
@@ -181,3 +181,246 @@ def test_all_frames_load_and_cache_is_bounded():
     assert rows[2][1] == pytest.approx(70.5, abs=0.2)
     assert len(pack.cached_frames()) <= 2
     assert pack.peak_cached_bytes > 0
+
+
+# ---- live data contracts ---------------------------------------------------
+from datetime import datetime, timezone  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
+
+from mist_weather.contracts import (  # noqa: E402
+    AlertFeed,
+    AppMode,
+    LiveRadarTileFrame,
+    OfficialAlert,
+    Place,
+    RadarSite,
+    SavedLocation,
+)
+from mist_weather.radar.live_nexrad import (  # noqa: E402
+    LiveNexradDecodeError,
+    LiveNexradError,
+    decode_level2_bytes,
+    find_latest_level2_key,
+    make_test_volume,
+)
+from mist_weather.radar.live_tiles import (  # noqa: E402
+    RAINVIEWER_INDEX_URL,
+    alert_category,
+    alert_severity_color,
+    bearing_deg,
+    fetch_basemap_tile_bytes,
+    fetch_live_radar_frames,
+    fetch_radar_tile_bytes,
+    find_alert_at,
+    geometry_polygons,
+    haversine_km,
+    latlon_to_tile,
+    latlon_to_world_px,
+    point_in_alert,
+    tile_center_latlon,
+    world_px_to_latlon,
+)
+
+
+class _Resp:
+    def __init__(self, status=200, content=b"", payload=None):
+        self.status_code = status
+        self.content = content if isinstance(content, bytes) else str(content).encode()
+        self._payload = payload
+        self.ok = 200 <= int(status) < 300
+
+    def json(self):
+        if self._payload is None:
+            raise ValueError("no json")
+        return self._payload
+
+
+class _MapSession:
+    """URL-substring responder that records requested URLs."""
+
+    def __init__(self, rules):
+        self.rules = list(rules)
+        self.urls = []
+
+    def get(self, url, **kwargs):
+        from urllib.parse import unquote
+        self.urls.append(url)
+        clean = unquote(url)
+        for needle, resp in self.rules:
+            if needle in url or needle in clean:
+                if isinstance(resp, Exception):
+                    raise resp
+                return resp
+        return _Resp(404, b"not found")
+
+
+class _CacheStub:
+    def __init__(self, path):
+        self.path = path
+
+    def cache_dir(self):
+        return self.path
+
+
+def test_live_tile_index_rainviewer_nowcast_filter_and_iem_fallback(tmp_path):
+    now = datetime(2026, 6, 19, 12, 0, tzinfo=timezone.utc)
+    ts_now = int(now.timestamp())
+    payload = {
+        "host": "https://tilecache.rainviewer.com",
+        "radar": {
+            "past": [
+                {"time": ts_now - 5 * 3600, "path": "/v2/radar/old"},   # older than 2h window
+                {"time": ts_now - 20 * 60, "path": "/v2/radar/recent"},
+                {"time": ts_now, "path": "/v2/radar/current"},
+            ],
+            "nowcast": [
+                {"time": ts_now + 10 * 60, "path": "/v2/radar/fc1"},
+            ],
+        },
+    }
+    session = _MapSession([(RAINVIEWER_INDEX_URL, _Resp(200, payload=payload))])
+    frames = fetch_live_radar_frames(session=session, now=now, cache=_CacheStub(tmp_path), limit=10)
+    assert [f.frame_id for f in frames] == [
+        f"rainviewer-{ts_now - 20 * 60}", f"rainviewer-{ts_now}", f"rainviewer-{ts_now + 10 * 60}-fc",
+    ]
+    assert frames[-1].is_forecast is True and frames[0].is_forecast is False
+    assert frames[0].source == "rainviewer"
+    assert frames[0].url_template.startswith("https://tilecache.rainviewer.com/v2/radar/recent/256/{z}/{x}/{y}")
+    # limit keeps the newest frames
+    limited = fetch_live_radar_frames(session=session, now=now, cache=_CacheStub(tmp_path), limit=2)
+    assert len(limited) == 2 and limited[-1].is_forecast
+
+    # RainViewer failure -> single IEM composite fallback frame.
+    iem_session = _MapSession([(RAINVIEWER_INDEX_URL, _Resp(503)), ("mesonet.agron.iastate.edu", _Resp(200, b"png"))])
+    fallback = fetch_live_radar_frames(session=iem_session, now=now, cache=_CacheStub(tmp_path))
+    assert len(fallback) == 1 and fallback[0].source == "iem"
+    assert fallback[0].is_forecast is False and "{z}" in fallback[0].url_template
+    # Both feeds dead -> explicit empty list, never a fake frame.
+    dead = _MapSession([(RAINVIEWER_INDEX_URL, _Resp(503)), ("iastate.edu", _Resp(503))])
+    assert fetch_live_radar_frames(session=dead, now=now, cache=_CacheStub(tmp_path)) == []
+
+
+def test_live_tile_fetch_cache_and_basemap_fallback(tmp_path):
+    frame = LiveRadarTileFrame("f1", datetime.now(timezone.utc), "https://radar.test/{z}/{x}/{y}.png", "rainviewer")
+    calls = []
+
+    class _S:
+        def __init__(self, fail=False):
+            self.fail = fail
+
+        def get(self, url, **kwargs):
+            calls.append(url)
+            if self.fail:
+                raise RuntimeError("offline")
+            return _Resp(200, b"radar-bytes")
+
+    cache = _CacheStub(tmp_path / "cache")
+    assert fetch_radar_tile_bytes(frame, 3, 4, 5, session=_S(), cache=cache) == b"radar-bytes"
+    assert "https://radar.test/5/3/4.png" in calls
+    # Second call served from disk even when the network is down.
+    assert fetch_radar_tile_bytes(frame, 3, 4, 5, session=_S(fail=True), cache=cache) == b"radar-bytes"
+
+    # Basemap tries CartoDB Dark Matter first and falls back to OSM.
+    base_session = _MapSession([("basemaps.cartocdn.com", _Resp(500)), ("tile.openstreetmap.org", _Resp(200, b"osm-bytes"))])
+    assert fetch_basemap_tile_bytes(1, 2, 3, session=base_session, cache=cache) == b"osm-bytes"
+    assert any("dark_all" in u for u in base_session.urls)
+    assert any("openstreetmap" in u for u in base_session.urls)
+    # Failed requests return b"" explicitly.
+    assert fetch_basemap_tile_bytes(2, 2, 3, session=_S(fail=True), cache=_CacheStub(tmp_path / "empty")) == b""
+
+
+def test_tile_math_distance_bearing_and_alert_polygon_helpers():
+    wx, wy = latlon_to_world_px(35.3395, -97.4867, 7.5)
+    lat, lon = world_px_to_latlon(wx, wy, 7.5)
+    assert lat == pytest.approx(35.3395, abs=1e-6) and lon == pytest.approx(-97.4867, abs=1e-6)
+    tx, ty = latlon_to_tile(35.3395, -97.4867, 8)
+    clat, clon = tile_center_latlon(tx, ty, 8)
+    assert abs(clat - 35.3395) < 0.5 and abs(clon + 97.4867) < 0.5
+    assert haversine_km(35.0, -97.0, 36.0, -97.0) == pytest.approx(111.2, abs=0.5)
+    assert bearing_deg(35.0, -97.0, 36.0, -97.0) == pytest.approx(0.0, abs=0.5)
+    assert bearing_deg(35.0, -97.0, 35.0, -96.0) == pytest.approx(90.0, abs=0.5)
+
+    assert alert_category(SimpleNamespace(event="Tornado Warning")) == "tornado_warning"
+    assert alert_category(SimpleNamespace(event="Severe Thunderstorm Warning")) == "severe_warning"
+    assert alert_category(SimpleNamespace(event="Flash Flood Warning")) == "flash_flood_warning"
+    assert alert_category(SimpleNamespace(event="Tornado Watch")) == "watch"
+    assert alert_category(SimpleNamespace(event="Heat Advisory")) == "advisory"
+    colors = {alert_severity_color(SimpleNamespace(event=e)) for e in
+              ("Tornado Warning", "Severe Thunderstorm Warning", "Flash Flood Warning", "Tornado Watch", "Heat Advisory")}
+    assert len(colors) >= 5
+
+    outer = [[-97.6, 35.2], [-97.4, 35.2], [-97.4, 35.4], [-97.6, 35.4], [-97.6, 35.2]]
+    hole = [[-97.55, 35.25], [-97.45, 35.25], [-97.45, 35.35], [-97.55, 35.35], [-97.55, 35.25]]
+    poly = {"type": "Polygon", "coordinates": [outer, hole]}
+    assert len(geometry_polygons(poly)) == 1
+    alert = OfficialAlert(id="a1", event="Tornado Warning", geometry=poly, expires=datetime.now(timezone.utc))
+    assert point_in_alert(35.22, -97.5, alert) is True
+    assert point_in_alert(35.30, -97.50, alert) is False  # inside the hole
+    assert point_in_alert(36.0, -97.5, alert) is False
+    no_geom = OfficialAlert(id="a2", event="Flood Advisory", geometry=None)
+    assert point_in_alert(35.22, -97.5, no_geom) is False
+    feed = AlertFeed(state="active", alerts=[no_geom, alert])
+    assert find_alert_at(feed, 35.22, -97.5).id == "a1"
+    assert find_alert_at(feed, 36.0, -97.5) is None
+    assert find_alert_at(AlertFeed(state="replay", alerts=[alert]), 35.22, -97.5) is None
+
+
+def test_live_s3_key_resolution_walkback_and_errors():
+    now = datetime(2026, 6, 19, 12, 30, tzinfo=timezone.utc)
+
+    def xml(keys):
+        items = "".join(f"<Contents><Key>{k}</Key></Contents>" for k in keys)
+        return (f'<?xml version="1.0"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+                f"<Name>unidata-nexrad-level2</Name>{items}</ListBucketResult>").encode()
+
+    today_keys = [
+        "2026/06/19/KTLX/KTLX20260619_120500_V06",
+        "2026/06/19/KTLX/KTLX20260619_121500_V06.gz",
+        "2026/06/19/KTLX/KTLX20260619_121000_V06",   # lower timestamp than latest
+        "2026/06/19/KTLX/KTLX20260619_122000_MDM",   # not a V06 reflectivity volume
+    ]
+    session = _MapSession([("2026/06/19/KTLX/", _Resp(200, xml(today_keys)))])
+    key, url, when = find_latest_level2_key("ktlx", now=now, session=session)
+    assert key == "2026/06/19/KTLX/KTLX20260619_121500_V06.gz"
+    assert url == "https://unidata-nexrad-level2.s3.amazonaws.com/" + key
+    assert when == datetime(2026, 6, 19, 12, 15, 0, tzinfo=timezone.utc)
+
+    # No keys today -> walk back to yesterday.
+    yday_keys = ["2026/06/18/KTLX/KTLX20260618_235900_V06"]
+    session2 = _MapSession([
+        ("2026/06/19/KTLX/", _Resp(200, xml([]))),
+        ("2026/06/18/KTLX/", _Resp(200, xml(yday_keys))),
+    ])
+    key2, _, when2 = find_latest_level2_key("KTLX", now=now, session=session2)
+    assert key2.endswith("KTLX20260618_235900_V06")
+    assert when2.date().isoformat() == "2026-06-18"
+
+    with pytest.raises(LiveNexradError):
+        find_latest_level2_key("BAD-ID", now=now, session=session)
+    with pytest.raises(LiveNexradError):
+        find_latest_level2_key("KTLX", now=now, session=_MapSession([("", _Resp(200, xml([])))]))
+    with pytest.raises(LiveNexradError):
+        find_latest_level2_key("KTLX", now=now, session=_MapSession([("", _Resp(503))]))
+
+
+def test_live_decode_failure_and_synthetic_grid_contract():
+    with pytest.raises(LiveNexradDecodeError) as e1:
+        decode_level2_bytes(b"", "KTLX")
+    assert e1.value.kind == "clear_air"
+    with pytest.raises(LiveNexradDecodeError):
+        decode_level2_bytes(b"not a radar archive at all", "KTLX")
+
+    scan = make_test_volume("KTLX")
+    vol = scan.volume
+    assert isinstance(scan, LiveVolumeScan)
+    assert scan.station_id == "KTLX" and scan.vcp == 212 and scan.is_live is True
+    assert scan.scan.is_live is True and scan.scan.mode == "live"
+    assert vol.dbz.shape == vol.quality.shape == (vol.nz, vol.ny, vol.nx)
+    assert (vol.nx, vol.ny, vol.nz) == (56, 56, 20)
+    assert np.array_equal(np.isfinite(vol.dbz), vol.quality != QUALITY_NONE)
+    assert np.any(vol.quality == QUALITY_GATE) and np.any(vol.quality == QUALITY_NONE)
+    assert float(np.nanmax(vol.dbz)) >= 40.0
+    assert np.array_equal(np.isfinite(vol.composite_dbz), vol.composite_quality != QUALITY_NONE)
+    s = sample_composite(vol, vol.scan.lat + 0.05, vol.scan.lon + 0.02)
+    assert s.quality in {"measured_gate", "outside_coverage"}
+    assert scan.frame_id.startswith("live-KTLX-")

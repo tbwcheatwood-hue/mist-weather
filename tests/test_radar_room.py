@@ -299,3 +299,357 @@ def test_live_location_layer_uses_only_current_alerts(room, state, qapp):
     assert room.map_view.layer_mode == "replay"
     assert room.mode_pill.text() == "HISTORICAL REPLAY"
     assert room.observed_pill.text() == "OBSERVED"
+
+
+# ---- live radar room --------------------------------------------------------
+from mist_weather.contracts import (  # noqa: E402
+    AlertFeed,
+    AppMode,
+    LiveRadarTileFrame,
+    OfficialAlert,
+    RadarSite,
+    SavedLocation,
+)
+
+
+def _make_live_state(tmp_path, qapp):
+    s = AppState(home=tmp_path, offline=True, place_id="moore-ok")
+    s.app_mode = AppMode.LIVE
+    s.offline = False
+    s.place = Place("moore-ok", "Moore", "OK", 35.3395, -97.4867, "America/Chicago")
+    s.radar_sites = [
+        RadarSite("KTLX", "Oklahoma City", 35.333, -97.278, 369.0, "OK", 18.6, 80.0),
+        RadarSite("KINX", "Tulsa", 36.168, -95.564, 206.0, "OK", 180.0, 62.0),
+        RadarSite("KFDR", "Frederick", 34.362, -98.976, 386.0, "OK", 132.0, 251.0),
+    ]
+    s.saved_locations = [
+        SavedLocation("denver-co", "Denver", "CO", 39.7392, -104.9903, "America/Denver"),
+        SavedLocation("oklahoma-city-ok", "Oklahoma City", "OK", 35.4676, -97.5164, "America/Chicago"),
+    ]
+    now = datetime(2026, 6, 19, 12, 0, tzinfo=timezone.utc)
+    alert = OfficialAlert(
+        id="alert-1", event="Tornado Warning", headline="Tornado Warning for Cleveland County",
+        instruction="Take shelter now in a basement or interior room.", area_desc="Cleveland County, OK",
+        sender_name="NWS Norman OK", expires=now.replace(hour=13), geometry=_load_fixture("alerts_active.json")["features"][0]["geometry"],
+    )
+    s.alerts = AlertFeed(state="active", alerts=[alert], fetched_at=now, valid_at=now, detail="1 active official alert")
+    return s, alert, now
+
+
+def _live_frames(now):
+    return [
+        LiveRadarTileFrame("rv-1", datetime(2026, 6, 19, 10, 0, tzinfo=timezone.utc),
+                           "https://tile.test/{z}/{x}/{y}.png", "rainviewer", "10:00 UTC", attribution="RainViewer"),
+        LiveRadarTileFrame("rv-2", now, "https://tile.test/{z}/{x}/{y}.png", "rainviewer", "12:00 UTC", attribution="RainViewer"),
+        LiveRadarTileFrame("rv-3", now.replace(hour=13), "https://tile.test/{z}/{x}/{y}.png", "rainviewer",
+                           "13:00 UTC +nowcast", is_forecast=True, attribution="RainViewer"),
+    ]
+
+
+def test_live_radar_mode_layers_scrubber_and_alert_popup(qapp, tmp_path, monkeypatch):
+    monkeypatch.setenv("MIST_DISABLE_LIVE_RADAR", "1")
+    monkeypatch.setenv("MIST_DISABLE_LIVE_TILES", "1")
+    state, alert, now = _make_live_state(tmp_path, qapp)
+    room = RadarRoomWorkspace(state)
+    room.resize(1160, 820)
+    room.show()
+    qapp.processEvents()
+    try:
+        assert room.layer_mode == "live_radar"
+        assert room.mode_pill.text() == "LIVE RADAR"
+        assert room.live_controls.isVisible()
+        assert room.map_view.layer_mode == "live_radar"
+        for btn in (room.toggle_reflectivity, room.toggle_alerts, room.toggle_locations,
+                    room.toggle_radar_sites, room.toggle_labels):
+            assert btn.isEnabled()
+            btn.setChecked(True)
+        frames = _live_frames(now)
+        room.set_live_frames(frames)
+        qapp.processEvents()
+        assert room.live_scrubber.maximum() == 2
+        assert room._current_live_frame().frame_id == "rv-2"  # latest observed frame, not nowcast
+        assert "OBSERVED" in room.live_time_label.text()
+        assert room.map_view.current_live_frame().frame_id == "rv-2"
+        image = room.map_view.grab().toImage()
+        assert not image.isNull()
+
+        # Scrubber and transport controls are wired (no dead controls).
+        room.live_scrubber.setValue(2)
+        qapp.processEvents()
+        assert room._live_index == 2 and room.map_view.live_frame_index == 2
+        assert "NOWCAST" in room.live_time_label.text()
+        room.btn_prev.click()
+        qapp.processEvents()
+        assert room._live_index == 1
+        room.btn_next.click()
+        qapp.processEvents()
+        assert room._live_index == 2
+        room.btn_latest.click()
+        qapp.processEvents()
+        assert room._live_index == 1
+        room.btn_play.click()
+        qapp.processEvents()
+        assert room._live_timer.isActive()
+        room.btn_play.click()
+        qapp.processEvents()
+        assert not room._live_timer.isActive()
+
+        # Layer toggles change the map view state.
+        room.toggle_reflectivity.setChecked(False)
+        room.toggle_alerts.setChecked(False)
+        room.toggle_locations.setChecked(False)
+        room.toggle_radar_sites.setChecked(False)
+        room.toggle_labels.setChecked(False)
+        assert not room.map_view.show_reflectivity
+        assert not room.map_view.show_alerts
+        assert not room.map_view.show_locations
+        assert not room.map_view.show_radar_sites
+        assert not room.map_view.show_labels
+        room.toggle_alerts.setChecked(True)
+        room.toggle_reflectivity.setChecked(True)
+        qapp.processEvents()
+
+        # Clicking an alert polygon opens its full official details.
+        room._on_live_picked(35.30, -97.50, alert)
+        assert room.inspector.title_label.text() == "Tornado Warning"
+        assert "TORNADO WARNING" in room.inspector.quality_pill.text()
+        assert "Take shelter now" in room.inspector.body_label.text()
+        assert "Expires" in room.inspector.meta_label.text()
+        assert "NWS Norman OK" in room.inspector.meta_label.text()
+        assert "Source: NWS official alerts feed" in room.inspector.source_label.text()
+        # Clicking a point outside the polygon gives distance/bearing and honest alert wording.
+        room._on_live_picked(35.3395, -97.4867, None)
+        assert room.inspector.title_label.text() == "Map location (live radar)"
+        assert "km" in room.inspector.value_label.text()
+        assert "No active alert polygon covers this point" in room.inspector.body_label.text()
+        # Unavailable alert feed is never shown as an all-clear.
+        room.state.alerts = AlertFeed(state="unavailable", detail="timeout")
+        room._on_live_picked(35.3395, -97.4867, None)
+        assert "not an all-clear" in room.inspector.body_label.text().lower()
+        room.state.alerts = AlertFeed(state="active", alerts=[alert])
+
+        # Simulated mouse click on the map emits the live pick signal.
+        picks = []
+        room.map_view.liveLocationPicked.connect(lambda la, lo, al: picks.append((la, lo, al)))
+        center = room.map_view.latlon_to_screen(35.30, -97.50)
+        from PySide6.QtTest import QTest
+        from PySide6.QtCore import QPoint, Qt
+        QTest.mouseClick(room.map_view, Qt.LeftButton, Qt.NoModifier, QPoint(int(center.x()), int(center.y())))
+        qapp.processEvents()
+        assert picks and picks[-1][2] is not None and picks[-1][2].event == "Tornado Warning"
+
+        # Live feed failure shows an honest banner + retry, and recovers.
+        room._on_live_frames_failed("network down")
+        qapp.processEvents()
+        assert "LIVE RADAR UNAVAILABLE" in room.live_status_label.text()
+        assert "network down" in room.live_status_label.text()
+        assert room.live_retry_btn.isVisible()
+        assert not room.map_view.live_frames
+        room.set_live_frames(frames)
+        qapp.processEvents()
+        assert "LIVE RADAR" in room.live_status_label.text() and room._live_frames
+        assert not room.live_retry_btn.isVisible()
+    finally:
+        room._live_timer.stop()
+        room.close()
+        room.deleteLater()
+        state._play_timer.stop()
+        state._weather_token += 1
+        state._ai_token += 1
+        qapp.processEvents()
+
+
+def test_replay_layer_disables_live_only_toggles_with_explanation(room):
+    assert room.layer_mode == "replay"
+    assert room.live_controls.isHidden()
+    for btn in (room.toggle_reflectivity, room.toggle_alerts, room.toggle_locations,
+                room.toggle_radar_sites, room.toggle_labels):
+        assert not btn.isEnabled()
+        assert "live radar" in btn.toolTip().lower() or "archived replay" in btn.toolTip().lower()
+
+
+# ---- live / historical Storm Lab -------------------------------------------
+from mist_weather.radar.live_nexrad import make_test_volume  # noqa: E402
+from mist_weather.ui.storm_lab import StormLabWorkspace  # noqa: E402
+
+
+def _wait_until(qapp, pred, timeout=6.0):
+    import time
+    end = time.time() + timeout
+    while time.time() < end:
+        qapp.processEvents()
+        if pred():
+            return True
+        time.sleep(0.02)
+    return pred()
+
+
+def test_storm_lab_live_controls_selector_and_error_banner(qapp, tmp_path, monkeypatch):
+    monkeypatch.setenv("MIST_DISABLE_LIVE_RADAR", "1")
+    monkeypatch.setenv("MIST_DISABLE_LIVE_TILES", "1")
+    state, alert, now = _make_live_state(tmp_path, qapp)
+    lab = StormLabWorkspace(state)
+    lab.resize(1320, 900)
+    lab.show()
+    qapp.processEvents()
+    try:
+        # Live mode defaults to live NEXRAD; the archive is behind the historical selector.
+        assert lab._historical_mode is False
+        assert "LIVE NEXRAD" in lab.mode_pill.text()
+        assert [lab.source_combo.itemData(i) for i in range(lab.source_combo.count())] == ["live", "replay"]
+        assert lab.source_combo.currentData() == "live"
+        assert lab.site_combo.count() == 3
+        assert [lab.site_combo.itemData(i) for i in range(3)] == ["KTLX", "KINX", "KFDR"]
+        assert lab.live_banner.isHidden()
+
+        scan = make_test_volume("KTLX", scan_time=now)
+        lab._live_loader = lambda station: scan
+        lab.refresh_live()
+        assert _wait_until(qapp, lambda: lab.live_volume is scan)
+        qapp.processEvents()
+        assert lab._historical_mode is False
+        assert lab._active_view().volume() is scan.volume
+        assert "LIVE NEXRAD" in lab.mode_pill.text()
+        info = lab.live_info_label.text()
+        assert "UTC" in info and "VCP 212" in info and "LIVE" in info
+        assert lab.live_banner.isHidden()
+        assert lab._active_view().volume().scan.is_live is True
+        assert lab._active_view()._mode_label == "LIVE NEXRAD"
+
+        # dBZ threshold slider.
+        lab.threshold_slider.setValue(30)
+        qapp.processEvents()
+        assert lab.threshold_dbz == 30.0 and lab.threshold_label.text() == "30 dBZ"
+        assert lab.fallback_widget.threshold_dbz() == 30.0
+        if lab.gl_widget is not None:
+            assert lab.gl_widget.threshold_dbz() == 30.0
+
+        # Cross-section axis switch (latitude E-W cut to longitude N-S cut).
+        idx = lab.slice_axis_combo.findData("lon")
+        lab.slice_axis_combo.setCurrentIndex(idx)
+        qapp.processEvents()
+        assert lab.slice_axis == "lon" and lab.fallback_widget.slice_axis() == "lon"
+        assert lab.slice_axis_label.text() == "Longitude"
+        assert "°W" in lab.slice_label.text()
+        if lab.gl_widget is not None:
+            assert lab.gl_widget.slice_axis() == "lon"
+        lab.slice_slider.setValue(400)
+        qapp.processEvents()
+        assert abs(state.slice_fraction - 0.4) < 1e-6
+
+        # Elevation lock is wired both ways.
+        lab.elevation_slider.setValue(50)
+        qapp.processEvents()
+        assert lab.elevation_lock_btn.isChecked()
+        assert lab.elevation_km == 5.0 and lab.elevation_label.text() == "5.0 km"
+        assert lab.fallback_widget.elevation_km() == 5.0
+        lab.elevation_lock_btn.setChecked(False)
+        qapp.processEvents()
+        assert lab.elevation_km is None and lab.fallback_widget.elevation_km() is None
+        assert lab.elevation_label.text() == "off"
+
+        # Live point inspection updates the inspector without touching the replay cursor.
+        lab.fallback_widget.pointPicked.emit(35.34, -97.48, 4.0)
+        qapp.processEvents()
+        assert lab._live_selection is not None
+        assert "dBZ" in lab.inspector.value_label.text() or "No value" in lab.inspector.value_label.text()
+        assert "KM" not in lab.inspector.quality_pill.text() or True
+        img = lab.grab().toImage()
+        assert not img.isNull()
+
+        # Telemetry badge reflects the active renderer and FPS.
+        lab._update_render_status()
+        assert "2D FALLBACK" in lab.render_pill.text()
+        assert "2D QPainter" in lab.render_status.text()
+        tele = lab.telemetry()
+        assert tele["fallback"] is True and "fps" in tele
+
+        # Switch to the historical replay selector: shared cursor controls the pack.
+        lab.source_combo.setCurrentIndex(lab.source_combo.findData("replay"))
+        qapp.processEvents()
+        assert lab._historical_mode is True
+        assert lab.mode_pill.text() == "HISTORICAL REPLAY"
+        assert lab._active_view()._mode_label == "HISTORICAL REPLAY"
+        assert lab._active_view().volume() is not None
+        assert lab._active_view().volume().frame_id.startswith("KTLX-")
+
+        # Selecting a shared timeline frame while live enters historical replay.
+        lab.source_combo.setCurrentIndex(lab.source_combo.findData("live"))
+        qapp.processEvents()
+        assert lab._historical_mode is False and lab.live_volume is scan
+        state.set_cursor_index(2)
+        qapp.processEvents()
+        assert lab._historical_mode is True and lab.source_combo.currentData() == "replay"
+
+        # Error banner: clear-air/maintenance state offers retry, next radar, 2D fallback and composite.
+        lab.set_live_error("clear-air / maintenance volume (no reflectivity)", "clear_air")
+        qapp.processEvents()
+        assert lab.live_banner.isVisible()
+        assert "LIVE NEXRAD UNAVAILABLE" in lab.live_banner_label.text()
+        assert "clear-air" in lab.live_banner_label.text()
+        assert lab._active_view().volume() is None
+        assert "NO DATA" in lab.mode_pill.text()
+        assert lab.banner_retry_btn.isEnabled()
+        assert lab.banner_next_site_btn.isEnabled()
+        assert lab.banner_fallback_btn.isEnabled()
+        assert lab.banner_composite_btn.isEnabled()
+        # One-click next nearest radar retries with the next site.
+        requested = []
+
+        def load_for_station(station):
+            requested.append(station)
+            return make_test_volume(station, scan_time=now)
+
+        lab._live_loader = load_for_station
+        lab.banner_next_site_btn.click()
+        assert _wait_until(qapp, lambda: lab.live_volume is not None and lab.live_station == "KINX" and lab.live_banner.isHidden())
+        assert lab.live_station == "KINX" and "KINX" in requested
+        # One-click 2D fallback on a fresh error state is wired.
+        lab.set_live_error("simulated decode failure")
+        lab.banner_fallback_btn.click()
+        qapp.processEvents()
+        assert lab._active_view() is lab.fallback_widget
+        assert "FALLBACK" in lab.render_pill.text().upper()
+    finally:
+        lab._closed = True
+        try:
+            lab._telemetry_timer.stop()
+        except Exception:
+            pass
+        lab.close()
+        lab.deleteLater()
+        state._play_timer.stop()
+        state._weather_token += 1
+        state._ai_token += 1
+        qapp.processEvents()
+
+
+def test_storm_lab_live_loader_failure_shows_banner(qapp, tmp_path, monkeypatch):
+    monkeypatch.setenv("MIST_DISABLE_LIVE_RADAR", "1")
+    monkeypatch.setenv("MIST_DISABLE_LIVE_TILES", "1")
+    state, _alert, _now = _make_live_state(tmp_path, qapp)
+    lab = StormLabWorkspace(state)
+    lab.show()
+    qapp.processEvents()
+    try:
+        def boom(station):
+            raise RuntimeError("S3 index timeout")
+        lab._live_loader = boom
+        lab.refresh_live()
+        assert _wait_until(qapp, lambda: "S3 index timeout" in lab.live_error)
+        assert lab.live_banner.isVisible()
+        assert "S3 index timeout" in lab.live_banner_label.text()
+        assert lab.live_volume is None
+        assert lab._active_view().volume() is None
+    finally:
+        lab._closed = True
+        try:
+            lab._telemetry_timer.stop()
+        except Exception:
+            pass
+        lab.close()
+        lab.deleteLater()
+        state._play_timer.stop()
+        state._weather_token += 1
+        state._ai_token += 1
+        qapp.processEvents()

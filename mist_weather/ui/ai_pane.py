@@ -1,37 +1,129 @@
 """Collapsible AI Weather Desk pane. The guide explains; the data answers."""
 from __future__ import annotations
 
+import html
+import re
+
 from PySide6.QtCore import QTimer, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QFont
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
+from ..ai.base import validate_endpoint_url
+from ..contracts import AIStreamChunk, default_ai_base_url, normalize_ai_provider
 from .theme import AMBER, MUTED, PANEL_ALT, RED, role, tone
 from .widgets import Card, HLine, Pill
 
-QUICK_QUESTIONS = [
-    ("Driest two-hour window", "What's the driest two-hour window this afternoon?"),
+MORNING_QUESTION = "Morning brief"
+STORM_THREAT_QUESTION = "Storm threat check"
+DRY_QUESTION = "Best dry window today"
+COMPARE_QUESTION = "Compare saved cities"
+
+QUICK_ACTIONS = [
+    ("Morning Brief", MORNING_QUESTION),
+    ("Storm Threat Check", STORM_THREAT_QUESTION),
+    ("Best Dry Window Today", DRY_QUESTION),
+    ("Compare Saved Cities", COMPARE_QUESTION),
+]
+QUICK_QUESTIONS = QUICK_ACTIONS + [
     ("Why is there a gap?", "Why is there a gap here?"),
     ("Official alerts", "Are there any official warnings for this location?"),
 ]
+
+PROVIDER_LABELS = {
+    "ollama": "OLLAMA",
+    "lm_studio": "LM STUDIO",
+    "llama_server": "LLAMA-SERVER",
+    "vllm": "VLLM",
+    "openai_compatible": "OPENAI-COMPATIBLE",
+}
 
 KIND_TITLES = {
     "dry_window": "DRY WINDOW",
     "gap": "RADAR GAP",
     "alerts": "OFFICIAL ALERTS · MODEL BYPASSED",
     "general": "WEATHER SUMMARY",
+    "morning_brief": "MORNING BRIEF",
+    "storm_threat": "STORM THREAT CHECK",
+    "compare_locations": "SAVED CITY COMPARISON",
 }
+
+_SAFE_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^\s)]+)\)")
+
+
+def _open_safe_link(url: str) -> None:
+    if isinstance(url, str) and url.startswith(("http://", "https://")):
+        QDesktopServices.openUrl(QUrl(url))
+
+
+def _markdown_inline(escaped: str) -> str:
+    def link_repl(match: re.Match) -> str:
+        label, url = match.group(1), match.group(2)
+        if not url.startswith(("http://", "https://")):
+            return match.group(0)
+        return f'<a href="{url}" style="color: {AMBER};">{label}</a>'
+
+    text = _SAFE_LINK_RE.sub(link_repl, escaped)
+    text = re.sub(r"`([^`]+)`", r'<code style="background:#13263a; padding:1px 4px;">\1</code>', text)
+    text = re.sub(r"\*\*([^*]+)\*\*", r"<b>\1</b>", text)
+    text = re.sub(r"__([^_]+)__", r"<b>\1</b>", text)
+    return text
+
+
+def render_markdown(text: str) -> str:
+    """Small, safe markdown-to-rich-text transform for QLabel.
+
+    Raw HTML is escaped first. Only headings, lists, bold, inline code and
+    http(s) markdown links are rendered; no arbitrary HTML or links execute.
+    """
+    source = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines: list[str] = []
+    code_lines: list[str] = []
+    in_code = False
+    for line in source.split("\n"):
+        if line.strip().startswith("```"):
+            if in_code:
+                lines.append("<pre style='background:#0b1a2a; padding:6px;'>" + html.escape("\n".join(code_lines)) + "</pre>")
+                code_lines = []
+                in_code = False
+            else:
+                in_code = True
+            continue
+        if in_code:
+            code_lines.append(line)
+            continue
+        escaped = html.escape(line)
+        if line.startswith("### "):
+            lines.append("<span style='font-size:13px; font-weight:700;'>" + _markdown_inline(html.escape(line[4:])) + "</span>")
+        elif line.startswith("## "):
+            lines.append("<span style='font-size:14px; font-weight:700;'>" + _markdown_inline(html.escape(line[3:])) + "</span>")
+        elif line.startswith("# "):
+            lines.append("<span style='font-size:15px; font-weight:700;'>" + _markdown_inline(html.escape(line[2:])) + "</span>")
+        elif re.match(r"^\s*[-*]\s+", line):
+            lines.append("&nbsp;&nbsp;• " + _markdown_inline(re.sub(r"^\s*[-*]\s+", "", escaped)))
+        elif re.match(r"^\s*\d+\.\s+", line):
+            lines.append(_markdown_inline(escaped))
+        elif not line.strip():
+            lines.append("<br>")
+        else:
+            lines.append(_markdown_inline(escaped))
+    if in_code and code_lines:
+        lines.append("<pre style='background:#0b1a2a; padding:6px;'>" + html.escape("\n".join(code_lines)) + "</pre>")
+    return "<br>".join(lines)
+
 
 
 class AnswerCard(QFrame):
@@ -57,6 +149,8 @@ class AnswerCard(QFrame):
             badge = Pill("OLLAMA · VALIDATED", "live")
         elif src == "lm_studio":
             badge = Pill("LM STUDIO · VALIDATED", "live")
+        elif src in {"llama_server", "vllm", "openai_compatible"}:
+            badge = Pill(f"{PROVIDER_LABELS.get(src, src.upper())} · VALIDATED", "live")
         elif src == "deterministic_fallback":
             badge = Pill("DETERMINISTIC FALLBACK", "amber")
         else:
@@ -79,11 +173,14 @@ class AnswerCard(QFrame):
         head.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         lay.addWidget(head)
 
-        body = QLabel(answer.text)
+        body = QLabel()
         body.setWordWrap(True)
-        body.setTextFormat(Qt.PlainText)
-        body.setStyleSheet("font-size: 12px; color: #dbe6f1; line-height: 150%;")
-        body.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        body.setTextFormat(Qt.RichText)
+        body.setText(render_markdown(answer.text))
+        body.setOpenExternalLinks(False)
+        body.linkActivated.connect(_open_safe_link)
+        body.setStyleSheet("font-size: 12px; color: #dbe6f1;")
+        body.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.LinksAccessibleByMouse)
         body.setMinimumWidth(0)
         body.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         lay.addWidget(body)
@@ -165,12 +262,24 @@ class AIPane(QFrame):
         self._models_loaded = False
         self._answer_cards: list[AnswerCard] = []
         self._conversation_widgets: list[QWidget] = []
+        self._stream_card: QFrame | None = None
+        self._stream_label: QLabel | None = None
+        self._stream_text = ""
+        self._stream_note = ""
+        self._cancel_requested = False
+        self._busy = False
+        self._last_default_base = default_ai_base_url("ollama")
         self._build()
         state.aiBusy.connect(self._on_busy)
         state.aiAnswer.connect(self._on_answer)
         state.aiError.connect(self._on_error)
         state.aiTestResult.connect(self._on_test_result)
         state.aiConfigChanged.connect(self._refresh_config_labels)
+        if hasattr(state, "aiStreamChunk"):
+            try:
+                state.aiStreamChunk.connect(self._on_stream_signal)
+            except Exception:  # noqa: BLE001 - optional streaming hook
+                pass
         self._refresh_config_labels()
 
     # ---- UI construction ---------------------------------------------
@@ -203,6 +312,55 @@ class AIPane(QFrame):
         sub.setWordWrap(True)
         root.addWidget(sub)
 
+        # One-click quick-action chips (always visible).
+        self.quick_buttons: dict[str, QPushButton] = {}
+        quick_grid = QGridLayout()
+        quick_grid.setContentsMargins(0, 0, 0, 0)
+        quick_grid.setHorizontalSpacing(6)
+        quick_grid.setVerticalSpacing(6)
+        for idx, (label, question) in enumerate(QUICK_ACTIONS):
+            btn = QPushButton(label)
+            btn.setProperty("role", "chip")
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setToolTip(question)
+            btn.setAccessibleName(label)
+            btn.clicked.connect(lambda _=False, q=question: self.submit_question(q))
+            quick_grid.addWidget(btn, idx // 2, idx % 2)
+            self.quick_buttons[label] = btn
+        root.addLayout(quick_grid)
+
+        # Model selector + connection indicator bar.
+        self.model_bar = QFrame()
+        self.model_bar.setObjectName("cardAlt")
+        mb = QHBoxLayout(self.model_bar)
+        mb.setContentsMargins(9, 5, 9, 5)
+        mb.setSpacing(6)
+        self.connection_dot = QLabel("●")
+        self.connection_dot.setStyleSheet(f"color: {MUTED}; font-size: 11px;")
+        self.connection_dot.setToolTip("Model connection status")
+        mb.addWidget(self.connection_dot)
+        self.connection_label = QLabel("Model off · data answers")
+        self.connection_label.setObjectName("small")
+        self.connection_label.setMinimumWidth(0)
+        self.connection_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        mb.addWidget(self.connection_label, 1)
+        self.quick_model_combo = QComboBox()
+        self.quick_model_combo.setEditable(True)
+        self.quick_model_combo.setInsertPolicy(QComboBox.NoInsert)
+        self.quick_model_combo.setMinimumContentsLength(8)
+        self.quick_model_combo.lineEdit().setPlaceholderText("Select model…")
+        self.quick_model_combo.setToolTip("Choose a loaded model. Edit the endpoint in Guide settings.")
+        self.quick_model_combo.activated.connect(self._on_quick_model_chosen)
+        self.quick_model_combo.lineEdit().editingFinished.connect(self._on_quick_model_chosen)
+        mb.addWidget(self.quick_model_combo, 1)
+        self.open_models_btn = QPushButton("Models")
+        self.open_models_btn.setProperty("role", "ghost")
+        self.open_models_btn.setFixedHeight(24)
+        self.open_models_btn.setToolTip("Open model settings and fetch available models")
+        self.open_models_btn.clicked.connect(self._open_settings_from_bar)
+        mb.addWidget(self.open_models_btn)
+        root.addWidget(self.model_bar)
+
         settings_btn = QPushButton("Guide settings  ·  Ollama / LM Studio")
         settings_btn.setProperty("role", "ghost")
         settings_btn.setCheckable(True)
@@ -210,6 +368,7 @@ class AIPane(QFrame):
         settings_btn.clicked.connect(self._toggle_settings)
         root.addWidget(settings_btn)
         self._settings_btn = settings_btn
+        self.settings_btn = settings_btn
 
         self.settings_panel = self._build_settings_panel()
         self.settings_panel.setVisible(False)
@@ -265,8 +424,8 @@ class AIPane(QFrame):
         busy_lay.addWidget(self.busy_label, 1)
         self.cancel_btn = QPushButton("Cancel")
         self.cancel_btn.setProperty("role", "ghost")
-        self.cancel_btn.setToolTip("Cancel the local model request. Deterministic data stays available.")
-        self.cancel_btn.clicked.connect(self.state.cancel_ai)
+        self.cancel_btn.setToolTip("Stop the local model request. Deterministic data stays available.")
+        self.cancel_btn.clicked.connect(self._on_cancel_clicked)
         busy_lay.addWidget(self.cancel_btn)
         self.busy_row.setVisible(False)
         root.addWidget(self.busy_row)
@@ -310,11 +469,40 @@ class AIPane(QFrame):
         prov_lbl.setFixedWidth(66)
         prov_row.addWidget(prov_lbl)
         self.provider_combo = QComboBox()
-        self.provider_combo.addItem("Ollama (local)", "ollama")
-        self.provider_combo.addItem("LM Studio (local)", "lm_studio")
+        self.provider_combo.addItem("Ollama (loopback/LAN)", "ollama")
+        self.provider_combo.addItem("LM Studio (OpenAI-compatible)", "lm_studio")
+        self.provider_combo.addItem("llama-server (OpenAI-compatible)", "llama_server")
+        self.provider_combo.addItem("vLLM (OpenAI-compatible)", "vllm")
+        self.provider_combo.addItem("OpenAI-compatible (generic)", "openai_compatible")
         self.provider_combo.currentIndexChanged.connect(self._on_provider_changed)
         prov_row.addWidget(self.provider_combo, 1)
         lay.addLayout(prov_row)
+
+        url_row = QHBoxLayout()
+        url_lbl = QLabel("Base URL")
+        url_lbl.setObjectName("muted")
+        url_lbl.setFixedWidth(66)
+        url_row.addWidget(url_lbl)
+        self.base_url_edit = QLineEdit()
+        self.base_url_edit.setPlaceholderText(default_ai_base_url("ollama"))
+        self.base_url_edit.setToolTip("Loopback, private LAN, Tailscale or .local endpoint. Public cloud hosts are rejected.")
+        url_row.addWidget(self.base_url_edit, 1)
+        lay.addLayout(url_row)
+
+        timeout_row = QHBoxLayout()
+        timeout_lbl = QLabel("Timeout")
+        timeout_lbl.setObjectName("muted")
+        timeout_lbl.setFixedWidth(66)
+        timeout_row.addWidget(timeout_lbl)
+        self.timeout_spin = QSpinBox()
+        self.timeout_spin.setRange(5, 300)
+        self.timeout_spin.setSingleStep(5)
+        self.timeout_spin.setSuffix(" s")
+        self.timeout_spin.setValue(30)
+        self.timeout_spin.setToolTip("Model request timeout in seconds")
+        timeout_row.addWidget(self.timeout_spin)
+        timeout_row.addStretch(1)
+        lay.addLayout(timeout_row)
 
         model_row = QHBoxLayout()
         model_lbl = QLabel("Model")
@@ -329,7 +517,10 @@ class AIPane(QFrame):
         model_row.addWidget(self.model_combo, 1)
         lay.addLayout(model_row)
 
-        note = QLabel("Only literal loopback addresses are allowed. MIST never falls back to a cloud model or downloads one.")
+        note = QLabel(
+            "Allowed endpoints: loopback, private LAN (RFC1918), Tailscale (100.64.0.0/10 or *.ts.net) "
+            "and mDNS (*.local). Public cloud hosts are rejected. MIST never falls back to a cloud model or downloads one."
+        )
         note.setObjectName("small")
         note.setWordWrap(True)
         lay.addWidget(note)
@@ -361,16 +552,42 @@ class AIPane(QFrame):
     def _toggle_settings(self, checked: bool) -> None:
         self._settings_open = bool(checked)
         self.settings_panel.setVisible(self._settings_open)
+        self._settings_btn.blockSignals(True)
+        self._settings_btn.setChecked(self._settings_open)
+        self._settings_btn.blockSignals(False)
         self._settings_btn.setText("Guide settings  ·  close" if self._settings_open else "Guide settings  ·  Ollama / LM Studio")
         if self._settings_open:
             self._load_saved_config()
             self._load_models(force=False)
 
+    def _open_settings_from_bar(self) -> None:
+        if not self._settings_open:
+            self._toggle_settings(True)
+        self._load_models(force=True)
+
+    def _state_base_url(self) -> str:
+        url = getattr(self.state, "ai_base_url", "") or ""
+        if not url:
+            cfg = getattr(self.state, "config", None)
+            url = getattr(cfg, "ai_base_url", "") or ""
+        return str(url)
+
     def _load_saved_config(self) -> None:
-        self.ai_check.setChecked(self.state.ai_enabled)
-        idx = self.provider_combo.findData(self.state.ai_provider)
+        self.ai_check.setChecked(bool(getattr(self.state, "ai_enabled", False)))
+        provider = normalize_ai_provider(getattr(self.state, "ai_provider", "ollama"))
+        idx = self.provider_combo.findData(provider)
+        self.provider_combo.blockSignals(True)
         self.provider_combo.setCurrentIndex(idx if idx >= 0 else 0)
-        if self.state.ai_model:
+        self.provider_combo.blockSignals(False)
+        self._last_default_base = default_ai_base_url(provider)
+        self.base_url_edit.setText(self._state_base_url())
+        self.base_url_edit.setPlaceholderText(self._last_default_base)
+        timeout = getattr(self.state, "ai_timeout", None) or getattr(getattr(self.state, "config", None), "ai_timeout", 30.0)
+        try:
+            self.timeout_spin.setValue(max(5, min(300, int(float(timeout)))))
+        except (TypeError, ValueError):
+            self.timeout_spin.setValue(30)
+        if getattr(self.state, "ai_model", ""):
             self._set_model_text(self.state.ai_model)
         self._sync_settings_enabled()
 
@@ -384,20 +601,74 @@ class AIPane(QFrame):
     def _sync_settings_enabled(self) -> None:
         enabled = self.ai_check.isChecked()
         self.provider_combo.setEnabled(enabled)
+        self.base_url_edit.setEnabled(enabled)
+        self.timeout_spin.setEnabled(enabled)
         self.model_combo.setEnabled(enabled)
         self.refresh_models_btn.setEnabled(enabled)
         self.test_btn.setEnabled(enabled)
 
     def _on_provider_changed(self, _index: int) -> None:
         self._models_loaded = False
+        provider = self.provider_combo.currentData() or "ollama"
+        current = self.base_url_edit.text().strip()
+        new_default = default_ai_base_url(provider)
+        if not current or current == self._last_default_base:
+            self.base_url_edit.setText(new_default)
+        self._last_default_base = new_default
+        self.base_url_edit.setPlaceholderText(new_default)
         self.test_label.setText("")
         if self.settings_panel.isVisible():
             self._load_models(force=True)
+
+    def _resolved_base_url(self) -> tuple[str | None, str]:
+        provider = self.provider_combo.currentData() or "ollama"
+        raw = self.base_url_edit.text().strip() or default_ai_base_url(provider)
+        try:
+            return validate_endpoint_url(raw), ""
+        except ValueError as exc:
+            return None, str(exc)
+
+    def _apply_ai_config(self, enabled: bool, provider: str, model: str, base_url: str, timeout: float | None = None) -> None:
+        setter = getattr(self.state, "set_ai_config", None)
+        if setter is None:
+            return
+        try:
+            setter(bool(enabled), provider, model, base_url=base_url)
+        except TypeError:
+            try:
+                setter(bool(enabled), provider, model)
+            except Exception:  # noqa: BLE001
+                return
+        for attr, value in (("ai_base_url", base_url), ("ai_timeout", timeout)):
+            if value is not None:
+                try:
+                    setattr(self.state, attr, value)
+                except Exception:  # noqa: BLE001
+                    pass
+        cfg = getattr(self.state, "config", None)
+        if cfg is not None:
+            try:
+                cfg.ai_enabled = bool(enabled)
+                cfg.ai_provider = provider
+                cfg.ai_model = model
+                cfg.ai_base_url = base_url
+                if timeout is not None:
+                    cfg.ai_timeout = float(timeout)
+                from ..config import save_config  # lazy: config.py lands in parallel
+                save_config(cfg)
+            except Exception:  # noqa: BLE001
+                pass
 
     def _load_models(self, *, force: bool) -> None:
         if not self.ai_check.isChecked() or (self._models_loaded and not force):
             return
         provider = self.provider_combo.currentData() or "ollama"
+        base_url, error = self._resolved_base_url()
+        if base_url is None:
+            self._models_loaded = True
+            self.test_label.setStyleSheet(f"color: {AMBER};")
+            self.test_label.setText(error)
+            return
         current_text = self.model_combo.currentText().strip()
         self.test_label.setStyleSheet(f"color: {MUTED};")
         self.test_label.setText("Checking local model list…")
@@ -411,27 +682,59 @@ class AIPane(QFrame):
                 self.model_combo.addItem(name)
             self.model_combo.setEditText(current_text or (models[0] if models else ""))
             self.model_combo.blockSignals(False)
+            self.quick_model_combo.blockSignals(True)
+            self.quick_model_combo.clear()
+            for name in models:
+                self.quick_model_combo.addItem(name)
+            self.quick_model_combo.setEditText(current_text or (models[0] if models else ""))
+            self.quick_model_combo.blockSignals(False)
             if models:
                 self.test_label.setStyleSheet("color: #9fc0de;")
                 self.test_label.setText(f"{len(models)} local model(s) found. Choose one, then Save.")
+                self._set_connection(True, f"Connected · {len(models)} model(s) available")
             else:
                 msg = args[1] if len(args) > 1 else ""
                 self.test_label.setStyleSheet(f"color: {AMBER};")
                 self.test_label.setText("No model list available" + (f" ({msg})" if msg else "") + ". Start the local server or type a model name.")
+                self._set_connection(False, "No models reported" + (f" · {msg}" if msg else ""))
 
-        self.state.list_ai_models(provider, done)
+        try:
+            self.state.list_ai_models(provider, done, base_url=base_url)
+        except TypeError:
+            self.state.list_ai_models(provider, done)
 
     def _test_connection(self) -> None:
         if not self.ai_check.isChecked():
             return
         provider = self.provider_combo.currentData() or "ollama"
+        base_url, error = self._resolved_base_url()
+        if base_url is None:
+            self.test_label.setStyleSheet(f"color: {AMBER};")
+            self.test_label.setText(error)
+            self._set_connection(False, "Invalid endpoint")
+            return
         self.test_label.setStyleSheet(f"color: {MUTED};")
         self.test_label.setText("Testing local connection…")
-        self.state.test_ai_connection(provider, self.model_combo.currentText().strip())
+        try:
+            self.state.test_ai_connection(provider, self.model_combo.currentText().strip(), base_url=base_url)
+        except TypeError:
+            self.state.test_ai_connection(provider, self.model_combo.currentText().strip())
+
+    def _set_connection(self, ok: bool | None, text: str) -> None:
+        if ok is True:
+            color = "#7eddb7"
+        elif ok is False:
+            color = AMBER
+        else:
+            color = MUTED
+        self.connection_dot.setStyleSheet(f"color: {color}; font-size: 11px;")
+        self.connection_label.setText(text)
+        self.connection_label.setToolTip(text)
 
     def _on_test_result(self, ok: bool, message: str) -> None:
         self.test_label.setStyleSheet("color: #7eddb7;" if ok else f"color: {AMBER};")
         self.test_label.setText(message)
+        self._set_connection(bool(ok), message)
 
     def _save_config(self) -> None:
         enabled = self.ai_check.isChecked()
@@ -441,21 +744,45 @@ class AIPane(QFrame):
             self.test_label.setStyleSheet(f"color: {AMBER};")
             self.test_label.setText("Choose or type a model name before turning the local model on.")
             return
-        self.state.set_ai_config(enabled, provider, model)
+        base_url, error = self._resolved_base_url()
+        if base_url is None:
+            self.test_label.setStyleSheet(f"color: {AMBER};")
+            self.test_label.setText(error)
+            return
+        timeout = float(self.timeout_spin.value())
+        self._apply_ai_config(enabled, provider, model, base_url, timeout)
         self.test_label.setStyleSheet("color: #9fc0de;")
         self.test_label.setText("Saved. Answers stay deterministic when the model is off.")
         self._refresh_config_labels()
 
+    def _on_quick_model_chosen(self, *_args) -> None:
+        model = self.quick_model_combo.currentText().strip()
+        if not model or model == getattr(self.state, "ai_model", ""):
+            return
+        provider = normalize_ai_provider(getattr(self.state, "ai_provider", "ollama"))
+        base = self._state_base_url() or default_ai_base_url(provider)
+        timeout = getattr(self.state, "ai_timeout", None)
+        self._apply_ai_config(bool(getattr(self.state, "ai_enabled", False)), provider, model, base, timeout)
+        self._refresh_config_labels()
+
     def _refresh_config_labels(self) -> None:
-        if self.state.ai_enabled:
-            prov = "OLLAMA" if self.state.ai_provider == "ollama" else "LM STUDIO"
-            model = self.state.ai_model
-            short = model if len(model) <= 20 else model[:18] + "…"
-            self.model_pill.set_state(f"{prov} · {short}", "live")
-            self.model_pill.setToolTip(f"Local model explanation on: {self.state.ai_provider} / {model}")
+        enabled = bool(getattr(self.state, "ai_enabled", False))
+        provider = normalize_ai_provider(getattr(self.state, "ai_provider", "ollama"))
+        prov = PROVIDER_LABELS.get(provider, provider.upper())
+        model = getattr(self.state, "ai_model", "") or ""
+        short = model if len(model) <= 20 else model[:18] + "…"
+        if enabled:
+            self.model_pill.set_state(f"{prov} · {short or 'NO MODEL'}", "live")
+            self.model_pill.setToolTip(f"Local model explanation on: {provider} / {model}")
+            self._set_connection(True, f"{prov} · {short or 'select a model'}")
         else:
             self.model_pill.set_state("NO MODEL · DATA ANSWERS", "muted")
             self.model_pill.setToolTip("Local model is off. Every answer is calculated deterministically with sources.")
+            self._set_connection(None, "Model off · deterministic answers")
+        if model and self.quick_model_combo.currentText().strip() != model:
+            self.quick_model_combo.blockSignals(True)
+            self.quick_model_combo.setEditText(model)
+            self.quick_model_combo.blockSignals(False)
 
     # ---- asking -------------------------------------------------------
     def _submit_current(self) -> None:
@@ -467,12 +794,23 @@ class AIPane(QFrame):
 
     def submit_question(self, question: str) -> None:
         question = (question or "").strip()
-        if not question or self.busy_row.isVisible():
+        if not question or self._busy:
             return
+        self._cancel_requested = False
         self._add_question(question)
         self.empty.setVisible(False)
         self.busy_label.setText("Calculating from validated data…" if not self.state.ai_enabled else "Asking the local model; validating every number…")
+        cancel_label = getattr(self, "cancel_btn", None)
+        if cancel_label is not None:
+            cancel_label.setText("Stop")
         self.state.ask(question)
+
+    def _on_cancel_clicked(self) -> None:
+        self._cancel_requested = True
+        self.busy_label.setText("Stopped — showing deterministic answer/sources…")
+        cancel = getattr(self.state, "cancel_ai", None)
+        if callable(cancel):
+            cancel()
 
     def _add_question(self, question: str) -> None:
         bubble = QFrame()
@@ -501,6 +839,10 @@ class AIPane(QFrame):
             widget.deleteLater()
         self._conversation_widgets.clear()
         self._answer_cards.clear()
+        self._stream_card = None
+        self._stream_label = None
+        self._stream_text = ""
+        self._stream_note = ""
         self.empty.setVisible(True)
 
     def _scroll_bottom(self) -> None:
@@ -508,12 +850,19 @@ class AIPane(QFrame):
         bar.setValue(bar.maximum())
 
     def _on_busy(self, busy: bool) -> None:
+        self._busy = bool(busy)
         self.busy_row.setVisible(busy)
         self.send_btn.setEnabled(not busy)
+        if not busy:
+            self._cancel_requested = False
         if busy:
+            self._cancel_requested = False
             self.empty.setVisible(False)
+            self.cancel_btn.setText("Stop")
 
     def _on_answer(self, answer) -> None:
+        self._clear_stream_card()
+        self._busy = False
         card = AnswerCard(answer, self.state)
         self._answer_cards.append(card)
         self._insert_content(card)
@@ -522,6 +871,80 @@ class AIPane(QFrame):
             old = self._answer_cards.pop(0)
             old.setParent(None)
             old.deleteLater()
+
+    # ---- streaming ----------------------------------------------------
+    def _on_stream_signal(self, chunk) -> None:
+        self.append_stream_chunk(chunk)
+
+    def _ensure_stream_card(self) -> None:
+        if self._stream_card is not None:
+            return
+        card = QFrame()
+        card.setObjectName("cardAlt")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(13, 12, 13, 12)
+        lay.setSpacing(6)
+        cap = QLabel("AI WEATHER DESK · STREAMING")
+        cap.setObjectName("sectionTitle")
+        lay.addWidget(cap)
+        self._stream_label = QLabel()
+        self._stream_label.setWordWrap(True)
+        self._stream_label.setTextFormat(Qt.RichText)
+        self._stream_label.setOpenExternalLinks(False)
+        self._stream_label.linkActivated.connect(_open_safe_link)
+        self._stream_label.setStyleSheet("font-size: 12px; color: #dbe6f1;")
+        self._stream_label.setMinimumWidth(0)
+        self._stream_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        lay.addWidget(self._stream_label)
+        self._stream_card = card
+        self._stream_text = ""
+        self._insert_content(card)
+
+    def _clear_stream_card(self) -> None:
+        if self._stream_card is not None:
+            try:
+                self._conversation_widgets.remove(self._stream_card)
+            except ValueError:
+                pass
+            self._stream_card.setParent(None)
+            self._stream_card.deleteLater()
+        self._stream_card = None
+        self._stream_label = None
+        self._stream_text = ""
+
+    def append_stream_chunk(self, chunk) -> None:
+        """Apply one AIStreamChunk on the UI thread (also used by tests)."""
+        if isinstance(chunk, str):
+            chunk = AIStreamChunk(kind="token", text=chunk)
+        kind = getattr(chunk, "kind", "token") or "token"
+        text = getattr(chunk, "text", "") or ""
+        error = getattr(chunk, "error", "") or ""
+        if kind == "token":
+            if not text:
+                return
+            self.empty.setVisible(False)
+            self._ensure_stream_card()
+            self._stream_text += text
+            if self._stream_label is not None:
+                self._stream_label.setText(render_markdown(self._stream_text))
+            if not self._busy:
+                self.busy_label.setText("Streaming model answer; validating every number…")
+            QTimer.singleShot(20, self._scroll_bottom)
+        elif kind in {"reset", "error"}:
+            self._clear_stream_card()
+            self._stream_note = error or text or "Model answer not used; showing deterministic answer with sources."
+            self.busy_label.setText("Stopped — showing deterministic answer/sources…" if self._cancel_requested
+                                    else "Model answer not used; showing deterministic answer with sources…")
+            note = QLabel(self._stream_note)
+            note.setWordWrap(True)
+            note.setTextFormat(Qt.PlainText)
+            note.setObjectName("small")
+            note.setStyleSheet(f"color: {AMBER};")
+            self._insert_content(note)
+        elif kind == "done":
+            # The final validated AnswerCard arrives through aiAnswer; keep the
+            # streamed preview until that card replaces it.
+            pass
 
     def _on_error(self, message: str) -> None:
         frame = QFrame()

@@ -1,29 +1,57 @@
 # Data sources, provenance and rights
 
-This document records exactly where MIST's data comes from, how it is transformed, what crosses the network, and what rights apply.
+This document records where MIST's data comes from, how it is transformed, what crosses the network, and what rights apply. All services listed for weather, geocoding and radar are keyless; none require an API key, account or subscription. MIST sends no telemetry or analytics.
 
-## 1. Live weather — National Weather Service API
+## 1. Live weather — National Weather Service API and Open-Meteo
+
+### 1.1 NWS (primary weather, observations and official alerts)
 
 Base URL: `https://api.weather.gov` (see `mist_weather/providers/nws.py`).
 
 Requests are made only for the selected place:
 
-| Purpose | Endpoint (after `/points/{lat},{lon}` lookup) |
-| --- | --- |
-| Hourly forecast | the `forecastHourly` URL returned by `/points`, normally `/gridpoints/{wfo}/{x},{y}/forecast/hourly` |
-| Daily forecast | the `forecast` URL returned by `/points`, normally `/gridpoints/{wfo}/{x},{y}/forecast` |
-| Latest observation | `/stations/{stationId}/observations/latest` for the nearest station returned by `/points` |
-| Alerts | `/alerts/active?point={lat},{lon}` |
+| Purpose | Endpoint (after `/points/{lat},{lon}` lookup) | Notes |
+| --- | --- | --- |
+| Hourly forecast | the `forecastHourly` URL returned by `/points`, normally `/gridpoints/{wfo}/{x},{y}/forecast/hourly` | primary forecast source |
+| Daily forecast | the `forecast` URL returned by `/points`, normally `/gridpoints/{wfo}/{x},{y}/forecast` | primary forecast source |
+| Latest observation | `/stations/{stationId}/observations/latest` for the nearest station returned by `/points`, with observation-stations fallback | primary current conditions |
+| Alerts | `/alerts/active?point={lat},{lon}` | only official alert source; never overwritten by Open-Meteo |
 
-- **Identification:** requests send a `User-Agent`. The default is `(mist-weather, local development; contact: local user)`. Set `MIST_WEATHER_USER_AGENT` to identify your own deployment; NWS asks clients to identify themselves and provide contact information.
-- **Timeouts and retries:** bounded connect/read timeouts and a small bounded retry policy in the provider; failed requests become explicit unavailable states, not empty results.
+- **Identification:** requests send a `User-Agent`. The default identifies MIST as a local weather workstation. Set `MIST_WEATHER_USER_AGENT` to identify your own deployment; NWS asks clients to identify themselves and provide contact information.
+- **Timeouts and retries:** bounded connect/read timeouts, bounded retries with backoff and a capped `Retry-After`; failed requests become explicit unavailable states, not empty results.
 - **Records:** forecast periods, observations and alerts each carry a stable source ID or URL, source, product type, place, units, valid/observation time, fetch time and provenance. All times are stored in UTC (`Z`) and localized only in the UI.
-- **Units:** NWS values are normalized into MIST units (temperature °F, wind mph, pressure inHg where supplied, visibility miles, etc.) with the original unit recorded. Fields the provider does not supply stay `None`; MIST does not substitute zero. “Feels like” and dew point are shown only when provided (or are clearly marked derived where applicable). The NWS observation used in testing did not report a condition string; MIST displayed “Condition not reported” rather than inventing one.
-- **Caching:** SQLite metadata and cached responses live in `~/.local/share/mist-weather/` (`MIST_HOME` overrides). Freshness is tracked separately for forecasts, observations and alerts. Stale cache is shown with its age. Live mode never silently falls back to sample data.
-- **Alerts:** statuses include active, updated, cancelled, expired, no active alerts returned, and feed unavailable. An alert without geometry is still listed with its text, authority, area and times. “No active alerts returned” is distinct from “feed unavailable”, and neither is shown as an all-clear when the feed is unavailable or when the place is the fictional sample city (`sample · not checked`).
+- **Units:** NWS values are normalized into MIST units (temperature °F, wind mph, pressure inHg where supplied, visibility miles, etc.) with the original unit recorded. Fields the provider does not supply stay `None`; MIST does not substitute zero. “Feels like” and dew point are shown only when provided (or clearly marked derived where applicable). The NWS observation used in testing did not report a condition string; MIST displayed “Condition not reported” rather than inventing one.
+- **Caching:** SQLite metadata and cached response bodies live under the MIST data directory (`MIST_HOME`, default `~/.local/share/mist-weather`; cache root under the data dir or `~/.cache/mist-weather`). Freshness is tracked separately for forecasts, observations and alerts. Stale cache is shown with its age. Live mode never silently falls back to sample data. The HTTP cache is bounded by entry count and bytes; ETag/304 revalidation is supported.
+- **Alerts:** statuses include active, updated, upgraded, cancelled, expired, no active alerts returned, and feed unavailable. An alert without geometry is still listed with its text, authority, area and times. “No active alerts returned” is distinct from “feed unavailable”, and neither is shown as an all-clear when the feed is unavailable or when the place is the fictional sample city (`sample · not checked`).
 - **Rights:** NWS information is a U.S. Government work and is in the public domain in the United States. MIST is not affiliated with or endorsed by NOAA or the National Weather Service. NWS data is advisory; official warnings remain the authority.
 
-## 2. Storm archive — NOAA NEXRAD Level II (KTLX, 20 May 2013)
+### 1.2 Open-Meteo (enrichment and forecast fallback)
+
+Endpoints (keyless, see `mist_weather/providers/open_meteo.py`):
+
+- Forecast: `https://api.open-meteo.com/v1/forecast`
+- Air quality: `https://air-quality-api.open-meteo.com/v1/air-quality`
+
+MIST uses Open-Meteo in two ways:
+
+1. **Enrichment** for a live NWS snapshot: UV index maximum, sunrise, sunset, daylight duration, daily precipitation totals (24 h and 48 h), and air quality (US AQI, PM2.5, ozone). These appear in Today's Environment card with source line `Enrichment: Open-Meteo (air quality, UV, sun times, precipitation)` and are attached as optional `SupplementalMetrics` with their own fetch time/stale flag.
+2. **Forecast fallback** when NWS gridpoints fail or return no hourly/daily data, or for places outside NWS coverage. Open-Meteo supplies current conditions, hourly and daily periods, with explicit provenance. Alerts stay on the NWS alert feed: an Open-Meteo fallback never invents or clears official alerts, and when alerts are unavailable they are shown as unavailable. Fallback status is written into the forecast feed detail.
+
+Open-Meteo data are requested with `timezone=auto`, Fahrenheit/mph/inch units matching MIST's canonical units, and cached with stale fallback. Failure is explicit and never substituted with sample data.
+
+- **Attribution and terms:** Open-Meteo (open-meteo.com), free keyless weather and air-quality API, CC BY 4.0 attribution. MIST shows the attribution in the Environment card and README; review upstream terms if you redistribute MIST as a service.
+
+### 1.3 Geocoding and place lookup
+
+Location search in the Locations dialog or via `--location` accepts a US ZIP code, `"City, ST"` (or city/country text) or `"lat, lon"`:
+
+- **Open-Meteo geocoding:** `https://geocoding-api.open-meteo.com/v1/search` for city/state names.
+- **Zippopotam.us:** `https://api.zippopotam.us/us/{zip}` for US ZIP codes.
+- **Nominatim (OpenStreetMap):** `https://nominatim.openstreetmap.org/search` and `/reverse` as fallback, with a MIST `User-Agent`.
+- Results are cached in SQLite; geocoding retries transient HTTP/network failures with a bounded retry policy.
+- **Rights/attribution:** Open-Meteo geocoding (CC BY 4.0 as above); Zippopotam.us public API; OpenStreetMap data © OpenStreetMap contributors, available under the Open Database License (ODbL) — attribution shown where Nominatim data is used.
+
+## 2. Historical storm archive — NOAA NEXRAD Level II (KTLX, 20 May 2013)
 
 ### 2.1 Source objects
 
@@ -63,7 +91,7 @@ Assumptions and limits:
 
 - Standard refraction only; no terrain blocking, partial beam blockage correction or attenuation correction.
 - Gate splatting is nearest-neighbour onto a 0.5 km grid; it does not reconstruct sub-grid structure. Display interpolation in the renderer is visual only; the inspector reports the nearest voxel's real quality and derivation.
-- Reflectivity only; radial velocity is excluded from v1 because sign conventions, aliasing and a single-radar wind field are not validated here.
+- Reflectivity only; radial velocity is excluded because sign conventions, aliasing and a single-radar wind field are not validated here.
 - The pack is a derived research/education replay, not an official warning product and not the raw archive.
 
 ### 2.4 Independent reference samples
@@ -81,18 +109,40 @@ The tolerance is documented rather than hidden: the two lookups use different ne
 
 Attribution is also shown in the Radar Room footer, Storm Lab offline-pack card, and manifest.
 
-## 3. Sample city and sample weather fixtures
+## 3. Live radar and basemap
 
-`sample-cedar-valley` (“Cedar Valley, CO”) is **fictional**. Its forecast, observation and alert fixtures in `mist_weather/data/fixtures/` are synthetic; the banner, top-bar pill, presentation bar and AI answer all label them sample data. The fixture contains a deliberate missing 4 PM rain-chance value to exercise the dry-window gap rule. Sample alerts are marked “sample · not checked”; the sample city never claims an official all-clear.
+### 3.1 Live 2D radar tiles
 
-## 4. Local AI — what is sent and where
+- **Primary:** RainViewer public weather-maps API (`https://api.rainviewer.com/public/weather-maps.json`) and its tile host (`https://tilecache.rainviewer.com`). Frames include recent past observations and the short-range nowcast; forecast frames are labelled as forecast in metadata. No API key is used.
+- **Fallback:** Iowa Environmental Mesonet (IEM) public NEXRAD tile cache (`https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/nexrad-n0q-900913/{z}/{x}/{y}.png`) supplies one current base-reflectivity composite frame if RainViewer fails.
+- Tiles are fetched on demand in background workers, cached on disk (radar and basemap subfolders, bounded to 500 files / 32 MB per cache and pruned), and never bundled in the repository. Attribution appears in the Radar Room footer: `Radar: RainViewer · IEM NEXRAD` / basemap attribution as applicable.
 
-- AI is **off by default**. No model is downloaded, started or configured by MIST or its installer.
-- Supported servers are **literal loopback only**: Ollama (`http://127.0.0.1:11434` by default) and LM Studio (`http://127.0.0.1:1234/v1` by default). `validate_loopback_url()` rejects any non-loopback host, including hostnames that merely start with `127.0.0.1`.
-- When AI is enabled, MIST sends the local model a compact structured snapshot (place, timezone, units, local times, active/selected forecast periods, selected layer/scan/slice and sample, data freshness, mode, source IDs and URLs) plus the user's question and tool results. It does not send shell access, arbitrary files, credentials or browsing capability.
+### 3.2 Basemap tiles
+
+- **Primary:** CARTO Dark Matter tiles (`https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png`).
+- **Fallback:** OpenStreetMap standard tiles (`https://tile.openstreetmap.org/{z}/{x}/{y}.png`).
+- If live tiles are unavailable, Radar Room falls back to its original schematic vector sketch (no network).
+- **Attribution/terms:** © OpenStreetMap contributors (ODbL); CARTO basemap attribution as required by CARTO/OpenStreetMap. Tile use is subject to each provider's acceptable-use policy; MIST caches tiles locally only and does not redistribute them.
+
+### 3.3 Live NEXRAD Level II (Storm Lab)
+
+- **Source:** NOAA NEXRAD Level II archive via the Unidata public S3 mirror (`https://unidata-nexrad-level2.s3.amazonaws.com/{YYYY}/{MM}/{DD}/{STATION}/`). MIST lists the latest V06 object for a WSR-88D station, checking the previous UTC day when the current prefix is empty (date rollover around 00:00Z), and rejects DTD/entity XML in listings.
+- **Processing:** MIST downloads the object into a local cache (at most three recent volumes per station), then decodes gzip/bzip2 Archive II messages in pure Python (`mist_weather/radar/live_nexrad.py`) into a derived reflectivity volume. The decoder guards corrupt/truncated frames, empty sweeps and malformed radials; unsupported or empty products show an explicit error rather than invented data. The live volume is cached locally and not redistributed.
+- **Rights:** NOAA NEXRAD Level II data are U.S. Government works in the public domain. MIST is not an official warning product.
+
+## 4. Sample city and sample weather fixtures
+
+`sample-cedar-valley` (“Cedar Valley, CO”) is **fictional**. Its forecast, observation and alert fixtures in `mist_weather/data/fixtures/` are synthetic; the banner, top-bar pill, presentation bar and AI answer all label them sample data. The fixture contains a deliberate missing 4 PM rain-chance value to exercise the dry-window gap rule. Sample alerts are marked “sample · not checked”; the sample city never claims an official all-clear. Sample fixtures are used only in explicit REPLAY/demo/sample mode; LIVE mode cannot display them, and selecting a sample place automatically switches to REPLAY.
+
+## 5. Local and private-network AI — what is sent and where
+
+- AI is **off by default**. No model is downloaded, started or configured by MIST or its installer. No API key is required by MIST.
+- Supported server types: **Ollama**, **LM Studio**, **llama-server**, **vLLM** and **OpenAI-compatible** endpoints. Defaults are loopback: Ollama `http://127.0.0.1:11434`, LM Studio `http://127.0.0.1:1234/v1`, llama-server `http://127.0.0.1:8080/v1`, vLLM/OpenAI-compatible `http://127.0.0.1:8000/v1`. `MIST_OLLAMA_URL` and `MIST_LMSTUDIO_URL` override defaults.
+- **Allowed destinations:** loopback (`127.0.0.1`, `localhost`, `::1`), RFC1918/private/link-local LAN addresses, Tailscale (`100.64.0.0/10` or `*.ts.net`) and mDNS (`*.local`) hosts. Public internet hosts, lookalike hostnames, credentials in URLs, queries/fragments and non-`http`/`https` schemes are rejected by `validate_endpoint_url()`. A LAN/Tailscale endpoint is an explicit user choice; the default remains loopback.
+- When AI is enabled, MIST sends the configured model server a bounded compact structured snapshot (place, timezone, units, local times, active/selected forecast periods, selected layer/scan/slice and sample, data freshness, mode, source IDs and URLs, saved-city summaries, live-radar status, supplemental metrics and alert summaries) plus the user's question and read-only tool results. It does not send shell access, arbitrary files, credentials or browsing capability.
 - Local model servers do not call the internet as part of MIST's use. MIST does not add telemetry or analytics.
-- Answers are validated in code. Invented numbers, unknown citations, wrong place/time, timeouts or server errors produce a deterministic answer with sources. Official warnings bypass AI entirely.
+- Answers are validated in code. Invented numbers, unknown citations, wrong place/time, dropped disclosure, malformed/incomplete streams, timeouts or server errors produce a deterministic answer with sources. Official warnings bypass AI entirely. Stream cancellation aborts the request and blocks late chunks.
 
-## 5. Basemap and original assets
+## 6. Basemap and original assets
 
-The 2D map in Radar Room is drawn from original vector geometry in this project (region outline, river, town dots, interstate shields, radar ring and graticule). No map tiles or third-party basemap datasets are fetched, bundled or cached. The MIST icon (`assets/mist-icon.svg`, copied to `mist_weather/assets/mist-icon.svg`) is original. No branding, imagery or assets from the earlier concept images are included; those mockups were visual references only.
+The Radar Room includes an original schematic vector basemap (region outline, river, town dots, interstate shields, radar ring and graticule) used as fallback or when tiles are unavailable. Live tile basemaps are fetched at runtime from CARTO/OpenStreetMap as described above and cached locally; no third-party tile images are bundled in the repository. The MIST icon (`assets/mist-icon.svg`, copied to `mist_weather/assets/mist-icon.svg`) is original. No branding, imagery or assets from the earlier concept images are included; those mockups were visual references only.

@@ -36,6 +36,8 @@ from ..contracts import (
     HourlyPeriod,
     Observation,
     OfficialAlert,
+    SpcLocationRisk,
+    StormCellTrack,
     SupplementalMetrics,
     WeatherSnapshot,
 )
@@ -50,14 +52,23 @@ from ..util import (
     to_utc,
     utcnow,
 )
-from .theme import AMBER, MUTED, role
+from .theme import ACCENT, AMBER, MUTED, SEVERE_AMBER, TEXT_PRIMARY, TEXT_SECONDARY, role
 from .widgets import (
+    AqiBadge,
     Card,
     CompassWidget,
+    DryWindowHeatbar,
     ForecastCurveWidget,
     HLine,
     Pill,
+    PressureTrendBadge,
+    SevereAlertMiniMapCard,
+    SpcRiskPill,
+    SplineForecastChart,
+    StormCellPill,
     SunProgressBar,
+    TempRangeBar,
+    UvBadge,
     WindBarChartWidget,
     parse_wind_direction,
     populate_location_combo,
@@ -363,13 +374,24 @@ def _wind_direction_for(obs: Observation | None, snapshot: WeatherSnapshot | Non
 class TodayWorkspace(QWidget):
     locationSearchRequested = Signal()
 
-    def __init__(self, state, parent=None):
+    def __init__(self, state, parent=None, *, compact: bool = False):
         super().__init__(parent)
         self.state = state
+        self.compact = bool(compact)
         self._row_map: dict[str, QPushButton] = {}
         self._hourly_scroll: QScrollArea | None = None
         self._last_place_id: str | None = getattr(getattr(state, "place", None), "id", None)
-        self.forecast_chart: ForecastCurveWidget | None = None
+        self._spc_risk: SpcLocationRisk | None = None
+        self._approaching_cell: StormCellTrack | None = None
+        self.forecast_chart: ForecastCurveWidget | SplineForecastChart | None = None
+        self.spline_chart: SplineForecastChart | None = None
+        self.heatbar: DryWindowHeatbar | None = None
+        self.alert_minimap = None
+        self.spc_pill: SpcRiskPill | None = None
+        self.cell_pill: StormCellPill | None = None
+        self.aqi_badge: AqiBadge | None = None
+        self.uv_badge: UvBadge | None = None
+        self.pressure_badge: PressureTrendBadge | None = None
         self.wind_chart: WindBarChartWidget | None = None
         self.wind_compass: CompassWidget | None = None
         self.sun_progress: SunProgressBar | None = None
@@ -389,12 +411,12 @@ class TodayWorkspace(QWidget):
         self._scroll_timer.setSingleShot(True)
         self._scroll_timer.timeout.connect(self._apply_pending_scroll)
         self.setObjectName("todayWorkspace")
-        self.setMinimumWidth(640)
+        self.setMinimumWidth(260 if self.compact else 640)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(22, 16, 22, 10)
-        root.setSpacing(12)
+        root.setContentsMargins(8, 8, 8, 8) if self.compact else root.setContentsMargins(22, 16, 22, 10)
+        root.setSpacing(8 if self.compact else 12)
 
         # ---- persistent header ----
         header = QWidget(self)
@@ -437,6 +459,8 @@ class TodayWorkspace(QWidget):
         self.mode_pill.setObjectName("modePill")
         h.addWidget(self.mode_pill)
 
+        self.header = header
+        header.setVisible(not self.compact)
         root.addWidget(header)
 
         # ---- rebuilt body ----
@@ -561,6 +585,18 @@ class TodayWorkspace(QWidget):
     def _clear_body(self) -> None:
         self._row_map = {}
         self._hourly_scroll = None
+        self.forecast_chart = None
+        self.spline_chart = None
+        self.heatbar = None
+        self.alert_minimap = None
+        self.spc_pill = None
+        self.cell_pill = None
+        self.aqi_badge = None
+        self.uv_badge = None
+        self.pressure_badge = None
+        self.wind_chart = None
+        self.wind_compass = None
+        self.sun_progress = None
         while self.body_layout.count():
             item = self.body_layout.takeAt(0)
             widget = item.widget()
@@ -589,30 +625,54 @@ class TodayWorkspace(QWidget):
         if snapshot is None:
             unconfigured = getattr(self.state, "location_configured", True) is False
             if unconfigured and not self.state.weather_loading and not self.state.weather_error:
-                self._build_setup_state()
+                if self.compact:
+                    self._build_compact_empty_state(
+                        "Set your home location",
+                        "Open Location Search to add a US ZIP code, city, or coordinates.",
+                        loading=False,
+                    )
+                else:
+                    self._build_setup_state()
             elif self.state.weather_loading:
                 label = getattr(getattr(self.state, "place", None), "label", "your location")
-                self._build_empty_state(
-                    f"Loading {label}…",
+                title = f"Loading {label}…"
+                detail = (
                     "Fetching the weather forecast, the nearest station observation and official alerts. "
-                    "No previous location’s data is shown.",
-                    loading=True,
+                    "No previous location’s data is shown."
                 )
+                if self.compact:
+                    self._build_compact_empty_state(title, detail, loading=True)
+                else:
+                    self._build_empty_state(title, detail, loading=True)
             elif self.state.weather_error:
                 label = getattr(getattr(self.state, "place", None), "label", "location")
-                self._build_empty_state(
-                    f"Could not load {label}",
+                title = f"Could not load {label}"
+                detail = (
                     f"{self.state.weather_error} No previous location’s data is shown. "
-                    "Check your connection and retry, or open a labelled replay from the mode controls.",
-                    loading=False,
+                    "Check your connection and retry, or open a labelled replay from the mode controls."
                 )
+                if self.compact:
+                    self._build_compact_empty_state(title, detail, loading=False)
+                else:
+                    self._build_empty_state(title, detail, loading=False)
             else:
                 label = getattr(getattr(self.state, "place", None), "label", "your location")
-                self._build_empty_state(
-                    f"No weather loaded for {label}",
-                    "Choose Refresh to request live weather data, or switch to REPLAY MODE explicitly for the labelled sample city.",
-                    loading=False,
+                title = f"No weather loaded for {label}"
+                detail = (
+                    "Choose Refresh to request live weather data, or switch to REPLAY MODE explicitly "
+                    "for the labelled sample city."
                 )
+                if self.compact:
+                    self._build_compact_empty_state(title, detail, loading=False)
+                else:
+                    self._build_empty_state(title, detail, loading=False)
+            return
+
+        sample = bool(getattr(snapshot.location, "sample", False) or snapshot.mode == "sample")
+        app_mode = getattr(self.state, "app_mode", None)
+        replay_mode = getattr(app_mode, "value", str(app_mode or "")).lower() == "replay"
+        if self.compact:
+            self._build_compact(snapshot, sample, replay_mode)
             return
 
         # Scroll page for the whole Today body.
@@ -627,9 +687,6 @@ class TodayWorkspace(QWidget):
         v.setContentsMargins(0, 0, 8, 10)
         v.setSpacing(12)
 
-        sample = bool(getattr(snapshot.location, "sample", False) or snapshot.mode == "sample")
-        app_mode = getattr(self.state, "app_mode", None)
-        replay_mode = getattr(app_mode, "value", str(app_mode or "")).lower() == "replay"
         if sample:
             v.addWidget(self._build_sample_banner(snapshot))
         elif replay_mode:
@@ -665,9 +722,395 @@ class TodayWorkspace(QWidget):
         v.addWidget(self._build_footer(snapshot, sample))
         scroll.setWidget(content)
         self.body_layout.addWidget(scroll)
+        self._apply_tactical_state()
 
         if self.state.selected_period_key in self._row_map:
             self._scroll_to_selected()
+
+    # ---- tactical live feeds (SPC outlook, approaching cell) ----------
+    def set_spc_risk(self, risk: SpcLocationRisk | None) -> None:
+        """Feed the active location's SPC outlook risk into the SPC pill."""
+        self._spc_risk = risk if isinstance(risk, SpcLocationRisk) else None
+        self._apply_tactical_state()
+
+    def set_approaching_cell(self, cell: StormCellTrack | None) -> None:
+        """Feed the nearest approaching tracked storm cell into the ETA pill."""
+        self._approaching_cell = cell if isinstance(cell, StormCellTrack) else None
+        self._apply_tactical_state()
+
+    def _apply_tactical_state(self) -> None:
+        if self.spc_pill is not None:
+            self.spc_pill.set_risk(self._spc_risk)
+        if self.cell_pill is not None:
+            self.cell_pill.set_cell(self._approaching_cell)
+
+    # ---- compact telemetry rail mode ----------------------------------
+    def _build_compact(self, snapshot: WeatherSnapshot, sample: bool, replay_mode: bool) -> None:
+        scroll = QScrollArea()
+        scroll.setObjectName("todayScroll")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        content = QWidget()
+        content.setObjectName("todayContent")
+        v = QVBoxLayout(content)
+        v.setContentsMargins(0, 0, 2, 8)
+        v.setSpacing(8)
+        v.addWidget(self._build_compact_current_card(snapshot, sample))
+        v.addWidget(self._build_compact_alert_card(snapshot))
+        v.addWidget(self._build_compact_dry_card(snapshot))
+        v.addWidget(self._build_compact_chart_card(snapshot))
+        v.addStretch(1)
+        scroll.setWidget(content)
+        self.body_layout.addWidget(scroll)
+        self._apply_tactical_state()
+
+    def _build_compact_empty_state(self, title: str, detail: str, *, loading: bool) -> None:
+        wrap = QWidget()
+        lay = QVBoxLayout(wrap)
+        lay.setContentsMargins(0, 8, 0, 0)
+        lay.setAlignment(Qt.AlignHCenter | Qt.AlignTop)
+        card = Card()
+        card.setObjectName("compactEmptyCard")
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(12, 12, 12, 12)
+        cl.setSpacing(6)
+        pill = Pill("LOADING" if loading else self.mode_pill.text() or "NO DATA",
+                    "amber" if loading else "muted")
+        cl.addWidget(pill, 0, Qt.AlignLeft)
+        t = QLabel(title)
+        t.setObjectName("emptyStateTitle")
+        t.setWordWrap(True)
+        t.setStyleSheet(f"color: {TEXT_PRIMARY}; font-size: 14px; font-weight: 700;")
+        cl.addWidget(t)
+        d = QLabel(detail)
+        d.setObjectName("emptyStateDetail")
+        d.setWordWrap(True)
+        d.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 11px;")
+        cl.addWidget(d)
+        if not loading:
+            retry = QPushButton("Retry")
+            retry.setProperty("role", "primary")
+            retry.clicked.connect(self.state.refresh)
+            cl.addWidget(retry, 0, Qt.AlignLeft)
+        lay.addWidget(card)
+        self.body_layout.addWidget(wrap)
+
+    def _build_compact_current_card(self, snapshot: WeatherSnapshot, sample: bool) -> QWidget:
+        card = Card()
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(12, 11, 12, 11)
+        lay.setSpacing(6)
+        top = QHBoxLayout()
+        sec = QLabel("CURRENT CONDITIONS")
+        sec.setObjectName("sectionTitle")
+        top.addWidget(sec)
+        top.addStretch(1)
+        if sample:
+            pill = Pill("SAMPLE", "amber")
+            pill.setObjectName("samplePill")
+            top.addWidget(pill)
+        lay.addLayout(top)
+
+        loc = QLabel(snapshot.location.label)
+        loc.setObjectName("currentLocation")
+        loc.setWordWrap(True)
+        loc.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 10px;")
+        lay.addWidget(loc)
+
+        tz = snapshot.timezone or snapshot.location.timezone or "UTC"
+        obs: Observation | None = snapshot.current
+        obs_status: FeedStatus = snapshot.observation_status
+        obs_available = obs is not None and obs_status.state != "unavailable"
+        units = self._units()
+
+        hero = QHBoxLayout()
+        hero.setSpacing(8)
+        temp_label = QLabel(_fmt_temp(obs.temperature_f if obs_available and obs else None,
+                                      degree_only=True, unit=units["temperature_unit"]))
+        temp_label.setObjectName("currentTemp")
+        temp_label.setStyleSheet(f"font-size: 46px; font-weight: 300; color: {TEXT_PRIMARY}; letter-spacing: -1.5px;")
+        hero.addWidget(temp_label, 0, Qt.AlignVCenter)
+        cond_col = QVBoxLayout()
+        cond_col.setSpacing(1)
+        condition = (obs.text_description if obs_available and obs and obs.text_description else
+                     ("Observation unavailable" if not obs_available else "Condition not reported"))
+        cond_label = QLabel(condition)
+        cond_label.setObjectName("currentCondition")
+        cond_label.setWordWrap(True)
+        cond_label.setStyleSheet("font-size: 12px; font-weight: 650; color: #dce8f4;")
+        cond_col.addWidget(cond_label)
+        if obs_available and obs:
+            feels_text = _fmt_temp(obs.feels_like_f, unit=units["temperature_unit"])
+            dew_text = _fmt_temp(obs.dewpoint_f, unit=units["temperature_unit"])
+            hero_note = QLabel(f"Feels like {feels_text} · Dew {dew_text}")
+            hero_note.setObjectName("heroFeelsLine")
+            hero_note.setWordWrap(True)
+            hero_note.setStyleSheet("color: #c9d7e5; font-size: 10px;")
+            cond_col.addWidget(hero_note)
+            age = format_age(obs.timestamp, utcnow())
+            obs_line = QLabel(f"Observed {format_local(obs.timestamp, tz)} · {age}")
+        else:
+            obs_line = QLabel("No station reading — missing is not zero.")
+        obs_line.setObjectName("observationLine")
+        obs_line.setWordWrap(True)
+        obs_line.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 9px;")
+        cond_col.addWidget(obs_line)
+        cond_col.addStretch(1)
+        hero.addLayout(cond_col, 1)
+        lay.addLayout(hero)
+
+        if obs_available and obs:
+            compass_row = QHBoxLayout()
+            compass_row.setSpacing(8)
+            compass = CompassWidget()
+            compass.setObjectName("windCompass")
+            compass.setFixedSize(62, 62)
+            direction_deg = _wind_direction_for(obs, snapshot, tz)
+            compass.set_wind(direction_deg, obs.wind_speed_mph, obs.wind_gust_mph,
+                             wind_unit=units["wind_unit"])
+            self.wind_compass = compass
+            compass_row.addWidget(compass)
+            wind_col = QVBoxLayout()
+            wind_col.setSpacing(1)
+            wind_val = QLabel(_fmt_wind(obs.wind_speed_mph, units["wind_unit"])
+                              + (f" G {_fmt_wind(obs.wind_gust_mph, units['wind_unit'])}" if obs.wind_gust_mph is not None else ""))
+            wind_val.setObjectName("compactWindValue")
+            wind_val.setStyleSheet(f"color: {TEXT_PRIMARY}; font-size: 13px; font-weight: 650;")
+            if direction_deg is None:
+                dir_text = "Direction not supplied"
+            else:
+                names = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"]
+                card_name = names[int((direction_deg + 11.25) // 22.5) % 16]
+                dir_text = f"From {card_name} ({direction_deg:.0f}°)"
+            wind_dir = QLabel(dir_text)
+            wind_dir.setObjectName("windDirectionValue")
+            wind_dir.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 10px;")
+            wind_dir.setWordWrap(True)
+            wind_col.addStretch(1)
+            wind_col.addWidget(wind_val)
+            wind_col.addWidget(wind_dir)
+            wind_col.addStretch(1)
+            compass_row.addLayout(wind_col, 1)
+            lay.addLayout(compass_row)
+            lay.addWidget(HLine())
+
+            grid = QGridLayout()
+            grid.setHorizontalSpacing(8)
+            grid.setVerticalSpacing(4)
+            metrics = [
+                ("HUMIDITY", "—" if obs.humidity_percent is None else f"{obs.humidity_percent:.0f}%"),
+                ("DEW POINT", _fmt_temp(obs.dewpoint_f, unit=units["temperature_unit"])),
+                ("BAROMETER", _fmt_pressure(obs.pressure_inhg, units["pressure_unit"])),
+            ]
+            for i, (name, value) in enumerate(metrics):
+                cell = QVBoxLayout()
+                cell.setSpacing(0)
+                k = QLabel(name)
+                k.setObjectName("metricLabel")
+                k.setStyleSheet(f"color: {MUTED}; font-size: 8px; font-weight: 700; letter-spacing: 0.8px;")
+                val = QLabel(value)
+                val.setObjectName("metricValue")
+                val.setProperty("metric", name.lower().replace(" ", "_"))
+                val.setStyleSheet(f"color: {TEXT_PRIMARY}; font-size: 12px; font-weight: 600;")
+                cell.addWidget(k)
+                cell.addWidget(val)
+                cell_w = QWidget()
+                cell_w.setLayout(cell)
+                grid.addWidget(cell_w, 0, i)
+            lay.addLayout(grid)
+
+            pills = QHBoxLayout()
+            pills.setSpacing(5)
+            sup = self._supplemental_for(snapshot)
+            aqi_badge = AqiBadge()
+            aqi_badge.set_aqi(getattr(sup, "us_aqi", None) if sup is not None else None)
+            self.aqi_badge = aqi_badge
+            pills.addWidget(aqi_badge)
+            uv_badge = UvBadge()
+            uv_badge.set_uv(getattr(sup, "uv_index", None) if sup is not None else None)
+            self.uv_badge = uv_badge
+            pills.addWidget(uv_badge)
+            pills.addStretch(1)
+            lay.addLayout(pills)
+            self.spc_pill = SpcRiskPill()
+            pills2 = QHBoxLayout()
+            pills2.setSpacing(5)
+            pills2.addWidget(self.spc_pill)
+            self.pressure_badge = PressureTrendBadge()
+            trend = self._pressure_delta(snapshot, obs)
+            self.pressure_badge.set_trend(trend, self._units()["pressure_unit"])
+            pills2.addWidget(self.pressure_badge)
+            pills2.addStretch(1)
+            lay.addLayout(pills2)
+        else:
+            detail = obs_status.detail or "The nearest station observation could not be retrieved."
+            unavail = QLabel(f"Observation unavailable — {detail}")
+            unavail.setObjectName("observationUnavailable")
+            unavail.setWordWrap(True)
+            unavail.setStyleSheet(
+                "background: #211a10; border: 1px solid #6b552c; border-radius: 8px; "
+                "color: #ffe2ad; font-size: 10px; padding: 6px;"
+            )
+            lay.addWidget(unavail)
+            self.spc_pill = SpcRiskPill()
+            lay.addWidget(self.spc_pill, 0, Qt.AlignLeft)
+        return card
+
+    def _pressure_delta(self, snapshot: WeatherSnapshot, obs: Observation) -> float | None:
+        """Real successive-reading pressure delta only; None when not available."""
+        if obs.pressure_inhg is None:
+            return None
+        place_id = getattr(snapshot.location, "id", "place")
+        stamp = to_utc(obs.timestamp) if obs.timestamp else utcnow()
+        history = self._pressure_history.setdefault(place_id, [])
+        if not history or history[-1][0] != stamp:
+            history.append((stamp, float(obs.pressure_inhg)))
+            del history[:-8]
+        if len(history) < 2:
+            return None
+        prev_t, prev_p = history[-2]
+        cur_t, cur_p = history[-1]
+        hours = (cur_t - prev_t).total_seconds() / 3600.0
+        if hours <= 0 or hours > 12:
+            return None
+        return cur_p - prev_p
+
+    def _build_compact_alert_card(self, snapshot: WeatherSnapshot) -> QWidget:
+        feed: AlertFeed | None = self.state.alerts
+        state_name = feed.state if feed is not None else "unavailable"
+        tz = snapshot.timezone or snapshot.location.timezone or "UTC"
+        loc = snapshot.location
+        loc_pair = (getattr(loc, "lat", None), getattr(loc, "lon", None))
+        current: list[OfficialAlert] = []
+        if state_name == "active" and feed is not None:
+            current = feed.current_alerts()
+        if current:
+            alert = current[0]
+            severe = SevereAlertMiniMapCard()
+            severe.setObjectName("severeAlertCard")
+            severe.set_alert(alert, tz=tz, location=loc_pair)
+            self.alert_minimap = severe.map
+            card = Card()
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(0, 0, 0, 0)
+            cl.setSpacing(6)
+            cl.addWidget(severe)
+            extra = (len(current) - 1)
+            if extra > 0:
+                more = QLabel(f"+{extra} more active official alert(s) in the Today tab")
+                more.setStyleSheet(f"color: {SEVERE_AMBER}; font-size: 10px;")
+                more.setContentsMargins(6, 0, 6, 0)
+                cl.addWidget(more)
+            self.cell_pill = StormCellPill()
+            cl.addWidget(self.cell_pill, 0, Qt.AlignLeft)
+            return card
+        # No active alert polygon: compact status card + approaching cell pill.
+        card = Card()
+        card.setObjectName("compactAlertCard")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(5)
+        sec = QLabel("OFFICIAL ALERTS")
+        sec.setObjectName("sectionTitle")
+        lay.addWidget(sec)
+        if state_name == "none":
+            msg, color = "No active alerts returned for this location.", TEXT_SECONDARY
+        elif state_name == "sample":
+            msg, color = "Sample city — official alerts not checked.", SEVERE_AMBER
+        elif state_name == "replay":
+            msg, color = "Historical replay — archived alerts are not current.", SEVERE_AMBER
+        else:
+            msg, color = "Alert feed unavailable — this is not an all-clear.", SEVERE_AMBER
+        status = QLabel(msg)
+        status.setObjectName("compactAlertStatus")
+        status.setWordWrap(True)
+        status.setStyleSheet(f"color: {color}; font-size: 11px;")
+        lay.addWidget(status)
+        self.cell_pill = StormCellPill()
+        lay.addWidget(self.cell_pill, 0, Qt.AlignLeft)
+        return card
+
+    def _build_compact_dry_card(self, snapshot: WeatherSnapshot) -> QWidget:
+        card = Card()
+        card.setObjectName("dryWindowCard")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(5)
+        sec = QLabel("CUSTOM DRY-WINDOW SOLVER")
+        sec.setObjectName("sectionTitle")
+        lay.addWidget(sec)
+        self.dry_preset_combo = QComboBox()
+        self.dry_preset_combo.setObjectName("dryPresetCombo")
+        presets = self._available_presets()
+        for preset in presets:
+            if self.dry_preset_combo.findText(preset.name) < 0:
+                self.dry_preset_combo.addItem(preset.name)
+        if self.dry_preset_combo.findText("Custom") < 0:
+            self.dry_preset_combo.addItem("Custom")
+        active_name = self._active_preset_name()
+        selected_obj = self._selected_preset_obj
+        if selected_obj is not None:
+            if self.dry_preset_combo.findText(selected_obj.name) < 0:
+                self.dry_preset_combo.addItem(selected_obj.name)
+            self.dry_preset_combo.setCurrentText(selected_obj.name)
+        elif self.dry_preset_combo.findText(active_name) >= 0:
+            self.dry_preset_combo.setCurrentText(active_name)
+        self.dry_preset_combo.setToolTip("Choose an outdoor activity preset.")
+        lay.addWidget(self.dry_preset_combo)
+
+        self.dry_result_headline = QLabel("")
+        self.dry_result_headline.setObjectName("dryWindowHeadline")
+        self.dry_result_headline.setWordWrap(True)
+        self.dry_result_headline.setStyleSheet("font-size: 15px; font-weight: 800; color: #22c55e;")
+        lay.addWidget(self.dry_result_headline)
+        self.dry_result_detail = QLabel("")
+        self.dry_result_detail.setObjectName("dryWindowDetail")
+        self.dry_result_detail.setWordWrap(True)
+        self.dry_result_detail.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 10px;")
+
+        heatbar = DryWindowHeatbar()
+        heatbar.setObjectName("dryWindowHeatbar")
+        self.heatbar = heatbar
+        lay.addWidget(heatbar)
+        lay.addWidget(self.dry_result_detail)
+
+        initial = selected_obj if selected_obj is not None else (
+            self._preset_for_name(active_name) if active_name != "Custom" else DryWindowPreset("Custom"))
+        self._dry_result = self._solve_preset(snapshot, initial)
+        self._show_dry_result(self._dry_result)
+        self.dry_preset_combo.currentTextChanged.connect(self._on_preset_combo_changed)
+        return card
+
+    def _build_compact_chart_card(self, snapshot: WeatherSnapshot) -> QWidget:
+        card = Card()
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(4)
+        sec = QLabel("COMPACT 48-HOUR")
+        sec.setObjectName("sectionTitle")
+        lay.addWidget(sec)
+        hint = QLabel("Temperature · Precip Probability")
+        hint.setObjectName("small")
+        lay.addWidget(hint)
+        tz = snapshot.timezone or snapshot.location.timezone or "UTC"
+        now = utcnow()
+        ordered = sorted(snapshot.hourly or [], key=lambda p: to_utc(p.start))
+        upcoming = [p for p in ordered if to_utc(p.end) > now][:48] or ordered[:48]
+        if not upcoming:
+            msg = QLabel("Forecast unavailable — charts need hourly periods.")
+            msg.setObjectName("chartsUnavailable")
+            msg.setWordWrap(True)
+            msg.setStyleSheet("color: #ffe2ad; font-size: 11px;")
+            lay.addWidget(msg)
+            return card
+        chart = SplineForecastChart()
+        chart.setObjectName("compactSplineChart")
+        chart.set_periods(upcoming, tz, temperature_unit=self._units()["temperature_unit"])
+        self.spline_chart = chart
+        self.forecast_chart = chart
+        lay.addWidget(chart)
+        return card
 
     # ---- empty / loading ---------------------------------------------
     def _build_empty_state(self, title: str, detail: str, *, loading: bool) -> None:
@@ -813,6 +1256,9 @@ class TodayWorkspace(QWidget):
         sec.setObjectName("sectionTitle")
         top.addWidget(sec)
         top.addStretch(1)
+        self.spc_pill = SpcRiskPill()
+        self.spc_pill.set_risk(self._spc_risk)
+        top.addWidget(self.spc_pill)
         if sup is not None and getattr(sup, "stale", False):
             top.addWidget(Pill("STALE", "amber"))
         lay.addLayout(top)
@@ -964,7 +1410,11 @@ class TodayWorkspace(QWidget):
     def _preset_from_controls(self) -> DryWindowPreset:
         name = self.dry_preset_combo.currentText().strip() if self.dry_preset_combo is not None else "Custom"
         if self.dry_max_pop_spin is None:
-            return DryWindowPreset(name=name)
+            if name and name != "Custom":
+                return self._preset_for_name(name)
+            if self._selected_preset_obj is not None:
+                return self._selected_preset_obj
+            return DryWindowPreset(name=name or "Custom")
         max_pop = float(self.dry_max_pop_spin.value())
         wind_v = float(self.dry_max_wind_spin.value()) if self.dry_max_wind_spin is not None else -1.0
         min_t = float(self.dry_min_temp_spin.value()) if self.dry_min_temp_spin is not None else -99.0
@@ -1135,21 +1585,57 @@ class TodayWorkspace(QWidget):
             preset=preset,
         )
 
+    def _heatbar_preset(self) -> DryWindowPreset:
+        name = self.dry_preset_combo.currentText() if self.dry_preset_combo is not None else self._active_preset_name()
+        if name == "Custom":
+            if self.dry_max_pop_spin is not None:
+                return self._preset_from_controls()
+            if self._selected_preset_obj is not None:
+                return self._selected_preset_obj
+            return DryWindowPreset(name="Custom")
+        return self._preset_for_name(name)
+
+    def _update_heatbar(self, result=None) -> None:
+        if self.heatbar is None:
+            return
+        snapshot = self.state.snapshot
+        if snapshot is None:
+            self.heatbar.set_periods([], "UTC")
+            return
+        tz = snapshot.timezone or snapshot.location.timezone or "UTC"
+        now = utcnow()
+        ordered = sorted(snapshot.hourly or [], key=lambda p: to_utc(p.start))
+        upcoming = [p for p in ordered if to_utc(p.end) > now] or ordered
+        self.heatbar.set_periods(upcoming, tz, preset=self._heatbar_preset(), now=now, result=result, limit=12)
+
     def _show_dry_result(self, result) -> None:
         if self.dry_result_headline is None or self.dry_result_detail is None:
             return
+        self._update_heatbar(result)
         if result is None:
             self.dry_result_headline.setText("No forecast periods available for the solver")
             self.dry_result_detail.setText("The solver needs hourly forecast periods with rain chance, wind and temperature.")
             return
-        self.dry_result_headline.setText(result.headline)
-        detail = result.explanation
+        if self.compact and self.heatbar is not None and self.heatbar.segments:
+            headline = self.heatbar.headline_text
+            if self.heatbar.window_text:
+                headline += f"  ·  {self.heatbar.window_text}"
+            self.dry_result_headline.setText(headline)
+            good = self.heatbar.good_count > 0
+            self.dry_result_headline.setStyleSheet(
+                f"font-size: 14px; font-weight: 800; color: {'#22c55e' if good else SEVERE_AMBER};"
+            )
+            detail = _short_detail(result.explanation, 180)
+        else:
+            self.dry_result_headline.setText(result.headline)
+            detail = result.explanation
         self.dry_result_detail.setText(detail)
         self.dry_result_detail.setToolTip(result.explanation)
 
     def _on_preset_combo_changed(self, name: str) -> None:
         if name == "Custom":
             self._selected_preset_obj = None
+            self._update_heatbar(self._dry_result)
             return
         preset = self._preset_for_name(name)
         self._selected_preset_obj = preset
@@ -1483,6 +1969,9 @@ class TodayWorkspace(QWidget):
             pill = Pill("HISTORICAL REPLAY", "amber")
         pill.setObjectName("alertStatePill")
         header.addWidget(pill)
+        self.cell_pill = StormCellPill()
+        self.cell_pill.set_cell(self._approaching_cell)
+        header.addWidget(self.cell_pill)
         lay.addLayout(header)
 
         title = QLabel()
@@ -1903,6 +2392,11 @@ class TodayWorkspace(QWidget):
         row = QHBoxLayout(holder)
         row.setContentsMargins(0, 0, 4, 4)
         row.setSpacing(9)
+        temp_by_date: dict = {}
+        for entry in snapshot.daily:
+            local_entry = to_local(entry.start, tz)
+            if entry.temperature_f is not None and local_entry is not None:
+                temp_by_date.setdefault(local_entry.date(), []).append(float(entry.temperature_f))
         for day in days:
             mini = Card(alt=True)
             mini.setObjectName("dailyCard")
@@ -1919,6 +2413,25 @@ class TodayWorkspace(QWidget):
             temp = QLabel(_fmt_temp(day.temperature_f, unit=units["temperature_unit"]))
             temp.setObjectName("dailyTemp")
             temp.setStyleSheet("font-size: 22px; font-weight: 600; color: #f3f7fb;")
+            local_day = to_local(day.start, tz)
+            day_temps = temp_by_date.get(local_day.date(), []) if local_day is not None else []
+            if day.temperature_f is not None and not day_temps:
+                day_temps = [float(day.temperature_f)]
+            lo_t = min(day_temps) if len(day_temps) >= 2 else None
+            hi_t = max(day_temps) if day_temps else day.temperature_f
+            range_bar = TempRangeBar()
+            range_bar.setObjectName("dailyTempRange")
+            range_bar.set_range(lo_t, hi_t, day.temperature_f, units["temperature_unit"])
+            if lo_t is not None and hi_t is not None:
+                range_text = (f"Lo {_fmt_temp(lo_t, degree_only=True, unit=units['temperature_unit'])} · "
+                              f"Hi {_fmt_temp(hi_t, degree_only=True, unit=units['temperature_unit'])}")
+            elif hi_t is not None:
+                range_text = f"Hi {_fmt_temp(hi_t, degree_only=True, unit=units['temperature_unit'])}"
+            else:
+                range_text = "Range unavailable"
+            range_label = QLabel(range_text)
+            range_label.setObjectName("dailyTempRangeLabel")
+            range_label.setStyleSheet("color: #8fa4ba; font-size: 9px;")
             rain = QLabel("Rain chance " + _fmt_pop(day.pop_percent))
             rain.setStyleSheet("color: #b9cce0; font-size: 11px;")
             if units["wind_unit"] == "mph":
@@ -1933,6 +2446,8 @@ class TodayWorkspace(QWidget):
             ml.addWidget(name)
             ml.addWidget(date)
             ml.addWidget(temp)
+            ml.addWidget(range_bar)
+            ml.addWidget(range_label)
             ml.addWidget(rain)
             ml.addWidget(wind)
             ml.addWidget(short)

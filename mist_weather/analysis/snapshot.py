@@ -49,6 +49,15 @@ def _alert_dict(alert: OfficialAlert) -> dict:
     }
 
 
+def _supplemental_dict(supplemental) -> dict | None:
+    if supplemental is None:
+        return None
+    from dataclasses import asdict, is_dataclass
+    sup = asdict(supplemental) if is_dataclass(supplemental) else dict(vars(supplemental))
+    sup["fetched_at"] = iso_utc(sup.get("fetched_at"))
+    return sup
+
+
 def build_snapshot(
     snapshot: WeatherSnapshot | None,
     alerts: AlertFeed | None = None,
@@ -59,6 +68,11 @@ def build_snapshot(
     *,
     max_hourly: int = 24,
     max_daily: int = 5,
+    supplemental=None,
+    app_mode=None,
+    saved_locations=None,
+    offline: bool | None = None,
+    radar_summary: dict | None = None,
 ) -> dict:
     """Return a JSON-serialisable context snapshot for the AI guide."""
     now = now or utcnow()
@@ -69,7 +83,13 @@ def build_snapshot(
         "timezone": "UTC",
         "units": "imperial",
         "mode": "unavailable",
+        "app_mode": "replay" if str(getattr(app_mode, "value", app_mode) or "").lower() == "replay" else "live",
+        "offline": bool(offline) if offline is not None else False,
+        "stale": False,
         "local_time": None,
+        "supplemental": None,
+        "saved_locations": [],
+        "preset": None,
         "data_freshness": {
             "forecast": {"state": "unavailable", "fetched_at": None, "age_seconds": None, "detail": "No forecast loaded.", "url": ""},
             "observation": {"state": "unavailable", "fetched_at": None, "age_seconds": None, "detail": "No observation loaded.", "url": ""},
@@ -99,7 +119,21 @@ def build_snapshot(
         data["timezone"] = tz
         data["units"] = snapshot.units
         data["mode"] = snapshot.mode
+        if str(getattr(app_mode, "value", app_mode) or "").lower() == "replay":
+            data["app_mode"] = "replay"
+        elif snapshot.mode == "sample":
+            data["app_mode"] = "replay"
+        data["offline"] = bool(offline) if offline is not None else False
+        data["stale"] = bool(
+            snapshot.mode == "cached"
+            or snapshot.forecast_status.state == "stale"
+            or snapshot.observation_status.state == "stale"
+        )
         data["local_time"] = format_local(now, tz, "%a %b %d, %Y %I:%M %p %Z").replace(" 0", " ")
+        sup = supplemental if supplemental is not None else getattr(snapshot, "supplemental", None)
+        data["supplemental"] = _supplemental_dict(sup)
+        if alerts is not None and alerts.state in {"stale"}:
+            data["stale"] = True
         data["data_freshness"]["forecast"] = _freshness(snapshot.forecast_status, now)
         data["data_freshness"]["observation"] = _freshness(snapshot.observation_status, now)
 
@@ -251,6 +285,38 @@ def build_snapshot(
             radar_info["selection"] = clean
         data["radar"] = radar_info
 
+    # Supplemental enrichment / mode metadata not tied to a snapshot object.
+    if supplemental is not None and data["supplemental"] is None:
+        data["supplemental"] = _supplemental_dict(supplemental)
+    if saved_locations is not None:
+        locs = []
+        for loc in saved_locations:
+            if loc is None:
+                continue
+            loc_id = getattr(loc, "id", "")
+            locs.append({
+                "id": loc_id,
+                "label": getattr(loc, "label", None) or getattr(loc, "name", ""),
+                "name": getattr(loc, "name", ""),
+                "region": getattr(loc, "region", ""),
+                "lat": getattr(loc, "lat", None),
+                "lon": getattr(loc, "lon", None),
+                "timezone": getattr(loc, "timezone", ""),
+                "active": bool(data["location"] and data["location"].get("id") == loc_id),
+            })
+        data["saved_locations"] = locs
+    if radar_summary is not None:
+        data["radar_summary"] = radar_summary
+    elif data.get("radar") is not None:
+        data["radar_summary"] = None
+    if snapshot is not None:
+        data["stale"] = bool(
+            data["stale"]
+            or (data["supplemental"] and data["supplemental"].get("stale"))
+            or snapshot.forecast_status.state == "stale"
+            or snapshot.observation_status.state == "stale"
+        )
+
     # Stable list of source IDs the guide may cite.
     ids: list[str] = []
 
@@ -273,6 +339,8 @@ def build_snapshot(
     if cursor is not None:
         for f in cursor.frames:
             add_id(f.source_id)
+    if data.get("supplemental"):
+        add_id(str(data["supplemental"].get("source_tag") or "open_meteo"))
     data["source_ids"] = ids
     return data
 

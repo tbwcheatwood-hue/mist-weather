@@ -7,10 +7,15 @@ from pathlib import Path
 
 import pytest
 
+from mist_weather.contracts import AlertFeed, OfficialAlert
 from mist_weather.analysis.alerts import (
+    alert_category,
+    alert_event_rank,
     build_alert_feed,
     classify_lifecycle,
+    diff_alert_lifecycles,
     parse_alert_feature,
+    should_notify,
     unavailable_alert_feed,
 )
 
@@ -182,3 +187,83 @@ def test_alert_id_falls_back_when_missing():
 def test_each_fixture_lifecycle(name, expected):
     a = parse_alert_feature(features(name)[0], now=NOW)
     assert a.lifecycle == expected
+
+
+# ---------------------------------------------------------------------------
+# Lifecycle change tracking and notification policy
+# ---------------------------------------------------------------------------
+def _alert(ident: str, event: str, *, message_type: str = "Alert", references=None,
+           description: str = "text", lifecycle: str = "active", area: str = "Test County") -> OfficialAlert:
+    return OfficialAlert(
+        id=ident, event=event, status="Actual", message_type=message_type,
+        severity="Severe", certainty="Likely", urgency="Immediate",
+        headline=event, description=description, instruction="Follow official guidance.",
+        sender_name="NWS Test", area_desc=area, issued=NOW, expires=datetime(2026, 6, 19, 3, 0, tzinfo=timezone.utc),
+        lifecycle=lifecycle, references=references or [],
+    )
+
+
+def test_diff_alert_lifecycles_new_updated_upgraded_cancelled():
+    watch = _alert("w1", "Severe Thunderstorm Watch", message_type="Alert")
+    warning_same = _alert("w1", "Severe Thunderstorm Warning", message_type="Update", description="new text")
+    warning_ref = _alert(
+        "w2", "Tornado Warning", message_type="Update",
+        references=[{"identifier": "w1"}], description="Tornado warning replaces watch",
+    )
+    # New
+    assert [(a.id, k) for a, k in diff_alert_lifecycles([], [watch], now=NOW)] == [("w1", "new")]
+    # Same ID, rank upgrades Watch -> Warning = upgraded even with new text.
+    assert [(a.id, k) for a, k in diff_alert_lifecycles([watch], [warning_same], now=NOW)] == [("w1", "upgraded")]
+    # New ID referencing the previous alert with higher rank = upgraded.
+    assert [(a.id, k) for a, k in diff_alert_lifecycles([watch], [warning_ref], now=NOW)] == [("w2", "upgraded")]
+    # Update without an upgrade = updated.
+    old_warn = _alert("x1", "Severe Thunderstorm Warning", description="old")
+    new_warn = _alert("x1", "Severe Thunderstorm Warning", message_type="Update", description="new")
+    assert [(a.id, k) for a, k in diff_alert_lifecycles([old_warn], [new_warn], now=NOW)] == [("x1", "updated")]
+    # Identical alert produces no change rows.
+    assert diff_alert_lifecycles([old_warn], [old_warn], now=NOW) == []
+    # Explicit cancel record = cancelled.
+    cancel = _alert("w1", "Severe Thunderstorm Warning", message_type="Cancel", lifecycle="cancelled")
+    assert [(a.id, k) for a, k in diff_alert_lifecycles([watch], [cancel], now=NOW)] == [("w1", "cancelled")]
+
+
+def test_diff_alert_lifecycles_removed_and_expired_and_noncurrent_feeds():
+    a = _alert("a1", "Flash Flood Warning")
+    b = _alert("a2", "Flood Advisory")
+    # Disappearing from a successful feed counts as cancelled.
+    assert [(x.id, k) for x, k in diff_alert_lifecycles([a, b], [a], now=NOW)] == [("a2", "cancelled")]
+    # Expired in the current list is not a new/current change.
+    expired = _alert("e1", "Tornado Warning")
+    expired.expires = datetime(2026, 6, 18, 20, 0, tzinfo=timezone.utc)
+    assert diff_alert_lifecycles([], [expired], now=NOW) == []
+    # Non-current feeds never notify or diff.
+    for state_name in ("replay", "sample", "unavailable"):
+        cur = AlertFeed(state=state_name, alerts=[a], fetched_at=NOW)
+        assert diff_alert_lifecycles([], cur, now=NOW) == []
+    assert diff_alert_lifecycles([a], None, now=NOW) == []
+
+
+def test_should_notify_only_new_or_upgraded_watches_and_warnings():
+    class Cfg:
+        notify_warning = True
+        notify_watch = True
+        notify_advisories = False
+
+    warn = _alert("w", "Tornado Warning")
+    watch = _alert("t", "Tornado Watch")
+    adv = _alert("d", "Dense Fog Advisory")
+    assert alert_category(warn) == "warning" and alert_event_rank(warn) == 3
+    assert alert_category(watch) == "watch" and alert_event_rank(watch) == 2
+    assert alert_category(adv) == "advisory" and alert_event_rank(adv) == 1
+    assert should_notify(warn, "new", Cfg()) is True
+    assert should_notify(warn, "upgraded", Cfg()) is True
+    assert should_notify(watch, "new", Cfg()) is True
+    assert should_notify(watch, "upgraded", Cfg()) is True
+    assert should_notify(adv, "new", Cfg()) is False
+    assert should_notify(warn, "updated", Cfg()) is False
+    assert should_notify(warn, "cancelled", Cfg()) is False
+    Cfg.notify_warning = False
+    assert should_notify(warn, "new", Cfg()) is False
+    Cfg.notify_warning = True
+    Cfg.notify_advisories = True
+    assert should_notify(adv, "new", Cfg()) is True

@@ -5,7 +5,7 @@ from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from mist_weather.analysis.dry_window import find_driest_two_hour_window
-from mist_weather.contracts import HourlyPeriod
+from mist_weather.contracts import DryWindowPreset, HourlyPeriod
 from mist_weather.util import iso_utc
 
 TZ = ZoneInfo("America/Denver")
@@ -159,3 +159,116 @@ def test_used_period_keys_are_utc_iso():
     r = find_driest_two_hour_window(_periods(day, {12: 20, 13: 20, 14: 5, 15: 10, 16: 60, 17: 70}),
                                     "Cedar Valley, CO", "America/Denver", now=_now_local(2026, 6, 18, 11, 0))
     assert r.used_period_keys == ["2026-06-18T20:00:00Z", "2026-06-18T21:00:00Z"]
+
+
+# ---------------------------------------------------------------------------
+# Custom outdoor presets
+# ---------------------------------------------------------------------------
+def _detailed_periods(day: date, specs: dict[int, dict]) -> list[HourlyPeriod]:
+    out = []
+    for h in range(12, 18):
+        spec = specs.get(h, {})
+        if spec.get("skip"):
+            continue
+        start_local = datetime(day.year, day.month, day.day, h, 0, tzinfo=TZ)
+        out.append(HourlyPeriod(
+            start=start_local.astimezone(ZoneInfo("UTC")),
+            end=(start_local + timedelta(hours=1)).astimezone(ZoneInfo("UTC")),
+            temperature_f=spec.get("temp", 70.0),
+            pop_percent=spec.get("pop", 10.0),
+            wind_speed_mph=spec.get("wind", 5.0),
+            wind_gust_mph=spec.get("gust"),
+            short_forecast="Test",
+            source_id=f"test:{day.isoformat()}-{h}",
+        ))
+    return out
+
+
+def test_preset_limits_choose_eligible_window_and_report_rejections():
+    day = date(2026, 6, 18)
+    hourly = _detailed_periods(day, {
+        12: {"pop": 5}, 13: {"pop": 5}, 14: {"pop": 60},
+        15: {"pop": 10}, 16: {"pop": 10}, 17: {"pop": 90},
+    })
+    preset = DryWindowPreset("Yard / Mowing", max_precip_prob=20, max_wind_mph=15,
+                             min_temp_f=50, max_temp_f=95, min_duration_hours=2)
+    r = find_driest_two_hour_window(hourly, "Cedar Valley, CO", "America/Denver",
+                                    now=_now_local(2026, 6, 18, 11, 0), preset=preset)
+    assert r.status == "best" and r.best is not None
+    assert (r.best.start_local.hour, r.best.end_local.hour) == (12, 14)
+    assert "Yard / Mowing" in r.headline and "12:00 PM–2:00 PM" in r.headline
+    assert r.preset_name == "Yard / Mowing"
+    assert r.preset_limits["max_precip_prob"] == 20
+    rejected = [c for c in r.candidates if not c.eligible]
+    assert rejected and all(any("exceeds" in why.get("reason", "") if isinstance(why, dict) else "exceeds" in why
+                                for why in c.rejections) for c in rejected)
+    assert any("does not meet Yard / Mowing limits" in o.reason for o in r.omitted)
+    assert "not a guarantee" in r.explanation.lower()
+    assert len(r.used_period_keys) == 2
+
+
+def test_preset_wind_temperature_and_missing_constraints_reject_honestly():
+    day = date(2026, 6, 18)
+    hourly = _detailed_periods(day, {
+        12: {"pop": 10, "wind": 5, "temp": 40},
+        13: {"pop": 10, "wind": 5, "temp": 70},
+        14: {"pop": 10, "wind": 30, "temp": 70},
+        15: {"pop": 10, "wind": 5, "temp": 70},
+        16: {"pop": 10, "wind": 5, "temp": 70},
+        17: {"pop": 10, "wind": 5, "temp": 70},
+    })
+    preset = DryWindowPreset("Custom", max_precip_prob=20, max_wind_mph=15,
+                             min_temp_f=50, max_temp_f=95, min_duration_hours=2)
+    r = find_driest_two_hour_window(hourly, "Cedar Valley, CO", "America/Denver",
+                                    now=_now_local(2026, 6, 18, 11, 0), preset=preset)
+    assert r.status == "best" and r.best is not None
+    assert (r.best.start_local.hour, r.best.end_local.hour) == (15, 17)
+    reasons = " | ".join(reason for c in r.candidates for reason in c.rejections)
+    assert "below 50°F" in reasons
+    assert "wind 30 mph exceeds 15 mph" in reasons
+    # Missing wind is never treated as 0 mph; affected windows are excluded.
+    hourly_missing = _detailed_periods(day, {
+        12: {"pop": 10, "wind": None},
+        13: {"pop": 10, "wind": 5}, 14: {"pop": 10, "wind": 5},
+        15: {"pop": 10, "wind": 5}, 16: {"pop": 10, "wind": 5},
+        17: {"pop": 10, "wind": 5},
+    })
+    r2 = find_driest_two_hour_window(hourly_missing, "Cedar Valley, CO", "America/Denver",
+                                     now=_now_local(2026, 6, 18, 11, 0),
+                                     preset=DryWindowPreset("Custom", max_precip_prob=20, max_wind_mph=15,
+                                                            min_duration_hours=2))
+    assert r2.best is not None and r2.best.start_local.hour == 13
+    w12 = [c for c in r2.candidates if c.start_local.hour == 12][0]
+    assert not w12.eligible and any("wind speed missing" in reason for reason in w12.rejections)
+
+
+def test_preset_no_matching_window_reports_honest_failure():
+    day = date(2026, 6, 18)
+    hourly = _detailed_periods(day, {h: {"pop": 50} for h in range(12, 18)})
+    preset = DryWindowPreset("Dry limits", max_precip_prob=1, min_duration_hours=2)
+    r = find_driest_two_hour_window(hourly, "Cedar Valley, CO", "America/Denver",
+                                    now=_now_local(2026, 6, 18, 11, 0), preset=preset)
+    assert r.status == "no_matching_window"
+    assert r.best is None and r.candidates and all(not c.eligible for c in r.candidates)
+    assert "No 2-hour window meets Dry limits limits" in r.headline
+    assert "None met all limits" in r.explanation
+    assert "not a guarantee" in r.explanation.lower()
+    assert r.used_period_keys == []
+
+
+def test_preset_supports_one_hour_minimum_duration():
+    day = date(2026, 6, 18)
+    hourly = _detailed_periods(day, {
+        12: {"pop": 30}, 13: {"pop": 5}, 14: {"pop": 40},
+        15: {"pop": 40}, 16: {"pop": 40}, 17: {"pop": 40},
+    })
+    preset = DryWindowPreset("Dog Walk", max_precip_prob=25, max_wind_mph=20,
+                             min_temp_f=20, max_temp_f=95, min_duration_hours=1)
+    r = find_driest_two_hour_window(hourly, "Cedar Valley, CO", "America/Denver",
+                                    now=_now_local(2026, 6, 18, 11, 0), preset=preset)
+    assert r.status == "best" and r.best is not None
+    assert (r.best.start_local.hour, r.best.end_local.hour) == (13, 14)
+    assert "Dog Walk" in r.headline and "1:00 PM–2:00 PM" in r.headline
+    assert r.best.duration_hours == 1 and len(r.used_period_keys) == 1
+    assert r.best.pop_first == r.best.pop_second == 5
+    assert len(r.candidates) == 6

@@ -22,17 +22,19 @@ from PySide6.QtWidgets import QApplication, QFrame, QLabel, QPushButton  # noqa:
 from mist_weather.analysis.alerts import build_alert_feed  # noqa: E402
 from mist_weather.contracts import (  # noqa: E402
     AlertFeed,
+    DryWindowPreset,
     FeedStatus,
     HourlyPeriod,
     Observation,
     OfficialAlert,
+    SupplementalMetrics,
 )
 from mist_weather.providers.fixtures import sample_weather_bundle  # noqa: E402
 from mist_weather.providers.places import PLACES, SAMPLE_PLACE  # noqa: E402
 from mist_weather.state import AppState  # noqa: E402
 from mist_weather.ui.theme import apply_theme  # noqa: E402
-from mist_weather.ui.today import TodayWorkspace, compute_next_shift  # noqa: E402
-from mist_weather.ui.widgets import Pill  # noqa: E402
+from mist_weather.ui.today import TodayWorkspace, aqi_category, compute_next_shift  # noqa: E402
+from mist_weather.ui.widgets import CompassWidget, Pill, SunProgressBar  # noqa: E402
 from mist_weather.util import iso_utc, utcnow  # noqa: E402
 
 TZ_DENVER = ZoneInfo("America/Denver")
@@ -501,3 +503,165 @@ def test_compute_next_shift_rain_missing_wind_and_none():
     assert compute_next_shift([], "America/Denver", now) is None
     past = [local_hour_period(17, 12, pop=10, wind=5)]
     assert compute_next_shift(past, "America/Denver", now) is None
+
+
+# ---------------------------------------------------------------------------
+# Daily-driver upgrades: supplemental metrics, compass, charts, presets
+# ---------------------------------------------------------------------------
+def test_supplemental_aqi_uv_sunrise_render_and_missing_values_are_dashes(app, tmp_path):
+    state = make_sample_state(tmp_path)
+    now = utcnow()
+    state.snapshot.supplemental = SupplementalMetrics(
+        us_aqi=42, pm25=8.2, ozone=71.0, uv_index=6.4,
+        sunrise=iso_utc(now - timedelta(hours=2)), sunset=iso_utc(now + timedelta(hours=4)),
+        daylight_duration=21600, precip_24h_in=0.12, precip_48h_in=0.30,
+        source_tag="open-meteo", fetched_at=now,
+    )
+    workspace = make_workspace(app, state)
+    assert "AQI 42 · Good" == workspace.findChild(Pill, "aqiPill").text()
+    assert "8.2" in workspace.findChild(QLabel, "aqiPollutantLine").text()
+    assert "Ozone 71" in workspace.findChild(QLabel, "aqiPollutantLine").text()
+    assert "UV 6.4 · High" == workspace.findChild(QLabel, "uvLabel").text()
+    assert "24h rain 0.12 in" in workspace.findChild(QLabel, "precipTotalsLine").text()
+    sun_line = workspace.findChild(QLabel, "sunTimesLabel").text()
+    assert "Sunrise" in sun_line and "Sunset" in sun_line and "—" not in sun_line
+    bar = workspace.findChild(SunProgressBar, "sunProgress")
+    assert bar is not None and bar.fraction is not None and bar.is_daytime is True
+    assert "Open-Meteo" in workspace.findChild(QLabel, "supplementalSourceLine").text()
+
+    # Missing enrichment must show em dashes, never zero.
+    state.snapshot.supplemental = SupplementalMetrics()
+    state.snapshotChanged.emit()
+    flush(app)
+    assert workspace.findChild(Pill, "aqiPill").text() == "AQI —"
+    assert workspace.findChild(QLabel, "uvLabel").text() == "UV —"
+    poll = workspace.findChild(QLabel, "aqiPollutantLine").text()
+    assert "PM2.5 —" in poll and "Ozone —" in poll and "0" not in poll.replace("PM2.5", "")
+    bar = workspace.findChild(SunProgressBar, "sunProgress")
+    assert bar.fraction is None
+    assert "—" in workspace.findChild(QLabel, "sunTimesLabel").text()
+    # AQI category boundaries.
+    assert aqi_category(0)[0] == "Good" and aqi_category(100)[0] == "Moderate"
+    assert aqi_category(101)[0] == "Unhealthy for sensitive groups"
+    assert aqi_category(151)[0] == "Unhealthy" and aqi_category(301)[0] == "Hazardous"
+    assert aqi_category(None)[0] == "AQI —"
+
+
+def test_compass_pressure_trend_charts_and_expandable_daily_cards(app, tmp_path):
+    state = make_sample_state(tmp_path)
+    obs = state.snapshot.current
+    assert obs is not None
+    obs.wind_direction_deg = 315.0
+    workspace = make_workspace(app, state)
+    compass = workspace.findChild(CompassWidget, "windCompass")
+    assert compass is not None and compass.direction_deg == 315.0
+    assert "From NW" in workspace.findChild(QLabel, "windDirectionValue").text()
+    assert "needs another reading" in workspace.findChild(QLabel, "pressureTrend").text()
+
+    # A real second reading with higher pressure produces a rising trend; no invented history.
+    old_stamp = obs.timestamp
+    old_pressure = obs.pressure_inhg if obs.pressure_inhg is not None else 29.90
+    obs.pressure_inhg = old_pressure
+    state.snapshotChanged.emit()
+    flush(app)
+    obs.timestamp = old_stamp + timedelta(hours=1)
+    obs.pressure_inhg = old_pressure + 0.04
+    state.snapshotChanged.emit()
+    flush(app)
+    trend = workspace.findChild(QLabel, "pressureTrend").text()
+    assert "▲" in trend and "rising" in trend
+
+    # Charts paint offscreen with real data and count missing values honestly.
+    curve = workspace.forecast_chart
+    wind = workspace.wind_chart
+    assert curve is not None and wind is not None
+    assert curve.period_count() > 0 and wind.periods
+    assert not curve.grab().toImage().isNull() and not wind.grab().toImage().isNull()
+    assert curve.missing_pop_count >= 1  # sample fixture has a deliberate missing 4 PM rain chance
+    workspace.resize(1100, 800)
+    flush(app)
+    assert not curve.grab().toImage().isNull()
+
+    # 7-day cards expand details on click.
+    details = workspace.findChildren(QPushButton, "dailyDetailsButton")
+    assert details
+    detail = workspace.findChild(QLabel, "dailyDetail")
+    assert detail is not None and detail.isHidden()
+    details[0].click()
+    flush(app)
+    assert not detail.isHidden() and details[0].isChecked()
+    assert "Hide details" in details[0].text()
+    details[0].click()
+    flush(app)
+    assert detail.isHidden()
+
+
+def test_dry_window_preset_controls_apply_highlight_and_save(app, tmp_path):
+    state = make_sample_state(tmp_path)
+    workspace = make_workspace(app, state)
+    assert workspace.dry_preset_combo is not None
+    names = [workspace.dry_preset_combo.itemText(i) for i in range(workspace.dry_preset_combo.count())]
+    for expected in ("Yard / Mowing", "Dog Walk", "Commute", "Outdoor Project / Grilling", "Custom"):
+        assert expected in names
+    assert workspace.findChild(QLabel, "dryWindowHeadline").text()
+
+    # Select Custom with wide-open limits and a 1-hour minimum duration.
+    workspace.dry_preset_combo.setCurrentText("Custom")
+    flush(app)
+    workspace._load_preset_controls(DryWindowPreset("Custom", 100.0, None, None, None, 1))
+    workspace.findChild(QPushButton, "dryApplyButton").click()
+    flush(app)
+    result = workspace._dry_result
+    assert result is not None and result.status == "best" and result.best is not None
+    keys = list(result.used_period_keys)
+    assert len(keys) == 1
+    assert state.highlight_period_keys == set(keys)
+    assert state.selected_period_key == keys[0]
+    rows = hourly_rows(workspace)
+    highlighted = [r for r in rows if r.property("highlight")]
+    assert len(highlighted) == 1 and highlighted[0].property("periodKey") == keys[0]
+    assert "not a guarantee" in workspace.findChild(QLabel, "dryWindowDetail").text().lower()
+
+    # Saving persists the edited preset.
+    workspace.findChild(QPushButton, "drySaveButton").click()
+    flush(app)
+    saved = state.cache.get_setting("dry_window_preset", {})
+    assert saved.get("name") == "Custom" and saved.get("min_duration_hours") == 1
+    assert saved.get("max_wind_mph") is None
+
+    # A 0% rain-chance limit cannot match the fixture's non-zero periods; highlights clear honestly.
+    workspace.dry_preset_combo.setCurrentText("Custom")
+    flush(app)
+    workspace._load_preset_controls(DryWindowPreset("Custom", 0.0, None, None, None, 2))
+    workspace.dry_max_pop_spin.setValue(0.0)
+    workspace.dry_duration_spin.setValue(2)
+    workspace.findChild(QPushButton, "dryApplyButton").click()
+    flush(app)
+    result = workspace._dry_result
+    assert result is not None
+    if result.status == "no_matching_window":
+        assert state.highlight_period_keys == set()
+        assert "No 2-hour window meets Custom limits" in workspace.dry_result_headline.text()
+    else:
+        assert result.best is not None and result.best.max_pop == 0
+
+
+def test_unconfigured_live_state_shows_setup_not_fixture(app, tmp_path):
+    state = AppState(home=tmp_path, offline=True, place_id=SAMPLE_PLACE.id)
+    state.snapshot = None
+    state.alerts = None
+    state.weather_loading = False
+    state.weather_error = ""
+    state.location_configured = False
+    workspace = make_workspace(app, state)
+    requested = []
+    workspace.locationSearchRequested.connect(lambda: requested.append(True))
+    assert workspace.mode_pill.text() == "SET LOCATION"
+    assert workspace.findChild(QLabel, "emptyStateTitle").text() == "Set your home location"
+    assert workspace.findChild(QLabel, "sampleBannerText") is None
+    assert workspace.findChild(QLabel, "currentTemp") is None
+    btn = workspace.findChild(QPushButton, "openLocationSearchButton")
+    assert btn is not None
+    btn.click()
+    flush(app)
+    assert requested == [True]

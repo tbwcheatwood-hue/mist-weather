@@ -56,18 +56,23 @@ def _check() -> int:
             print(f"local AI {name}: {'reachable' if r.ok else 'not ready (HTTP %s)' % r.status_code}")
         except Exception:
             print(f"local AI {name}: not running (optional)")
-    print("display: " + ("available" if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY") else "not set (GUI needs a display)"))
+    print("display: " + ("available" if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY") or os.environ.get("QT_QPA_PLATFORM") else "not set (GUI needs a display)"))
     return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
+    from . import __version__
     ap = argparse.ArgumentParser(
         prog="mist-weather",
         description="MIST — Meteorological Insight and Sky Tracking. Native weather workstation, storm lab and local AI guide.",
     )
-    ap.add_argument("--version", action="version", version="mist-weather 0.1.0")
+    ap.add_argument("--version", action="version", version=f"mist-weather {__version__}")
     ap.add_argument("--offline", action="store_true", help="use cached weather only; storm replay always works offline")
-    ap.add_argument("--place", metavar="PLACE_ID", help="start at a built-in place ID, e.g. denver-co or sample-cedar-valley")
+    ap.add_argument("--place", metavar="PLACE_ID", help="start at a saved/built-in place ID, e.g. denver-co")
+    ap.add_argument("--location", metavar="QUERY", help='search live geocoding at startup: US ZIP, "City, ST", or "lat, lon"')
+    ap.add_argument("--demo", "--replay", dest="replay", action="store_true",
+                    help="explicit non-live REPLAY MODE using the labelled sample city/historical pack")
+    ap.add_argument("--minimized", action="store_true", help="start minimized (to the system tray when available)")
     ap.add_argument("--home", metavar="DIR", help="override the data directory (default: ~/.local/share/mist-weather or MIST_HOME)")
     ap.add_argument("--no-3d", action="store_true", help="force the 2D vertical-slice fallback in Storm Lab")
     ap.add_argument("--smoke", action="store_true", help="open the window, wait briefly for data, then exit 0")
@@ -90,6 +95,9 @@ def main(argv: list[str] | None = None) -> int:
         place_id=args.place,
         home=args.home,
         smoke=args.smoke,
+        replay=bool(args.replay),
+        location_query=args.location,
+        minimized=bool(args.minimized),
     )
 
 

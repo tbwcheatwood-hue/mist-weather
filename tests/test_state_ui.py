@@ -9,9 +9,20 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import pytest  # noqa: E402
 from PySide6.QtWidgets import QApplication, QLabel  # noqa: E402
 
+from datetime import datetime, timedelta, timezone  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
+
+from mist_weather.contracts import (  # noqa: E402
+    AlertFeed,
+    AppMode,
+    DataProvenance,
+    OfficialAlert,
+    SavedLocation,
+)
 from mist_weather.providers.places import PLACES, SAMPLE_PLACE  # noqa: E402
 from mist_weather.state import AppState  # noqa: E402
-from mist_weather.ui.main_window import MainWindow  # noqa: E402
+from mist_weather.cli import build_parser  # noqa: E402
+from mist_weather.ui.main_window import LocationDialog, MainWindow, SettingsDialog  # noqa: E402
 from mist_weather.ui.storm_lab import StormLabWorkspace  # noqa: E402
 from mist_weather.ui.theme import apply_theme  # noqa: E402
 from mist_weather.util import iso_utc  # noqa: E402
@@ -258,5 +269,358 @@ def test_presentation_keeps_mode_provenance_and_timeline(qapp, tmp_path):
         pump(60)
         assert window.top_bar.isVisible() and window.timeline_controls.isVisible()
         assert window.ai_pane.isVisible() and window.storm.controls.isVisible()
+    finally:
+        close_window(window, state)
+
+
+# ---------------------------------------------------------------------------
+# Daily-driver shell: settings, locations, polling, notifications, CLI flags
+# ---------------------------------------------------------------------------
+def test_settings_dialog_round_trip_and_apply_to_state_and_timers(qapp, tmp_path, monkeypatch):
+    monkeypatch.setenv("MIST_DISABLE_POLLING", "1")
+    monkeypatch.setenv("MIST_DISABLE_TRAY", "1")
+    monkeypatch.setenv("MIST_DISABLE_NOTIFY", "1")
+    dialog = SettingsDialog(None)
+    vals = dialog.values()
+    assert vals["temperature_unit"] == "F" and vals["wind_unit"] == "mph"
+    assert vals["poll_alerts_seconds"] == 120
+    assert vals["poll_radar_seconds"] == 300
+    assert vals["poll_forecast_seconds"] == 600
+    assert vals["ai_enabled"] is False and vals["notify_warning"] is True
+    assert vals["notify_advisories"] is False
+    # Edit every group through the real widgets.
+    dialog.temperature_combo.setCurrentIndex(dialog.temperature_combo.findData("C"))
+    dialog.wind_combo.setCurrentIndex(dialog.wind_combo.findData("kmh"))
+    dialog.pressure_combo.setCurrentIndex(dialog.pressure_combo.findData("hPa"))
+    dialog.distance_combo.setCurrentIndex(dialog.distance_combo.findData("km"))
+    dialog.precip_combo.setCurrentIndex(dialog.precip_combo.findData("mm"))
+    dialog.poll_alerts_spin.setValue(90)
+    dialog.poll_radar_spin.setValue(240)
+    dialog.poll_forecast_spin.setValue(480)
+    dialog.ai_enabled_check.setChecked(True)
+    dialog.ai_provider_combo.setCurrentIndex(dialog.ai_provider_combo.findData("lm_studio"))
+    dialog.ai_base_url_edit.setText("http://192.168.1.50:1234/v1")
+    dialog.ai_model_edit.setText("qwen-test")
+    dialog.ai_timeout_spin.setValue(45)
+    dialog.notify_advisories_check.setChecked(True)
+    dialog.minimize_to_tray_check.setChecked(True)
+    vals = dialog.values()
+    assert vals["temperature_unit"] == "C" and vals["wind_unit"] == "kmh"
+    assert vals["pressure_unit"] == "hPa" and vals["distance_unit"] == "km" and vals["precip_unit"] == "mm"
+    assert vals["poll_alerts_seconds"] == 90 and vals["ai_provider"] == "lm_studio"
+    assert vals["ai_base_url"] == "http://192.168.1.50:1234/v1" and vals["ai_model"] == "qwen-test"
+    assert vals["notify_advisories"] is True and vals["minimize_to_tray"] is True
+
+    # Loading an existing config reflects its values.
+    cfg = SimpleNamespace(temperature_unit="C", wind_unit="ms", poll_alerts_seconds=75,
+                          ai_enabled=True, ai_provider="ollama", ai_base_url="http://127.0.0.1:11434",
+                          ai_model="m1", notify_watch=False, close_to_tray=True)
+    d2 = SettingsDialog(cfg)
+    assert d2.values()["temperature_unit"] == "C" and d2.values()["wind_unit"] == "ms"
+    assert d2.values()["poll_alerts_seconds"] == 75 and d2.values()["ai_enabled"] is True
+    assert d2.values()["notify_watch"] is False and d2.values()["close_to_tray"] is True
+
+    # Apply to a live-ish shell: base AppState has no config, so setters/cache are used.
+    state = AppState(home=tmp_path, offline=True, place_id=SAMPLE_PLACE.id)
+    window = MainWindow(state)
+    window.show()
+    try:
+        assert wait_until(lambda: state.snapshot is not None and not state.weather_loading)
+        window._apply_settings(vals)
+        pump(60)
+        assert int(window._alert_timer.interval()) == 90_000
+        assert int(window._radar_timer.interval()) == 240_000
+        assert int(window._forecast_timer.interval()) == 480_000
+        assert state.ai_enabled is True and state.ai_model == "qwen-test"
+        assert state.ai_provider == "lm_studio"
+        assert state.cache.get_setting("ai_model") == "qwen-test"
+        assert window.statusBar().currentMessage().startswith("Settings saved")
+    finally:
+        close_window(window, state)
+
+
+def test_location_dialog_search_add_and_manage_with_fake_state(qapp):
+    now = datetime.now(timezone.utc)
+    saved = [
+        SavedLocation(id="a", name="Alpha", region="GA", lat=33.0, lon=-84.0, is_home=True, pinned=True),
+        SavedLocation(id="b", name="Beta", region="GA", lat=34.0, lon=-85.0, is_home=False, pinned=True),
+    ]
+    calls = {"search": [], "added": [], "switched": [], "home": [], "pin": [], "removed": [], "order": []}
+    found = SavedLocation(id="30132", name="Dallas", region="GA", lat=33.92, lon=-84.84,
+                          timezone="America/New_York", zip_code="30132")
+
+    class FakeState:
+        def __init__(self):
+            self.saved_locations = saved
+            self.place = saved[0]
+            self.cache = None
+            self.config = None
+            self.location_configured = True
+
+        def search_places(self, query, callback):
+            calls["search"].append(query)
+            callback([found], "")
+
+        def add_saved_location(self, loc):
+            calls["added"].append(loc)
+            if all(x.id != loc.id for x in self.saved_locations):
+                self.saved_locations.append(loc)
+            return loc
+
+        def switch_location(self, lid):
+            calls["switched"].append(lid)
+            self.place = next((x for x in self.saved_locations if x.id == lid), self.place)
+
+        def set_home_location(self, lid):
+            calls["home"].append(lid)
+            for x in self.saved_locations:
+                x.is_home = x.id == lid
+
+        def pin_location(self, lid, pinned=True):
+            calls["pin"].append((lid, pinned))
+            for x in self.saved_locations:
+                if x.id == lid:
+                    x.pinned = pinned
+
+        def remove_saved_location(self, lid):
+            calls["removed"].append(lid)
+            self.saved_locations = [x for x in self.saved_locations if x.id != lid]
+
+        def reorder_locations(self, ids):
+            calls["order"].append(list(ids))
+            by_id = {x.id: x for x in self.saved_locations}
+            self.saved_locations = [by_id[i] for i in ids]
+
+    fake = FakeState()
+    dialog = LocationDialog(fake)
+    dialog.show()
+    try:
+        assert dialog.saved_list.count() == 2
+        assert "HOME" in dialog.saved_list.item(0).text()
+        dialog.search_edit.setText("30132")
+        dialog.search_btn.click()
+        qapp.processEvents()
+        assert calls["search"] == ["30132"]
+        assert dialog.results_list.count() == 1 and "Dallas" in dialog.results_list.item(0).text()
+        assert dialog.add_btn.isEnabled()
+        dialog.add_btn.click()
+        qapp.processEvents()
+        assert calls["added"] == [found] and calls["switched"] == ["30132"]
+        assert dialog.saved_list.count() == 3
+        assert "Added and switched" in dialog.status_label.text()
+
+        # Select first saved row and exercise Set home / pin / move / delete.
+        dialog.saved_list.setCurrentRow(0)
+        qapp.processEvents()
+        dialog.home_btn.click()
+        dialog.pin_btn.click()
+        dialog.down_btn.click()
+        qapp.processEvents()
+        assert calls["home"] == ["a"]
+        assert calls["pin"] == [("a", False)]
+        assert calls["order"] and calls["order"][-1][0] == "b"
+        dialog.saved_list.setCurrentRow(0)
+        dialog.delete_btn.click()
+        qapp.processEvents()
+        assert calls["removed"] and calls["removed"][-1] in {"a", "b"}
+        assert dialog.saved_list.count() == 2
+
+        # Empty search is rejected locally, with no network.
+        before = len(calls["search"])
+        dialog.search_edit.setText("   ")
+        dialog.search_btn.click()
+        assert len(calls["search"]) == before
+        assert "Type a ZIP code" in dialog.status_label.text()
+    finally:
+        dialog.close()
+
+
+def test_header_search_button_and_polling_and_mode_pills(qapp, tmp_path, monkeypatch):
+    monkeypatch.setenv("MIST_DISABLE_POLLING", "1")
+    monkeypatch.setenv("MIST_DISABLE_TRAY", "1")
+    state = AppState(home=tmp_path, offline=True, place_id=SAMPLE_PLACE.id)
+    window = MainWindow(state)
+    window.show()
+    try:
+        assert wait_until(lambda: state.snapshot is not None and not state.weather_loading)
+        assert window._tray_allowed() is False  # offscreen / disabled tray never crashes
+        assert window.location_combo.count() >= 1
+        # Header locations button opens the manage dialog non-modally (no blocking exec).
+        dialog = window.open_locations()
+        assert isinstance(dialog, LocationDialog) and dialog.isVisible()
+        dialog.close()
+        # Mode pill is unmistakably LIVE vs REPLAY MODE and never relabels sample as live.
+        state.offline = False
+        window._on_offline_changed(False)
+        state.mode_label = lambda: "LIVE"
+        state.snapshotChanged.emit()
+        pump(30)
+        assert window.mode_pill.text() == "LIVE"
+        assert window.mode_pill.property("tone") == "live"
+        state.mode_label = lambda: "REPLAY MODE"
+        state.snapshotChanged.emit()
+        pump(30)
+        assert window.mode_pill.text() == "REPLAY MODE"
+        assert window.mode_pill.property("tone") == "amber"
+        text = window.presentation_label.text()
+        assert "MIST" in text and "Open-Meteo" in text and "NOAA NEXRAD" in text
+        # Sample place remains clearly marked in presentation provenance even if label changes.
+        state.mode_label = lambda: "REPLAY MODE"
+        state.presentation_label = window.presentation_label  # no-op; UI derived
+        window._update_provenance()
+        assert "SAMPLE" in window.presentation_label.text().upper()
+
+        # Polling calls only the matching state method and respects mode/offline/disable switch.
+        state.offline = False
+        state.app_mode = AppMode.LIVE
+        monkeypatch.delenv("MIST_DISABLE_POLLING", raising=False)
+        called = {"alerts": 0, "radar": 0, "forecast": 0}
+        state.refresh_alerts = lambda: called.__setitem__("alerts", called["alerts"] + 1)
+        state.refresh_radar = lambda: called.__setitem__("radar", called["radar"] + 1)
+        state.refresh = lambda: called.__setitem__("forecast", called["forecast"] + 1)
+        window._poll_alerts()
+        window._poll_radar()
+        window._poll_forecast()
+        assert called == {"alerts": 1, "radar": 1, "forecast": 1}
+        # REPLAY mode suppresses automatic polling.
+        state.app_mode = AppMode.REPLAY
+        window._poll_alerts()
+        window._poll_radar()
+        window._poll_forecast()
+        assert called == {"alerts": 1, "radar": 1, "forecast": 1}
+        # Disable env suppresses polling even in LIVE.
+        state.app_mode = AppMode.LIVE
+        monkeypatch.setenv("MIST_DISABLE_POLLING", "1")
+        window._poll_alerts()
+        assert called["alerts"] == 1
+        # Timer intervals come from config; Save/reload updates them.
+        cfg = SimpleNamespace(poll_alerts_seconds=45, poll_radar_seconds=180,
+                              poll_forecast_seconds=420, tray_enabled=False)
+        state.config = cfg
+        window._update_polling_intervals()
+        assert window._alert_timer.interval() == 45_000
+        assert window._radar_timer.interval() == 180_000
+        assert window._forecast_timer.interval() == 420_000
+    finally:
+        close_window(window, state)
+
+
+def test_alert_notifications_only_live_fresh_and_deduplicated(qapp, tmp_path, monkeypatch):
+    monkeypatch.setenv("MIST_DISABLE_POLLING", "1")
+    monkeypatch.setenv("MIST_DISABLE_TRAY", "1")
+    monkeypatch.setenv("MIST_DISABLE_NOTIFY", "1")
+    state = AppState(home=tmp_path, offline=True, place_id=SAMPLE_PLACE.id)
+    window = MainWindow(state)
+    window.show()
+    try:
+        assert wait_until(lambda: state.snapshot is not None and not state.weather_loading)
+        now = datetime.now(timezone.utc)
+        warn = OfficialAlert(
+            id="urn:test-warn", event="Tornado Warning", status="Actual", message_type="Alert",
+            severity="Extreme", certainty="Observed", urgency="Immediate",
+            headline="Tornado Warning for Test County", description="Take cover.", instruction="Take cover now.",
+            sender_name="NWS Test", area_desc="Test County", issued=now,
+            expires=now + timedelta(minutes=30), source_id="urn:test-warn",
+            url="https://api.weather.gov/alerts/urn:test-warn",
+        )
+        watch = OfficialAlert(
+            id="urn:test-watch", event="Severe Thunderstorm Watch", status="Actual", message_type="Alert",
+            sender_name="NWS Test", area_desc="Test County", issued=now,
+            expires=now + timedelta(hours=2), source_id="urn:test-watch",
+        )
+        advisory = OfficialAlert(
+            id="urn:test-adv", event="Dense Fog Advisory", status="Actual", message_type="Alert",
+            sender_name="NWS Test", area_desc="Test County", issued=now,
+            expires=now + timedelta(hours=2), source_id="urn:test-adv",
+        )
+        # Sample/replay state must never raise notifications.
+        window._on_alert_notification(warn, "new")
+        assert window.last_notification is None
+
+        # Construct a fresh LIVE state (no network; data objects only).
+        state.offline = False
+        state.app_mode = AppMode.LIVE
+        state.place = PLACES[0]
+        state.snapshot.location = PLACES[0]
+        state.snapshot.mode = "live"
+        state.alerts = AlertFeed(
+            state="active", alerts=[warn], fetched_at=now, valid_at=now,
+            provenance=DataProvenance(
+                source_id="nws", source="NWS", product="alerts", coverage="Test", units="text",
+                valid_time=now, fetch_time=now, mode="live",
+            ),
+        )
+        window._on_alert_notification(advisory, "new")
+        assert window.last_notification is None  # advisories opt-in, off by default
+        window._on_alert_notification(warn, "updated")
+        assert window.last_notification is None  # updates alone do not notify
+        window._on_alert_notification(warn, "new")
+        assert window.last_notification is not None
+        title, body = window.last_notification
+        assert "Tornado Warning" in title and "Test County" in body and "Expires" in body
+        # Duplicate signal is deduplicated.
+        window.last_notification = None
+        window._on_alert_notification(warn, "new")
+        assert window.last_notification is None
+        # Watch new notifies by default; config can silence warnings.
+        state.alerts.alerts.append(watch)
+        window._on_alert_notification(watch, "new")
+        assert window.last_notification is not None and "Watch" in window.last_notification[0]
+        window.last_notification = None
+        state.config = SimpleNamespace(notify_warning=True, notify_watch=False, notify_advisories=False)
+        state.alerts.alerts.append(OfficialAlert(id="urn:test-watch2", event="Tornado Watch", sender_name="NWS",
+                                                area_desc="A", issued=now, expires=now + timedelta(hours=1)))
+        window._on_alert_notification(state.alerts.alerts[-1], "new")
+        assert window.last_notification is None
+        # Stale/cached alerts never notify.
+        state.alerts.provenance.mode = "cached"
+        state.alerts.alerts.append(OfficialAlert(id="urn:test-warn2", event="Flash Flood Warning",
+                                                sender_name="NWS", area_desc="A", issued=now,
+                                                expires=now + timedelta(hours=1)))
+        window._on_alert_notification(state.alerts.alerts[-1], "new")
+        assert window.last_notification is None
+    finally:
+        close_window(window, state)
+
+
+def test_cli_parser_supports_daily_driver_flags():
+    parser = build_parser()
+    args = parser.parse_args(["--demo"])
+    assert args.replay is True and args.location is None and args.minimized is False
+    args = parser.parse_args(["--replay", "--location", "30132", "--minimized", "--offline"])
+    assert args.replay is True and args.location == "30132" and args.minimized is True and args.offline is True
+    args = parser.parse_args(["--version"]) if False else parser.parse_args([])
+    assert args.replay is False and args.offline is False and args.smoke is False
+    # --version exits 0 and prints package version.
+    import io, contextlib
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        try:
+            parser.parse_args(["--version"])
+        except SystemExit as exc:
+            assert exc.code == 0
+    assert "mist-weather" in buf.getvalue()
+
+
+def test_presentation_hides_new_header_controls_and_settings_tray_guards(qapp, tmp_path, monkeypatch):
+    monkeypatch.setenv("MIST_DISABLE_POLLING", "1")
+    state = AppState(home=tmp_path, offline=True, place_id=SAMPLE_PLACE.id)
+    window = MainWindow(state)
+    window.show()
+    try:
+        assert wait_until(lambda: state.snapshot is not None and not state.weather_loading)
+        state.set_workspace("storm")
+        state.set_presentation(True)
+        pump(80)
+        assert window.top_bar.isHidden()
+        for widget in (window.locations_btn, window.settings_btn, window.location_combo):
+            assert not widget.isVisible()
+        assert not window.ai_pane.isVisible() and window.timeline_bar.isVisible()
+        assert window.presentation_bar.isVisible()
+        assert "SAMPLE" in window.presentation_label.text().upper()
+        state.set_presentation(False)
+        pump(80)
+        assert window.locations_btn.isVisible() and window.settings_btn.isVisible()
+        assert window.location_combo.isVisible() and window.refresh_btn.isVisible()
     finally:
         close_window(window, state)

@@ -281,14 +281,219 @@ def alert_summary_fallback(feed: AlertFeed) -> str:
     return f"{len(feed.current_alerts())} active official alert(s)."
 
 
+# ---------------------------------------------------------------------------
+# Change tracking and notification policy (added for the daily-driver shell)
+# ---------------------------------------------------------------------------
+def alert_category(alert_or_event: OfficialAlert | str | None) -> str:
+    """Classify an alert for notification policy and map colours.
+
+    Returns one of ``warning``, ``watch``, ``advisory`` or ``other``.
+    """
+    event = alert_or_event.event if isinstance(alert_or_event, OfficialAlert) else str(alert_or_event or "")
+    text = event.lower()
+    if "warning" in text or "emergency" in text:
+        return "warning"
+    if "watch" in text:
+        return "watch"
+    if "advisory" in text or "statement" in text:
+        return "advisory"
+    return "other"
+
+
+# Kept separate from alert_category so an upgrade can be detected even when
+# the event wording changes (for example "Severe Thunderstorm Watch" becomes
+# "Severe Thunderstorm Warning").
+def alert_event_rank(alert_or_event: OfficialAlert | str | None) -> int:
+    category = alert_category(alert_or_event)
+    return {"warning": 3, "watch": 2, "advisory": 1, "other": 0}.get(category, 0)
+
+
+severity_rank = alert_event_rank
+
+
+def _current_alerts(value: AlertFeed | Iterable[OfficialAlert] | None) -> list[OfficialAlert]:
+    if value is None:
+        return []
+    if isinstance(value, AlertFeed):
+        return [a for a in value.current_alerts()]
+    return [a for a in value if getattr(a, "lifecycle", "active") in {"active", "updated"}]
+
+
+def _all_alerts(value: AlertFeed | Iterable[OfficialAlert] | None) -> list[OfficialAlert]:
+    if value is None:
+        return []
+    if isinstance(value, AlertFeed):
+        return list(value.alerts)
+    return list(value)
+
+
+def _reference_ids(alert: OfficialAlert) -> set[str]:
+    out: set[str] = set()
+    for ref in alert.references or []:
+        if isinstance(ref, dict):
+            for key in ("identifier", "id", "@id"):
+                val = ref.get(key)
+                if val:
+                    out.add(str(val).rstrip("/").rsplit("/", 1)[-1])
+        elif isinstance(ref, str) and ref.strip():
+            out.add(ref.strip().rstrip("/").rsplit("/", 1)[-1])
+    return out
+
+
+def _is_cancel(alert: OfficialAlert) -> bool:
+    return alert.lifecycle == "cancelled" or alert.message_type.strip().lower() == "cancel"
+
+
+def _changed(previous: OfficialAlert, current: OfficialAlert) -> bool:
+    return (
+        previous.event != current.event
+        or previous.headline != current.headline
+        or previous.description != current.description
+        or previous.instruction != current.instruction
+        or previous.severity != current.severity
+        or previous.expires != current.expires
+        or previous.ends != current.ends
+        or previous.message_type != current.message_type
+    )
+
+
+def diff_alert_lifecycles(
+    previous: AlertFeed | Iterable[OfficialAlert] | None,
+    current: AlertFeed | Iterable[OfficialAlert] | None,
+    *,
+    now: datetime | None = None,
+) -> list[tuple[OfficialAlert, str]]:
+    """Compare two alert snapshots and return ``(alert, kind)`` changes.
+
+    Kinds are ``new``, ``updated``, ``upgraded`` and ``cancelled``.  Callers
+    must only pass current/live feeds; replay, sample and unavailable feeds
+    never produce notifications.  Removed alerts are reported as cancelled
+    only when the current value is a real feed (not ``None``).
+    """
+    if current is None:
+        return []
+    if isinstance(current, AlertFeed):
+        if current.state in {"unavailable", "replay", "sample"}:
+            return []
+        current_all = list(current.alerts)
+        current_live = current.current_alerts()
+        now_utc = to_utc(now or utcnow())
+        current_live = [
+            a for a in current_live
+            if not ((a.expires or a.ends) is not None and to_utc(a.expires or a.ends) <= now_utc)
+        ]
+    else:
+        current_all = list(current)
+        now_utc = to_utc(now or utcnow())
+        current_live = [
+            a for a in current_all
+            if getattr(a, "lifecycle", "active") in {"active", "updated"}
+            and not _is_cancel(a)
+            and not ((a.expires or a.ends) is not None and to_utc(a.expires or a.ends) <= now_utc)
+        ]
+    prev_all = _all_alerts(previous)
+    prev_live = _current_alerts(previous)
+    prev_by_id = {a.id: a for a in prev_all}
+    prev_by_ref: dict[str, list[OfficialAlert]] = {}
+    for a in prev_live:
+        for rid in _reference_ids(a):
+            prev_by_ref.setdefault(rid, []).append(a)
+
+    changes: list[tuple[OfficialAlert, str]] = []
+    seen_ids: set[str] = set()
+
+    def match_previous(alert: OfficialAlert) -> OfficialAlert | None:
+        if alert.id in prev_by_id:
+            return prev_by_id[alert.id]
+        for rid in _reference_ids(alert):
+            if rid in prev_by_id:
+                return prev_by_id[rid]
+            if rid in prev_by_ref:
+                return prev_by_ref[rid][0]
+        # Fall back to event + area for feeds that re-key an update.
+        for old in prev_live:
+            if old.event == alert.event and old.area_desc == alert.area_desc:
+                return old
+        return None
+
+    # Explicit cancellations first (current feed still lists the cancelled record).
+    for alert in current_all:
+        if not _is_cancel(alert):
+            continue
+        old = match_previous(alert)
+        if old is not None:
+            seen_ids.add(old.id)
+            changes.append((alert, "cancelled"))
+
+    # Current active/updated alerts.
+    for alert in current_live:
+        seen_ids.add(alert.id)
+        old = match_previous(alert)
+        if old is None:
+            changes.append((alert, "new"))
+            continue
+        rank_old = alert_event_rank(old)
+        rank_new = alert_event_rank(alert)
+        is_update = (
+            alert.message_type.strip().lower() == "update"
+            or bool(alert.references)
+            or old.id == alert.id
+        )
+        if rank_new > rank_old:
+            changes.append((alert, "upgraded"))
+        elif is_update and _changed(old, alert):
+            changes.append((alert, "updated"))
+        elif alert.message_type.strip().lower() == "update" and old.id != alert.id:
+            changes.append((alert, "updated"))
+
+    # An alert that disappeared from a successful live feed is effectively cancelled,
+    # unless a current alert references it (that is an update/replacement).
+    live_ids = {a.id for a in current_live}
+    referenced_old_ids: set[str] = set()
+    for alert in current_live:
+        referenced_old_ids |= _reference_ids(alert)
+    for old in prev_live:
+        if old.id in seen_ids or old.id in live_ids or old.id in referenced_old_ids:
+            continue
+        # Suppress removal when the current feed still contains a cancelled version.
+        if any(_is_cancel(a) and (a.id == old.id or old.id in _reference_ids(a)) for a in current_all):
+            continue
+        changes.append((old, "cancelled"))
+    return changes
+
+
+def should_notify(alert: OfficialAlert, kind: str, config=None) -> bool:
+    """Decide whether an alert lifecycle change deserves a desktop notification.
+
+    Only newly issued or upgraded Watches and Warnings notify by default.
+    Advisories are opt-in via ``notify_advisories``.  Updates and cancellations
+    do not raise a notification.
+    """
+    if kind not in {"new", "upgraded"}:
+        return False
+    category = alert_category(alert)
+    if category == "warning":
+        return bool(getattr(config, "notify_warning", True)) if config is not None else True
+    if category == "watch":
+        return bool(getattr(config, "notify_watch", True)) if config is not None else True
+    if category == "advisory":
+        return bool(getattr(config, "notify_advisories", False)) if config is not None else False
+    return False
+
+
 __all__ = [
     "NWS_ALERTS_URL",
+    "alert_category",
+    "alert_event_rank",
     "alert_feed_is_current",
     "alert_summary_fallback",
     "alert_summary_line",
     "build_alert_feed",
     "classify_lifecycle",
+    "diff_alert_lifecycles",
     "parse_alert_feature",
     "parse_alert_features",
+    "severity_rank",
+    "should_notify",
     "unavailable_alert_feed",
 ]

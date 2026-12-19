@@ -134,6 +134,59 @@ def _forecast_source_url(snapshot) -> str:
     return ""
 
 
+def _compact_prompt_snapshot(snapshot_data: dict, draft: DeskAnswer) -> dict:
+    """Keep the model prompt small enough for local 4k-context models.
+
+    The deterministic draft is authoritative; the snapshot only gives the model
+    context. Full arrays/frames remain in the validated snapshot for tools.
+    """
+    data = dict(snapshot_data or {})
+    hourly = list(data.get("active_forecast_periods") or data.get("hourly") or [])
+    keys = set(getattr(draft, "highlight_period_keys", []) or [])
+    selected: list = []
+    for period in hourly:
+        if isinstance(period, dict) and period.get("start") in keys:
+            selected.append(period)
+    for period in hourly:
+        if len(selected) >= 8:
+            break
+        if period not in selected:
+            selected.append(period)
+
+    def compact_hour(period: dict) -> dict:
+        return {k: period.get(k) for k in (
+            "start", "start_local", "temperature_f", "pop_percent", "wind_speed_mph",
+            "wind_gust_mph", "short_forecast", "source_id",
+        ) if k in period}
+
+    compact_hours = [compact_hour(p) for p in selected[:8] if isinstance(p, dict)]
+    if "active_forecast_periods" in data:
+        data["active_forecast_periods"] = compact_hours
+    if "hourly" in data:
+        data["hourly"] = compact_hours
+
+    def compact_day(period: dict) -> dict:
+        return {k: period.get(k) for k in (
+            "name", "start_local", "temperature_f", "pop_percent", "wind_speed_mph", "short_forecast",
+        ) if k in period}
+
+    data["daily"] = [compact_day(p) for p in list(data.get("daily") or [])[:5] if isinstance(p, dict)]
+    radar = data.get("radar")
+    if isinstance(radar, dict):
+        keep = ("mode", "layer", "units", "slice", "cursor_frame_id", "cursor_time", "cursor_missing")
+        data["radar"] = {k: radar.get(k) for k in keep if k in radar}
+    prov = data.get("provenance")
+    if isinstance(prov, list):
+        data["provenance"] = [
+            {k: p.get(k) for k in ("source_id", "source", "product", "mode", "url") if k in p}
+            for p in prov[:2] if isinstance(p, dict)
+        ]
+    ids = data.get("source_ids")
+    if isinstance(ids, list):
+        data["source_ids"] = ids[:4]
+    return data
+
+
 def _prepare_messages(question: str, snapshot_data: dict, draft: DeskAnswer) -> list[dict]:
     allowed = [{"id": c.id, "label": c.label, "action": c.action} for c in draft.citations]
     system = (
@@ -156,7 +209,7 @@ def _prepare_messages(question: str, snapshot_data: dict, draft: DeskAnswer) -> 
         f"QUESTION: {question}\n\n"
         f"ALLOWED CITATIONS: {json.dumps(allowed, ensure_ascii=False)}\n\n"
         f"DETERMINISTIC ANSWER (validated): {json.dumps({'headline': draft.headline, 'text': draft.text}, ensure_ascii=False)}\n\n"
-        f"STRUCTURED SNAPSHOT: {format_snapshot_text(snapshot_data)}"
+        f"STRUCTURED SNAPSHOT: {format_snapshot_text(_compact_prompt_snapshot(snapshot_data, draft))}"
     )
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 

@@ -1,22 +1,36 @@
 """Typed, read-only tools the Weather Desk may use.
 
 There is deliberately no shell, browser, filesystem or write tool here. Every
-method only reads the snapshot, alert feed, timeline cursor and offline pack
-objects that the application already owns.
+method only reads the snapshot, alert feed, supplemental metrics, saved-city
+snapshots, radar summary, timeline cursor and offline pack objects that the
+application already owns.
 """
 from __future__ import annotations
 
+from dataclasses import asdict
 from datetime import datetime
 from typing import Any
 
-from ..analysis.dry_window import find_driest_two_hour_window
-from ..contracts import AlertFeed, TimelineCursor, WeatherSnapshot
+from ..contracts import (
+    AlertFeed,
+    DryWindowPreset,
+    SupplementalMetrics,
+    TimelineCursor,
+    WeatherSnapshot,
+)
 from ..radar.pack import sample_volume
 from ..util import format_local, iso_utc, utcnow
 
 
 class ToolError(RuntimeError):
     """A tool was called with an unknown name or invalid arguments."""
+
+
+def _dry_solver():
+    """Late import so tests can patch the solver and the UI can evolve it."""
+    from ..analysis import dry_window as solver
+
+    return solver.find_driest_two_hour_window
 
 
 _SPECS: list[dict] = [
@@ -41,6 +55,28 @@ _SPECS: list[dict] = [
                 "probability, then lowest mean, then earliest local start. Read-only deterministic calculation."
             ),
             "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "find_dry_window_preset",
+            "description": (
+                "Find the best outdoor window for the active or custom preset: max precipitation probability, "
+                "max wind speed, temperature range and minimum duration. Read-only deterministic calculation."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "preset_name": {"type": "string"},
+                    "max_precip_prob": {"type": "number"},
+                    "max_wind_mph": {"type": "number"},
+                    "min_temp_f": {"type": "number"},
+                    "max_temp_f": {"type": "number"},
+                    "min_duration_hours": {"type": "integer", "minimum": 1, "maximum": 8},
+                },
+                "additionalProperties": False,
+            },
         },
     },
     {
@@ -76,7 +112,71 @@ _SPECS: list[dict] = [
             "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_current_conditions",
+            "description": "Read the current observation with station, time, dew point, wind, pressure and freshness/disclosure. Read-only.",
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_daily_forecast",
+            "description": "Read the multi-day daily forecast (up to seven days) for the loaded location. Read-only.",
+            "parameters": {
+                "type": "object",
+                "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 14, "default": 7}},
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_supplemental_metrics",
+            "description": "Read AQI, PM2.5, ozone, UV index, sunrise/sunset, daylight and precipitation totals when available.",
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "compare_saved_locations",
+            "description": "Compare weather across saved-city snapshots. Missing snapshots are reported as missing, never guessed.",
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "summarize_live_radar",
+            "description": "Read the live radar summary around the active location if available; says unavailable rather than inventing radar.",
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+    },
 ]
+
+
+def _mode_note(snapshot: WeatherSnapshot | None, app_mode: str = "live") -> str:
+    """Explicit data-mode disclosure for tool output and answers."""
+    if str(app_mode).lower() in {"replay", "demo"}:
+        return "Historical replay mode: data is archived and is not current live weather."
+    if snapshot is None:
+        return "No snapshot is loaded."
+    loc_sample = bool(getattr(snapshot.location, "sample", False))
+    mode = (snapshot.mode or "").lower()
+    forecast_state = snapshot.forecast_status.state
+    if loc_sample or mode == "sample":
+        return "Sample data, not live weather."
+    if forecast_state == "stale":
+        return "Cached forecast data (stale)."
+    if mode == "cached":
+        return "Cached forecast data."
+    if forecast_state == "unavailable":
+        return "Forecast data unavailable."
+    return ""
 
 
 class WeatherTools:
@@ -85,9 +185,15 @@ class WeatherTools:
     ALLOWED = {
         "get_forecast_periods",
         "find_driest_two_hour_window",
+        "find_dry_window_preset",
         "inspect_radar_selection",
         "explain_radar_gap",
         "get_official_alerts",
+        "get_current_conditions",
+        "get_daily_forecast",
+        "get_supplemental_metrics",
+        "compare_saved_locations",
+        "summarize_live_radar",
     }
 
     def __init__(
@@ -98,6 +204,12 @@ class WeatherTools:
         pack=None,
         selection: dict | None = None,
         now: datetime | None = None,
+        *,
+        supplemental: SupplementalMetrics | None = None,
+        saved_snapshots: list[Any] | None = None,
+        radar_summary: dict | None = None,
+        preset: DryWindowPreset | None = None,
+        app_mode: str = "live",
     ):
         self.snapshot = snapshot
         self.alerts = alerts
@@ -105,9 +217,19 @@ class WeatherTools:
         self.pack = pack
         self.selection = selection or None
         self.now = now or utcnow()
+        self.supplemental = supplemental if supplemental is not None else (
+            snapshot.supplemental if snapshot is not None else None
+        )
+        self.saved_snapshots = list(saved_snapshots or [])
+        self.radar_summary = dict(radar_summary) if isinstance(radar_summary, dict) else radar_summary
+        self.preset = preset
+        self.app_mode = str(app_mode or "live")
+        self.extra_specs: list[dict] = []
 
     def specs(self) -> list[dict]:
-        return [dict(s) for s in _SPECS]
+        items = [dict(s) for s in _SPECS]
+        items.extend(dict(s) for s in self.extra_specs)
+        return items
 
     def call(self, name: str, arguments: dict[str, Any] | None = None) -> dict:
         """Dispatch one allow-listed tool with a small, typed argument check."""
@@ -120,15 +242,31 @@ class WeatherTools:
                 if not 1 <= limit <= 48:
                     raise ToolError("limit must be between 1 and 48")
                 periods = self.get_forecast_periods(limit=limit)
-                return {"available": self.snapshot is not None, "count": len(periods), "periods": periods}
+                return {"available": self.snapshot is not None, "count": len(periods), "periods": periods,
+                        "disclosure": _mode_note(self.snapshot, self.app_mode)}
             if name == "find_driest_two_hour_window":
-                return self.dry_window().to_dict()
+                return self.dry_window()
+            if name == "find_dry_window_preset":
+                return self.dry_window_preset(**args)
             if name == "inspect_radar_selection":
                 return self.inspect_radar_selection(**args)
             if name == "explain_radar_gap":
                 return self.explain_radar_gap()
             if name == "get_official_alerts":
                 return self.get_official_alerts()
+            if name == "get_current_conditions":
+                return self.get_current_conditions()
+            if name == "get_daily_forecast":
+                limit = int(args.get("limit", 7))
+                if not 1 <= limit <= 14:
+                    raise ToolError("limit must be between 1 and 14")
+                return self.get_daily_forecast(limit=limit)
+            if name == "get_supplemental_metrics":
+                return self.get_supplemental_metrics()
+            if name == "compare_saved_locations":
+                return self.compare_saved_locations()
+            if name == "summarize_live_radar":
+                return self.summarize_live_radar()
         except TypeError as exc:
             raise ToolError(f"Invalid arguments for {name}: {exc}") from exc
         raise ToolError(f"Unknown tool: {name!r}")
@@ -154,25 +292,257 @@ class WeatherTools:
                 "temperature_unit": p.temperature_unit,
                 "pop_percent": p.pop_percent,
                 "wind_speed_mph": p.wind_speed_mph,
+                "wind_speed_text": p.wind_speed_text,
                 "wind_gust_mph": p.wind_gust_mph,
                 "dewpoint_f": p.dewpoint_f,
+                "humidity_percent": p.humidity_percent,
+                "feels_like_f": p.feels_like_f,
                 "short_forecast": p.short_forecast,
                 "source_id": p.source_id,
             })
         return out
 
-    def dry_window(self):
+    def get_daily_forecast(self, limit: int = 7) -> dict:
+        snap = self.snapshot
+        disclosure = _mode_note(snap, self.app_mode)
+        if snap is None:
+            return {"available": False, "reason": "No forecast snapshot is loaded.", "disclosure": disclosure,
+                    "count": 0, "days": []}
+        days = []
+        for d in sorted(snap.daily, key=lambda x: x.start)[:max(1, int(limit))]:
+            days.append({
+                "name": d.name,
+                "start": iso_utc(d.start),
+                "end": iso_utc(d.end),
+                "temperature_f": d.temperature_f,
+                "temperature_unit": d.temperature_unit,
+                "pop_percent": d.pop_percent,
+                "wind_speed_mph": d.wind_speed_mph,
+                "wind_gust_mph": d.wind_gust_mph,
+                "short_forecast": d.short_forecast,
+                "detailed_forecast": d.detailed_forecast,
+                "is_daytime": d.is_daytime,
+                "source_id": d.source_id,
+            })
+        return {"available": True, "count": len(days), "days": days, "disclosure": disclosure}
+
+    def get_current_conditions(self) -> dict:
+        snap = self.snapshot
+        disclosure = _mode_note(snap, self.app_mode)
+        if snap is None:
+            return {"available": False, "reason": "No weather snapshot is loaded.", "disclosure": disclosure}
+        obs = snap.current
+        base: dict[str, Any] = {
+            "available": obs is not None,
+            "location": snap.location.label,
+            "timezone": snap.timezone,
+            "mode": snap.mode,
+            "disclosure": disclosure,
+            "observation_state": snap.observation_status.state,
+            "observation_detail": snap.observation_status.detail,
+            "forecast_state": snap.forecast_status.state,
+            "forecast_fetched_at": iso_utc(snap.forecast_status.fetched_at),
+        }
+        if obs is None:
+            base["reason"] = "No current observation is available; values are not guessed."
+            return base
+        base.update({
+            "station_id": obs.station_id,
+            "station_name": obs.station_name,
+            "timestamp": iso_utc(obs.timestamp),
+            "timestamp_local": format_local(obs.timestamp, snap.timezone or "UTC", "%a %b %d, %I:%M %p %Z").replace(" 0", " "),
+            "text_description": obs.text_description,
+            "temperature_f": obs.temperature_f,
+            "feels_like_f": obs.feels_like_f,
+            "feels_like_basis": obs.feels_like_basis,
+            "dewpoint_f": obs.dewpoint_f,
+            "humidity_percent": obs.humidity_percent,
+            "wind_speed_mph": obs.wind_speed_mph,
+            "wind_gust_mph": obs.wind_gust_mph,
+            "pressure_inhg": obs.pressure_inhg,
+            "visibility_mi": obs.visibility_mi,
+            "source_id": obs.source_id,
+        })
+        return base
+
+    def get_supplemental_metrics(self) -> dict:
+        metrics = self.supplemental
+        snap = self.snapshot
+        if metrics is None and snap is not None:
+            metrics = snap.supplemental
+        disclosure = _mode_note(snap, self.app_mode)
+        if metrics is None:
+            return {
+                "available": False,
+                "reason": "Supplemental air-quality, UV and daylight metrics are not loaded.",
+                "disclosure": disclosure,
+            }
+        return {
+            "available": True,
+            "disclosure": disclosure,
+            "us_aqi": metrics.us_aqi,
+            "pm25": metrics.pm25,
+            "ozone": metrics.ozone,
+            "uv_index": metrics.uv_index,
+            "sunrise": metrics.sunrise,
+            "sunset": metrics.sunset,
+            "daylight_duration": metrics.daylight_duration,
+            "precip_24h_in": metrics.precip_24h_in,
+            "precip_48h_in": metrics.precip_48h_in,
+            "source_tag": metrics.source_tag,
+            "source_url": metrics.source_url,
+            "valid_date": metrics.valid_date,
+            "fetched_at": iso_utc(metrics.fetched_at),
+            "stale": bool(metrics.stale),
+            "detail": metrics.detail,
+        }
+
+    def compare_saved_locations(self) -> dict:
+        entries: list[dict] = []
+        for item in self.saved_snapshots:
+            if isinstance(item, dict):
+                snap = item.get("snapshot")
+                label = item.get("label") or (snap.location.label if snap is not None else "Saved location")
+                if snap is None or not isinstance(snap, WeatherSnapshot):
+                    entries.append({"label": label, "available": False,
+                                    "reason": item.get("detail") or "No snapshot is loaded for this saved location."})
+                    continue
+            elif isinstance(item, WeatherSnapshot):
+                snap = item
+                label = snap.location.label
+            else:
+                continue
+            obs = snap.current
+            next_period = next((p for p in sorted(snap.hourly, key=lambda p: p.start) if p.end > self.now), None)
+            entries.append({
+                "label": label,
+                "available": True,
+                "mode": snap.mode,
+                "disclosure": _mode_note(snap, self.app_mode),
+                "forecast_state": snap.forecast_status.state,
+                "observation_state": snap.observation_status.state,
+                "temperature_f": obs.temperature_f if obs is not None else None,
+                "feels_like_f": obs.feels_like_f if obs is not None else None,
+                "short_forecast": obs.text_description if obs is not None else "",
+                "observed_at": iso_utc(obs.timestamp) if obs is not None else None,
+                "next_period_start": iso_utc(next_period.start) if next_period else None,
+                "next_pop_percent": next_period.pop_percent if next_period else None,
+                "next_high_f": next((p.temperature_f for p in snap.hourly if p.temperature_f is not None), None),
+                "forecast_url": snap.forecast_status.url,
+                "sample": bool(getattr(snap.location, "sample", False)),
+            })
+        return {
+            "available": bool(entries),
+            "count": len(entries),
+            "entries": entries,
+            "disclosure": _mode_note(self.snapshot, self.app_mode) if self.snapshot is not None else "",
+        }
+
+    def summarize_live_radar(self) -> dict:
+        disclosure = _mode_note(self.snapshot, self.app_mode)
+        summary = self.radar_summary
+        if not isinstance(summary, dict) or not summary:
+            return {
+                "available": False,
+                "reason": "Live radar summary is not available. MIST does not fabricate radar cells or dBZ values.",
+                "disclosure": disclosure,
+            }
+        if not summary.get("available", True):
+            return {
+                "available": False,
+                "reason": summary.get("reason") or "Live radar is unavailable.",
+                "disclosure": disclosure,
+                "stale": bool(summary.get("stale", False)),
+            }
+        out = {
+            "available": True,
+            "disclosure": disclosure,
+            "stale": bool(summary.get("stale", False)),
+            "station": summary.get("station"),
+            "scan_time": summary.get("scan_time"),
+            "mode": summary.get("mode", self.app_mode),
+            "max_dbz": summary.get("max_dbz"),
+            "cell_count": summary.get("cell_count"),
+            "cells": summary.get("cells") or [],
+            "nearest_cell": summary.get("nearest_cell"),
+            "source": summary.get("source", "NOAA NEXRAD / RainViewer"),
+            "note": summary.get("note", ""),
+        }
+        return out
+
+    def dry_window(self, preset: DryWindowPreset | None = None):
         if self.snapshot is None:
             raise ToolError("No forecast snapshot is loaded.")
         snap = self.snapshot
-        return find_driest_two_hour_window(
-            snap.hourly,
-            snap.location.label,
-            snap.timezone or snap.location.timezone or "UTC",
-            now=self.now,
-            source_url=(snap.forecast_status.url or ""),
-            source_id="nws_hourly_forecast",
-        )
+        active_preset = preset if preset is not None else self.preset
+
+        def solve():
+            fn = _dry_solver()
+            if active_preset is not None:
+                return fn(
+                    snap.hourly,
+                    snap.location.label,
+                    snap.timezone or snap.location.timezone or "UTC",
+                    now=self.now,
+                    source_url=(snap.forecast_status.url or ""),
+                    source_id="nws_hourly_forecast",
+                    preset=active_preset,
+                )
+            return fn(
+                snap.hourly,
+                snap.location.label,
+                snap.timezone or snap.location.timezone or "UTC",
+                now=self.now,
+                source_url=(snap.forecast_status.url or ""),
+                source_id="nws_hourly_forecast",
+            )
+
+        return solve()
+
+    def dry_window_preset(self, **args) -> dict:
+        if self.snapshot is None:
+            return {"available": False, "reason": "No forecast snapshot is loaded."}
+        base = self.preset or DryWindowPreset(name="Custom")
+        allowed_keys = {"preset_name", "max_precip_prob", "max_wind_mph", "min_temp_f", "max_temp_f", "min_duration_hours"}
+        unknown = set(args) - allowed_keys
+        if unknown:
+            raise ToolError(f"Unknown preset arguments: {', '.join(sorted(unknown))}")
+
+        def with_default(key: str, default):
+            if key not in args:
+                return default
+            value = args[key]
+            return None if value is None else float(value)
+
+        try:
+            preset = DryWindowPreset(
+                name=str(args.get("preset_name") or base.name or "Custom"),
+                max_precip_prob=float(args["max_precip_prob"]) if args.get("max_precip_prob") is not None else base.max_precip_prob,
+                max_wind_mph=with_default("max_wind_mph", base.max_wind_mph),
+                min_temp_f=with_default("min_temp_f", base.min_temp_f),
+                max_temp_f=with_default("max_temp_f", base.max_temp_f),
+                min_duration_hours=int(args.get("min_duration_hours") or base.min_duration_hours or 2),
+            )
+        except (TypeError, ValueError) as exc:
+            raise ToolError(f"Invalid preset values: {exc}") from exc
+        try:
+            result = self.dry_window(preset)
+        except TypeError as exc:
+            return {
+                "available": False,
+                "status": "preset_solver_unavailable",
+                "reason": f"This build's dry-window solver does not accept presets yet ({exc}).",
+                "preset": asdict(preset),
+            }
+        if hasattr(result, "to_dict"):
+            data = result.to_dict()
+        elif isinstance(result, dict):
+            data = dict(result)
+        else:
+            data = {"result": result}
+        data["preset"] = asdict(preset)
+        data["available"] = True
+        return data
 
     def _frame_ref(self, frame_id: str | None):
         if self.cursor is None:
@@ -285,6 +655,7 @@ class WeatherTools:
 
     def get_official_alerts(self) -> dict:
         feed = self.alerts
+        disclosure = _mode_note(self.snapshot, self.app_mode)
         if feed is None:
             return {
                 "available": False,
@@ -293,6 +664,7 @@ class WeatherTools:
                 "count": 0,
                 "alerts": [],
                 "url": "https://www.weather.gov/",
+                "disclosure": disclosure,
             }
         current = feed.current_alerts()
         return {
@@ -303,6 +675,7 @@ class WeatherTools:
             "valid_at": iso_utc(feed.valid_at),
             "url": feed.url,
             "is_replay": feed.state == "replay",
+            "disclosure": "Historical replay: archived alerts are never current." if feed.state == "replay" else disclosure,
             "count": len(current),
             "alerts": [
                 {

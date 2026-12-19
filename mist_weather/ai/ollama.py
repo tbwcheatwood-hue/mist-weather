@@ -1,12 +1,24 @@
-"""Ollama adapter. Literal loopback only; streams so cancellation can stop work."""
+"""Ollama adapter. Loopback or explicitly allowed private/LAN hosts.
+
+Streams NDJSON chunks so cancellation can stop work promptly.
+"""
 from __future__ import annotations
 
 import json
 import threading
 import time
 from http.client import HTTPException
+from typing import Callable
 
-from .base import AIAdapter, AdapterCancelled, AdapterError, validate_loopback_url
+from ..contracts import AIStreamChunk
+from .base import (
+    AIAdapter,
+    AdapterCancelled,
+    AdapterError,
+    _emit,
+    validate_endpoint_url,
+    validate_loopback_url,
+)
 
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 
@@ -15,8 +27,20 @@ class OllamaAdapter(AIAdapter):
     provider = "ollama"
     display_name = "Ollama"
 
-    def __init__(self, base_url: str = DEFAULT_OLLAMA_URL, model: str = "", *, timeout: float = 20.0, session=None):
-        super().__init__(validate_loopback_url(base_url), model, timeout=timeout, session=session)
+    def __init__(
+        self,
+        base_url: str = DEFAULT_OLLAMA_URL,
+        model: str = "",
+        *,
+        timeout: float = 20.0,
+        session=None,
+        allow_lan: bool = False,
+        api_key: str = "",
+    ):
+        super().__init__(
+            base_url, model, timeout=timeout, session=session,
+            allow_lan=allow_lan, api_key=api_key,
+        )
 
     def list_models(self, timeout: float | None = None) -> list[str]:
         try:
@@ -28,8 +52,14 @@ class OllamaAdapter(AIAdapter):
         data = resp.json()
         return [str(m.get("name", "")) for m in data.get("models", []) if m.get("name")]
 
-    def chat(self, messages: list[dict], *, timeout: float | None = None,
-             cancel_event: threading.Event | None = None) -> str:
+    def stream_chat(
+        self,
+        messages: list[dict],
+        *,
+        timeout: float | None = None,
+        cancel_event: threading.Event | None = None,
+        callback: Callable[[AIStreamChunk], None] | None = None,
+    ) -> str:
         if not self.model:
             raise AdapterError("No Ollama model selected.")
         event = self._begin(cancel_event)
@@ -46,19 +76,26 @@ class OllamaAdapter(AIAdapter):
         }
         deadline = time.monotonic() + read_timeout
         saw_reasoning_only = False
+        headers = {}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
         try:
             resp = self.session.post(
                 f"{self.base_url}/api/chat",
                 json=payload,
                 stream=True,
                 timeout=(min(3.0, read_timeout), read_timeout),
+                headers=headers or None,
             )
         except Exception as exc:  # requests.Timeout, ConnectionError, ...
             if event.is_set():
                 raise AdapterCancelled("Model request cancelled.") from exc
-            raise AdapterError(f"Ollama request failed: {exc}") from exc
+            err = AdapterError(f"Ollama request failed: {exc}")
+            _emit(callback, AIStreamChunk(kind="error", error=str(err), provider=self.provider, model=self.model))
+            raise err from exc
 
         content: list[str] = []
+        index = 0
         try:
             if getattr(resp, "status_code", 200) >= 400:
                 body = ""
@@ -91,28 +128,48 @@ class OllamaAdapter(AIAdapter):
                 message = chunk.get("message") or {}
                 piece = message.get("content")
                 if piece:
-                    content.append(str(piece))
+                    text_piece = str(piece)
+                    content.append(text_piece)
+                    _emit(callback, AIStreamChunk(
+                        kind="token", text=text_piece, provider=self.provider,
+                        model=self.model, index=index,
+                    ))
+                    index += 1
                 elif message.get("thinking"):
                     saw_reasoning_only = True
                 if chunk.get("done"):
                     break
-        except AdapterError:
+        except AdapterError as exc:
+            _emit(callback, AIStreamChunk(kind="error", error=str(exc), provider=self.provider, model=self.model))
             raise
         except (HTTPException, OSError) as exc:
             if event.is_set():
-                raise AdapterCancelled("Model request cancelled.") from exc
-            raise AdapterError(f"Ollama stream interrupted: {exc}") from exc
+                err = AdapterCancelled("Model request cancelled.")
+            else:
+                err = AdapterError(f"Ollama stream interrupted: {exc}")
+            _emit(callback, AIStreamChunk(kind="error", error=str(err), provider=self.provider, model=self.model))
+            raise err from exc
         finally:
             _close(resp)
 
         if event.is_set():
-            raise AdapterCancelled("Model request cancelled.")
+            err = AdapterCancelled("Model request cancelled.")
+            _emit(callback, AIStreamChunk(kind="error", error=str(err), provider=self.provider, model=self.model))
+            raise err
         text = "".join(content).strip()
         if not text:
             if saw_reasoning_only:
-                raise AdapterError("Ollama returned reasoning but no final answer. Try a non-reasoning model.")
-            raise AdapterError("Ollama returned an empty answer.")
+                err = AdapterError("Ollama returned reasoning but no final answer. Try a non-reasoning model.")
+            else:
+                err = AdapterError("Ollama returned an empty answer.")
+            _emit(callback, AIStreamChunk(kind="error", error=str(err), provider=self.provider, model=self.model))
+            raise err
+        _emit(callback, AIStreamChunk(kind="done", text=text, done=True, provider=self.provider, model=self.model))
         return text
+
+    def chat(self, messages: list[dict], *, timeout: float | None = None,
+             cancel_event: threading.Event | None = None) -> str:
+        return self.stream_chat(messages, timeout=timeout, cancel_event=cancel_event)
 
 
 def _close(resp) -> None:

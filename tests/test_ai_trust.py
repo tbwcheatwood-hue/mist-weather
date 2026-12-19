@@ -9,7 +9,10 @@ from __future__ import annotations
 import json
 import os
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
 import pytest
@@ -26,17 +29,27 @@ from mist_weather.ai import (
     classify_intent,
     validate_loopback_url,
 )
-from mist_weather.ai.base import AIAdapter
+from mist_weather.ai.base import (
+    AIAdapter,
+    AIEndpointConfig,
+    AIStreamChunk,
+    make_adapter,
+    validate_endpoint_url,
+)
+from mist_weather.ai.desk import validate_model_answer
 from mist_weather.analysis.dry_window import find_driest_two_hour_window
 from mist_weather.analysis.snapshot import build_snapshot
 from mist_weather.contracts import (
     AlertFeed,
     DataProvenance,
+    DailyPeriod,
+    DryWindowPreset,
     FeedStatus,
     HourlyPeriod,
     Observation,
     OfficialAlert,
     Place,
+    SupplementalMetrics,
     TimelineCursor,
     WeatherSnapshot,
 )
@@ -526,8 +539,11 @@ def test_tools_are_read_only_and_inspect_gate_gridded_and_outside(pack):
     assert vol is not None
     tools = WeatherTools(snapshot=make_snapshot(), cursor=pack.make_cursor(), pack=pack, now=NOW)
     names = {s["function"]["name"] for s in tools.specs()}
-    assert names == {"get_forecast_periods", "find_driest_two_hour_window", "inspect_radar_selection",
-                     "explain_radar_gap", "get_official_alerts"}
+    old_tools = {"get_forecast_periods", "find_driest_two_hour_window", "inspect_radar_selection",
+                 "explain_radar_gap", "get_official_alerts"}
+    new_tools = {"find_dry_window_preset", "get_current_conditions", "get_daily_forecast",
+                 "get_supplemental_metrics", "compare_saved_locations", "summarize_live_radar"}
+    assert old_tools <= names and new_tools <= names
     assert not any("write" in n or "shell" in n or "file" in n or "browse" in n for n in names)
 
     for q, expected in ((1, "measured_gate"), (2, "estimated_gridding"), (0, "outside_coverage")):
@@ -777,3 +793,481 @@ def test_live_ollama_is_separate_from_fixture_tests():
         assert not answer.fallback_reason
     else:
         assert answer.fallback_reason
+
+
+# --------------------------------------------------------------------------
+# Live-streaming, endpoint and grounded-tool coverage (v0.2.0 upgrade)
+# --------------------------------------------------------------------------
+class StreamingScriptedAdapter(ScriptedAdapter):
+    """Fake streaming adapter: emits token chunks, never opens a socket."""
+
+    def __init__(self, reply: str = "", *, pieces: list[str] | None = None,
+                 provider: str = "ollama", error: Exception | None = None):
+        super().__init__(reply, provider=provider, error=error)
+        self.pieces = pieces if pieces is not None else ([reply[: max(1, len(reply) // 2)], reply[max(1, len(reply) // 2):]] if reply else [])
+
+    def stream_chat(self, messages, *, timeout=None, cancel_event=None, callback=None):
+        self.calls.append(messages)
+        for i, piece in enumerate(self.pieces):
+            if piece and callback is not None:
+                callback(AIStreamChunk(kind="token", text=piece, provider=self.provider, model=self.model, index=i))
+        if self.error is not None:
+            raise self.error
+        return self.reply
+
+
+def test_endpoint_validation_accepts_private_lan_tailscale_and_blocks_public():
+    for good in (
+        "http://127.0.0.1:11434", "http://localhost:1234/v1", "http://[::1]:11434",
+        "http://192.168.1.20:11434", "http://10.0.0.5:1234/v1", "http://172.16.4.9:8000/v1",
+        "http://100.64.1.2:11434", "http://100.100.22.7:8000/v1",
+        "http://workstation.tail1234.ts.net:11434", "http://rig.local:8080/v1",
+    ):
+        assert validate_endpoint_url(good) == good
+    for bad in (
+        "https://api.openai.com/v1", "http://8.8.8.8:1234/v1", "http://127.0.0.1.evil.example:11434",
+        "http://user:pass@127.0.0.1:11434", "file:///tmp/model", "ftp://localhost:21", "http://ts.net:1234",
+        "http://.local:1234", "",
+    ):
+        with pytest.raises(ValueError):
+            validate_endpoint_url(bad)
+    # Existing strict loopback constructor default is preserved.
+    with pytest.raises(ValueError):
+        OllamaAdapter("http://192.168.1.20:11434", "m")
+    with pytest.raises(ValueError):
+        LMStudioAdapter("http://10.0.0.5:1234/v1", "m")
+    # Explicit LAN opt-in accepts private/Tailscale hosts, still rejects public cloud.
+    ad = OllamaAdapter("http://192.168.1.20:11434", "m", allow_lan=True)
+    assert ad.base_url == "http://192.168.1.20:11434"
+    ad2 = LMStudioAdapter("http://100.100.22.7:8000/v1", "m", allow_lan=True)
+    assert ad2.base_url == "http://100.100.22.7:8000/v1"
+    with pytest.raises(ValueError):
+        OllamaAdapter("https://api.openai.com/v1", "m", allow_lan=True)
+
+
+def test_make_adapter_factory_supports_openai_compatible_providers():
+    tags = FakeResponse({"data": [{"id": "local-model"}]})
+    session = FakeSession(get_response=tags)
+    ad = make_adapter(AIEndpointConfig(provider="vllm", base_url="http://100.100.1.5:8000/v1", model="local-model"),
+                      session=session)
+    assert isinstance(ad, LMStudioAdapter)
+    assert ad.provider == "vllm" and ad.display_name == "vLLM"
+    assert ad.list_models() == ["local-model"]
+    assert session.calls[0][1] == "http://100.100.1.5:8000/v1/models"
+    llama = make_adapter(AIEndpointConfig(provider="llama_server", base_url="http://192.168.1.20:8080/v1", model="m"))
+    assert llama.provider == "llama_server" and llama.display_name == "llama-server"
+    with pytest.raises(ValueError):
+        make_adapter(AIEndpointConfig(provider="openai_compatible", base_url="https://api.openai.com/v1", model="m"))
+
+
+def test_ollama_streaming_emits_token_and_done_chunks_and_cancels():
+    line1 = json.dumps({"message": {"content": "Hello "}, "done": False})
+    line2 = json.dumps({"message": {"content": "world"}, "done": False})
+    line3 = json.dumps({"message": {"content": ""}, "done": True})
+    session = FakeSession(post_response=FakeResponse(lines=[line1, line2, line3]))
+    ad = OllamaAdapter("http://127.0.0.1:11434", "qwen-test:latest", session=session)
+    chunks = []
+    text = ad.stream_chat([{"role": "user", "content": "hi"}], timeout=5, callback=chunks.append)
+    assert text == "Hello world"
+    assert [c.kind for c in chunks] == ["token", "token", "done"]
+    assert "".join(c.text for c in chunks if c.kind == "token") == "Hello world"
+    assert chunks[-1].done is True and chunks[-1].provider == "ollama"
+    assert session.calls[0][2]["json"]["stream"] is True
+
+    class CancellingLines(FakeResponse):
+        adapter = None
+
+        def iter_lines(self, decode_unicode=False):
+            yield json.dumps({"message": {"content": "part"}, "done": False})
+            self.adapter.cancel()
+            yield json.dumps({"message": {"content": "never used"}, "done": True})
+
+    cancelling = CancellingLines()
+    ad2 = OllamaAdapter("http://127.0.0.1:11434", "m", session=FakeSession(post_response=cancelling))
+    cancelling.adapter = ad2
+    chunks2 = []
+    with pytest.raises(AdapterCancelled):
+        ad2.stream_chat([{"role": "user", "content": "x"}], callback=chunks2.append)
+    assert [c.kind for c in chunks2] == ["token", "error"]
+    assert cancelling.closed
+
+
+def test_lmstudio_sse_streaming_and_cancellation():
+    sse = [
+        'data: {"choices":[{"delta":{"content":"{\\"headline\\":\\"ok\\"}"},"finish_reason":null}]}',
+        "",
+        'data: {"choices":[{"delta":{"content":""},"finish_reason":"stop"}]}',
+        "data: [DONE]",
+    ]
+    session = FakeSession(post_response=FakeResponse(lines=sse))
+    ad = LMStudioAdapter("http://127.0.0.1:1234/v1", "local-model", session=session)
+    chunks = []
+    text = ad.stream_chat([{"role": "user", "content": "hi"}], timeout=5, callback=chunks.append)
+    assert text == '{"headline":"ok"}'
+    assert [c.kind for c in chunks] == ["token", "done"]
+    method, url, kwargs = session.calls[0]
+    assert (method, url) == ("POST", "http://127.0.0.1:1234/v1/chat/completions")
+    assert kwargs["json"]["stream"] is True and kwargs["json"]["model"] == "local-model"
+
+    class CancelSSE(FakeResponse):
+        adapter = None
+
+        def iter_lines(self, decode_unicode=False):
+            yield 'data: {"choices":[{"delta":{"content":"part"}}]}'
+            self.adapter.cancel()
+            yield 'data: {"choices":[{"delta":{"content":"never"}}]}'
+
+    resp = CancelSSE()
+    ad2 = LMStudioAdapter("http://127.0.0.1:1234/v1", "local-model", session=FakeSession(post_response=resp))
+    resp.adapter = ad2
+    with pytest.raises(AdapterCancelled):
+        ad2.stream_chat([{"role": "user", "content": "x"}], callback=lambda c: None)
+    assert resp.closed
+
+
+def test_answer_stream_emits_tokens_done_and_validates_model_text():
+    adapter = StreamingScriptedAdapter(valid_model_reply())
+    chunks = []
+    answer = WeatherDesk(adapter=adapter).answer_stream(
+        dry_request(provider="ollama", model="fake-model", stream_callback=chunks.append)
+    )
+    assert answer.answer_source == "ollama" and answer.streamed is True
+    assert any(c.kind == "token" for c in chunks) and chunks[-1].kind == "done"
+    assert "".join(c.text for c in chunks if c.kind == "token") == valid_model_reply()
+    assert chunks[-1].done and chunks[-1].text == answer.text
+    assert answer.highlight_period_keys
+
+
+def test_answer_stream_rejects_invented_number_and_resets_to_deterministic():
+    bad_reply = json.dumps({
+        "headline": "Lowest forecast rain chance: 2–4 PM",
+        "explanation": (
+            "Hourly rain chances are 5% at 2 PM and 99% at 3 PM. "
+            "This is the lowest forecast rain chance, not a guarantee of dry conditions."
+        ),
+        "citation_ids": ["nws_hourly_forecast"],
+    })
+    adapter = StreamingScriptedAdapter(bad_reply)
+    chunks = []
+    answer = WeatherDesk(adapter=adapter).answer_stream(
+        dry_request(provider="ollama", model="fake-model", stream_callback=chunks.append)
+    )
+    assert answer.answer_source == "deterministic_fallback"
+    assert "introduced a number" in answer.fallback_reason
+    assert "Compared 3 complete two-hour windows" in answer.text
+    assert any(c.kind == "token" for c in chunks)
+    reset_index = next(i for i, c in enumerate(chunks) if c.kind == "reset")
+    assert reset_index < len(chunks) - 1 and chunks[-1].kind == "done"
+    assert chunks[-1].text == answer.text and "99%" not in answer.text
+
+
+def test_answer_stream_cancel_keeps_deterministic_answer_and_reports_stop():
+    adapter = StreamingScriptedAdapter("", pieces=["partial text "], error=AdapterCancelled("cancelled by user"))
+    chunks = []
+    answer = WeatherDesk(adapter=adapter).answer_stream(
+        dry_request(provider="ollama", model="fake-model", stream_callback=chunks.append)
+    )
+    assert answer.answer_source == "deterministic_fallback"
+    assert "cancelled" in answer.fallback_reason.lower()
+    kinds = [c.kind for c in chunks]
+    assert kinds[0] == "token" and "reset" in kinds and kinds[-1] == "done"
+    reset = next(c for c in chunks if c.kind == "reset")
+    assert "Stopped" in reset.text
+
+
+def test_new_intents_and_deterministic_quick_actions():
+    assert classify_intent("Morning brief") == "morning_brief"
+    assert classify_intent("Storm threat check") == "storm_threat"
+    assert classify_intent("Compare saved cities") == "compare_locations"
+    assert classify_intent("Best dry window today") == "dry_window"
+    assert classify_intent("Is there a tornado warning for Denver?") == "alerts"
+
+    sup = SupplementalMetrics(
+        us_aqi=42, pm25=8.5, ozone=61.0, uv_index=6.2,
+        sunrise="2026-06-18T12:30:00Z", sunset="2026-06-19T02:30:00Z",
+        daylight_duration=50400, precip_24h_in=0.0, source_tag="open-meteo",
+        fetched_at=NOW,
+    )
+    brief = WeatherDesk().answer(DeskRequest(
+        question="Morning brief", snapshot=make_snapshot(), alerts=alert_feed("none"),
+        supplemental=sup, now=NOW,
+    ))
+    assert brief.kind == "morning_brief" and brief.answer_source == "deterministic"
+    assert "KDEN" in brief.text and "78°F" in brief.text
+    assert "US AQI 42" in brief.text and "UV index 6.2" in brief.text
+    assert "No active alerts returned" in brief.text
+    assert {"nws_hourly_forecast", "nws_alerts", "supplemental_open_meteo"} <= {c.id for c in brief.citations}
+    # Missing supplemental data is simply absent, never invented.
+    brief2 = WeatherDesk().answer(DeskRequest(
+        question="Morning brief", snapshot=make_snapshot(), alerts=alert_feed("none"), now=NOW,
+    ))
+    assert "US AQI" not in brief2.text and "UV index" not in brief2.text
+
+    alert = OfficialAlert(
+        id="alert-1", event="Tornado Warning", status="Actual", message_type="Alert",
+        severity="Extreme", headline="Tornado Warning for Denver", instruction="Take shelter now.",
+        sender_name="NWS Denver/Boulder", expires=NOW + timedelta(hours=1),
+        source_id="nws_alert_1", url="https://api.weather.gov/alerts/alert-1", lifecycle="active",
+    )
+    active = alert_feed("active", [alert])
+    adapter = ScriptedAdapter(valid_model_reply())
+    threat = WeatherDesk(adapter=adapter).answer(DeskRequest(
+        question="Storm threat check", snapshot=make_snapshot(), alerts=active, now=NOW,
+        provider="ollama", model="fake-model", known_places=["Denver, CO"],
+    ))
+    assert threat.kind == "storm_threat" and threat.answer_source == "deterministic"
+    assert adapter.calls == []
+    assert "alerts_bypass_model" in threat.tool_trace
+    assert "Take shelter now." in threat.text and "NWS Denver/Boulder" in threat.text
+
+    radar = {
+        "available": True, "station": "KFTG", "scan_time": "2026-06-18T17:55:00Z",
+        "max_dbz": 54.0, "cell_count": 3, "stale": False, "source": "NOAA NEXRAD",
+    }
+    storm_radar = WeatherDesk().answer(DeskRequest(
+        question="Storm threat check", snapshot=make_snapshot(), alerts=alert_feed("none"),
+        radar_summary=radar, now=NOW,
+    ))
+    assert "KFTG" in storm_radar.text and "54 dBZ" in storm_radar.text
+    storm_none = WeatherDesk().answer(DeskRequest(
+        question="Storm threat check", snapshot=make_snapshot(), alerts=alert_feed("none"), now=NOW,
+    ))
+    assert "Live radar summary is unavailable" in storm_none.text
+    assert "does not fabricate radar" in storm_none.text
+
+    miami = Place("miami-fl", "Miami", "FL", 25.7617, -80.1918, "America/New_York")
+    compare = WeatherDesk().answer(DeskRequest(
+        question="Compare saved cities", snapshot=make_snapshot(), alerts=alert_feed("none"),
+        saved_snapshots=[make_snapshot(), {"label": "Miami, FL", "snapshot": None, "detail": "no snapshot loaded"}],
+        now=NOW,
+    ))
+    assert compare.kind == "compare_locations"
+    assert "Denver, CO" in compare.text and "78°F" in compare.text
+    assert "Miami, FL: no snapshot loaded" in compare.text
+    assert "Compared 1 saved location" in compare.text
+    assert any(c.action == "open_url" and c.url == FORECAST_URL for c in compare.citations)
+    only_missing = WeatherDesk().answer(DeskRequest(
+        question="Compare saved cities", snapshot=make_snapshot(), alerts=None,
+        saved_snapshots=[{"label": "Miami, FL", "snapshot": None}], now=NOW,
+    ))
+    assert "no snapshot loaded" in only_missing.text and not any(c.url == FORECAST_URL for c in only_missing.citations)
+
+
+def test_disclosure_survives_rephrasing_and_stale_data_is_flagged():
+    stale = make_snapshot(mode="cached")
+    stale.forecast_status.state = "stale"
+    answer = WeatherDesk().answer(DeskRequest(
+        question="Morning brief", snapshot=stale, alerts=alert_feed("none"), now=NOW,
+    ))
+    assert answer.text.startswith("Cached data (stale).")
+    assert "Cached" in answer.disclosure
+
+    from mist_weather.ai import DeskAnswer
+    draft = DeskAnswer(
+        headline="Morning brief — Denver",
+        text="Cached data (stale). Current conditions are available for Denver.",
+        answer_source="deterministic", kind="morning_brief",
+    )
+    raw = json.dumps({
+        "headline": "Morning brief — Denver",
+        "explanation": "Current conditions are available for Denver and it is a fine day.",
+        "citation_ids": [],
+    })
+    with pytest.raises(ValueError, match="disclosure"):
+        validate_model_answer(raw, draft, known_places=[], current_label="Denver, CO")
+
+
+def test_new_grounded_read_only_tools_and_preset_forwarding(monkeypatch):
+    alert = OfficialAlert(
+        id="alert-1", event="Severe Thunderstorm Warning", sender_name="NWS Denver",
+        instruction="Move indoors.", expires=NOW + timedelta(hours=1),
+        source_id="a1", url="https://api.weather.gov/alerts/a1", lifecycle="active",
+    )
+    snap = make_snapshot()
+    snap.daily = [DailyPeriod(
+        name="Today", start=NOW, end=NOW + timedelta(hours=12), temperature_f=84.0,
+        pop_percent=20.0, wind_speed_mph=12.0, short_forecast="Mostly sunny",
+        detailed_forecast="Mostly sunny with a slight chance of afternoon showers.",
+    )]
+    sup = SupplementalMetrics(us_aqi=42, pm25=8.5, ozone=61.0, uv_index=6.2, sunrise="2026-06-18T12:30:00Z",
+                              sunset="2026-06-19T02:30:00Z", precip_24h_in=0.0, source_tag="open-meteo")
+    tools = WeatherTools(
+        snapshot=snap, alerts=alert_feed("active", [alert]), now=NOW, supplemental=sup,
+        saved_snapshots=[snap, {"label": "Miami, FL", "snapshot": None, "detail": "not refreshed"}],
+        radar_summary={"available": True, "station": "KFTG", "scan_time": "2026-06-18T17:55:00Z",
+                       "max_dbz": 54.0, "cell_count": 2, "stale": False, "source": "NOAA NEXRAD"},
+    )
+    current = tools.call("get_current_conditions", {})
+    assert current["available"] and current["station_id"] == "KDEN" and current["temperature_f"] == 78.0
+    assert current["dewpoint_f"] == 43.0 and current["disclosure"] == ""
+    daily = tools.call("get_daily_forecast", {"limit": 7})
+    assert daily["available"] and daily["count"] == 1 and daily["days"][0]["temperature_f"] == 84.0
+    sup_out = tools.call("get_supplemental_metrics", {})
+    assert sup_out["available"] and sup_out["us_aqi"] == 42 and sup_out["source_tag"] == "open-meteo"
+    comp = tools.call("compare_saved_locations", {})
+    assert comp["count"] == 2 and comp["entries"][0]["available"] is True
+    assert comp["entries"][1]["available"] is False and "not refreshed" in comp["entries"][1]["reason"]
+    radar = tools.call("summarize_live_radar", {})
+    assert radar["available"] and radar["max_dbz"] == 54.0 and radar["station"] == "KFTG"
+    empty = WeatherTools(snapshot=None, now=NOW)
+    assert empty.call("summarize_live_radar", {})["available"] is False
+    assert "does not fabricate" in empty.call("summarize_live_radar", {})["reason"]
+    assert empty.call("get_supplemental_metrics", {})["available"] is False
+    assert empty.call("get_daily_forecast", {})["available"] is False
+
+    captured = {}
+
+    def fake_solver(*args, **kwargs):
+        captured["args"] = args
+        captured["kwargs"] = kwargs
+        return SimpleNamespace(to_dict=lambda: {"status": "best", "headline": "Preset ok", "used_period_keys": []})
+
+    monkeypatch.setattr("mist_weather.ai.tools._dry_solver", lambda: fake_solver)
+    preset_tools = WeatherTools(snapshot=snap, now=NOW)
+    data = preset_tools.call("find_dry_window_preset", {
+        "preset_name": "Dog Walk", "max_precip_prob": 15, "max_wind_mph": 12,
+        "min_temp_f": 50, "max_temp_f": 90, "min_duration_hours": 1,
+    })
+    assert data["available"] is True and data["preset"]["name"] == "Dog Walk"
+    assert captured["kwargs"]["preset"] == DryWindowPreset(
+        name="Dog Walk", max_precip_prob=15.0, max_wind_mph=12.0,
+        min_temp_f=50.0, max_temp_f=90.0, min_duration_hours=1,
+    )
+    with pytest.raises(Exception):
+        preset_tools.call("find_dry_window_preset", {"unknown_arg": 1})
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    from PySide6.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication([])
+    yield app
+
+
+def test_ai_pane_quick_actions_model_bar_settings_validation_and_streaming(qapp):
+    from PySide6.QtCore import QObject, Signal
+    from PySide6.QtWidgets import QLabel
+    from mist_weather.ai import DeskAnswer
+    from mist_weather.ui.ai_pane import AIPane, render_markdown
+
+    class FakeState(QObject):
+        aiBusy = Signal(bool)
+        aiAnswer = Signal(object)
+        aiError = Signal(str)
+        aiTestResult = Signal(bool, str)
+        aiConfigChanged = Signal()
+        aiStreamChunk = Signal(object)
+
+        def __init__(self):
+            super().__init__()
+            self.ai_enabled = False
+            self.ai_provider = "ollama"
+            self.ai_model = ""
+            self.ai_base_url = ""
+            self.ai_timeout = 30.0
+            self.config = None
+            self.asked = []
+            self.cancelled = False
+            self.saved_config = None
+            self.tested = None
+
+        def ask(self, question):
+            self.asked.append(question)
+
+        def cancel_ai(self):
+            self.cancelled = True
+
+        def set_ai_config(self, enabled, provider, model, base_url=""):
+            self.ai_enabled = bool(enabled)
+            self.ai_provider = provider
+            self.ai_model = model
+            self.ai_base_url = base_url
+            self.saved_config = (bool(enabled), provider, model, base_url)
+
+        def list_ai_models(self, provider, done, base_url=None):
+            done(["m1", "m2"], "")
+
+        def test_ai_connection(self, provider, model, base_url=None):
+            self.tested = (provider, model, base_url)
+
+    state = FakeState()
+    pane = AIPane(state)
+    pane.show()
+    qapp.processEvents()
+    assert set(pane.quick_buttons) >= {"Morning Brief", "Storm Threat Check", "Best Dry Window Today", "Compare Saved Cities"}
+    pane.quick_buttons["Morning Brief"].click()
+    assert state.asked == ["Morning brief"]
+    pane.clear_conversation()
+
+    pane._toggle_settings(True)
+    providers = [pane.provider_combo.itemData(i) for i in range(pane.provider_combo.count())]
+    assert {"ollama", "lm_studio", "llama_server", "vllm", "openai_compatible"} <= set(providers)
+    pane.ai_check.setChecked(True)
+    pane._sync_settings_enabled()
+    pane.provider_combo.setCurrentIndex(pane.provider_combo.findData("llama_server"))
+    qapp.processEvents()
+    assert pane.base_url_edit.text() == "http://127.0.0.1:8080/v1"
+    items = [pane.model_combo.itemText(i) for i in range(pane.model_combo.count())]
+    assert "m1" in items and "m2" in items
+
+    # Public endpoints are rejected before saving.
+    pane.base_url_edit.setText("https://api.openai.com/v1")
+    pane._save_config()
+    assert state.saved_config is None
+    assert "Public cloud" in pane.test_label.text() or "accepts only" in pane.test_label.text()
+    # LAN/Tailscale endpoints are accepted and saved.
+    pane.base_url_edit.setText("http://192.168.1.20:8080/v1")
+    pane.model_combo.setEditText("m1")
+    pane._save_config()
+    assert state.saved_config == (True, "llama_server", "m1", "http://192.168.1.20:8080/v1")
+    assert "Saved" in pane.test_label.text()
+    pane._test_connection()
+    assert state.tested == ("llama_server", "m1", "http://192.168.1.20:8080/v1")
+    state.aiTestResult.emit(True, "llama-server connected")
+    qapp.processEvents()
+    assert "connected" in pane.test_label.text()
+    assert "#7eddb7" in pane.connection_dot.styleSheet()
+    pane.quick_model_combo.setEditText("m2")
+    pane._on_quick_model_chosen()
+    assert state.ai_model == "m2"
+    state.ai_enabled = False
+    state.set_ai_config(False, "llama_server", "m2", "http://192.168.1.20:8080/v1")
+    state.aiConfigChanged.emit()
+    qapp.processEvents()
+    assert "NO MODEL" in pane.model_pill.text() or "llama-server" in pane.model_pill.text()
+
+    # Streaming token update via signal, reset note, then final validated card.
+    pane.empty.setVisible(False)
+    state.aiStreamChunk.emit(AIStreamChunk(kind="token", text="**Hello** "))
+    qapp.processEvents()
+    assert pane._stream_card is not None and pane._stream_label is not None
+    assert "<b>Hello</b>" in pane._stream_label.text()
+    state.aiStreamChunk.emit(AIStreamChunk(kind="token", text="world"))
+    qapp.processEvents()
+    assert "world" in pane._stream_label.text()
+    state.aiStreamChunk.emit(AIStreamChunk(kind="reset", text="rejected"))
+    qapp.processEvents()
+    assert pane._stream_card is None
+    state.aiStreamChunk.emit(AIStreamChunk(kind="token", text="partial"))
+    state.aiAnswer.emit(DeskAnswer(
+        headline="Final headline", text="**Final** answer with [source](https://weather.gov)",
+        citations=[Citation(id="nws", label="NWS", url="https://weather.gov", action="open_url")],
+        answer_source="deterministic", kind="general",
+    ))
+    qapp.processEvents()
+    assert pane._stream_card is None
+    assert pane._answer_cards and any("<b>Final</b>" in lbl.text() for lbl in pane._answer_cards[-1].findChildren(QLabel))
+
+    pane._on_busy(True)
+    assert pane.cancel_btn.text() == "Stop"
+    pane._on_cancel_clicked()
+    assert state.cancelled is True
+    assert "Stopped" in pane.busy_label.text()
+    pane._on_busy(False)
+    pane.close()
+
+    html_out = render_markdown("[bad](javascript:alert(1)) <script>alert(1)</script> **bold** `x`")
+    assert 'href="javascript' not in html_out and "<script>" not in html_out
+    assert "&lt;script&gt;" in html_out and "<b>bold</b>" in html_out and "<code" in html_out
+    safe = render_markdown("# Heading\n- item\n[source](https://weather.gov)")
+    assert 'href="https://weather.gov"' in safe and "• item" in safe

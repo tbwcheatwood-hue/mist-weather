@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import threading
 import time
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -50,6 +51,32 @@ def wait_until(pred, timeout: float = 8.0) -> bool:
             return True
         time.sleep(0.015)
     return False
+
+
+def test_state_run_delivers_callbacks_on_main_thread(qapp, tmp_path):
+    state = AppState(home=tmp_path, offline=True, place_id=SAMPLE_PLACE.id)
+    seen: list[tuple[bool, object]] = []
+    errors: list[tuple[bool, str]] = []
+
+    def work():
+        worker_thread = threading.current_thread() is threading.main_thread()
+        return worker_thread, 42
+
+    def on_done(result):
+        seen.append((threading.current_thread() is threading.main_thread(), result))
+
+    def boom():
+        raise RuntimeError("worker failure")
+
+    def on_error(message):
+        errors.append((threading.current_thread() is threading.main_thread(), message))
+
+    state._run(work, on_done)
+    state._run(boom, lambda _r: None, on_error)
+    assert wait_until(lambda: len(seen) == 1 and len(errors) == 1, timeout=3.0)
+    assert seen == [(True, (False, 42))]
+    assert errors == [(True, "worker failure")]
+    assert state._workers == set() and state._worker_callbacks == {}
 
 
 def close_window(window: MainWindow, state: AppState) -> None:

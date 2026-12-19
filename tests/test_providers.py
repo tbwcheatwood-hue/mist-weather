@@ -235,8 +235,11 @@ def test_cache_roundtrip_settings_and_stats(tmp_path):
     cache.delete_cache("k1")
     assert cache.get_cache("k1") is None
     # Confirm the database is a real SQLite file with the documented tables.
-    with sqlite3.connect(cache.path) as conn:
+    conn = sqlite3.connect(cache.path)
+    try:
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    finally:
+        conn.close()
     assert {"cache", "settings", "favorites"} <= tables
 
 

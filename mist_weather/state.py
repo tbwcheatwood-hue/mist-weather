@@ -109,6 +109,10 @@ class AppState(QObject):
     liveVolumeChanged = Signal()
     pollingStatus = Signal(str)
     alertNotification = Signal(object, str)
+    # Internal: worker completions are emitted from pool threads and delivered
+    # to AppState's main thread before user callbacks touch state or widgets.
+    _workerDone = Signal(object, object)
+    _workerError = Signal(object, str)
 
     PLAY_INTERVAL_MS = 750
 
@@ -175,6 +179,9 @@ class AppState(QObject):
         self._radar_token = 0
         self._ai_token = 0
         self._workers: set[_Worker] = set()
+        self._worker_callbacks: dict[_Worker, tuple] = {}
+        self._workerDone.connect(self._finish_worker)
+        self._workerError.connect(self._fail_worker)
         self._desk: WeatherDesk | None = None
         self._seen_alerts: dict[str, list[OfficialAlert]] = {}
         self._place_snapshots: dict[str, WeatherSnapshot] = {}
@@ -254,23 +261,33 @@ class AppState(QObject):
         worker = _Worker(fn)
         self._workers.add(worker)
         _ACTIVE_WORKERS.add(worker)
-
-        def finish(result):
-            self._workers.discard(worker)
-            _ACTIVE_WORKERS.discard(worker)
-            on_done(result)
-
-        def fail(message):
-            self._workers.discard(worker)
-            _ACTIVE_WORKERS.discard(worker)
-            if on_error is not None:
-                on_error(message)
-            else:
-                self.statusMessage.emit(f"Background task failed: {message}")
-
-        worker.signals.done.connect(finish)
-        worker.signals.error.connect(fail)
+        self._worker_callbacks[worker] = (on_done, on_error)
+        # Lambdas only emit a queued AppState signal; callbacks run on the
+        # thread that owns AppState (the GUI thread), never on the pool thread.
+        worker.signals.done.connect(lambda result, w=worker: self._workerDone.emit(w, result))
+        worker.signals.error.connect(lambda message, w=worker: self._workerError.emit(w, message))
         QThreadPool.globalInstance().start(worker)
+
+    def _finish_worker(self, worker, result) -> None:
+        callbacks = self._worker_callbacks.pop(worker, None)
+        self._workers.discard(worker)
+        _ACTIVE_WORKERS.discard(worker)
+        if callbacks is None:
+            return
+        on_done, _on_error = callbacks
+        on_done(result)
+
+    def _fail_worker(self, worker, message) -> None:
+        callbacks = self._worker_callbacks.pop(worker, None)
+        self._workers.discard(worker)
+        _ACTIVE_WORKERS.discard(worker)
+        if callbacks is None:
+            return
+        _on_done, on_error = callbacks
+        if on_error is not None:
+            on_error(message)
+        else:
+            self.statusMessage.emit(f"Background task failed: {message}")
 
     def _warm_pack(self) -> None:
         def work():

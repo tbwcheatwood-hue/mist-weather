@@ -16,7 +16,9 @@ from .ai.lmstudio import LMStudioAdapter
 from .ai.ollama import OllamaAdapter
 from .contracts import (
     AIEndpointConfig,
+    AIStreamChunk,
     AlertFeed,
+    DryWindowPreset,
     AppConfig,
     AppMode,
     DerivedVolume,
@@ -45,6 +47,9 @@ from .util import format_age, utcnow
 
 WORKSPACES = ("today", "radar", "storm")
 _UNCONFIGURED_PLACE = Place("unconfigured", "No location selected", "", 0.0, 0.0, "UTC")
+# Keep in-flight workers and their signal objects alive while their thread runs,
+# even if a short-lived AppState is collected (e.g. tests switching windows).
+_ACTIVE_WORKERS: set["_Worker"] = set()
 
 
 class _WorkerSignals(QObject):
@@ -62,9 +67,15 @@ class _Worker(QRunnable):
         try:
             result = self.fn()
         except Exception as exc:  # noqa: BLE001 - reported to the UI on the main thread
-            self.signals.error.emit(str(exc))
+            try:
+                self.signals.error.emit(str(exc))
+            except RuntimeError:
+                pass
         else:
-            self.signals.done.emit(result)
+            try:
+                self.signals.done.emit(result)
+            except RuntimeError:
+                pass
 
 
 class AppState(QObject):
@@ -81,6 +92,7 @@ class AppState(QObject):
     aiAnswer = Signal(object)
     aiError = Signal(str)
     aiTestResult = Signal(bool, str)
+    aiStreamChunk = Signal(object)
     offlineChanged = Signal(bool)
     playingChanged = Signal(bool)
     workspaceChanged = Signal(str)
@@ -162,6 +174,7 @@ class AppState(QObject):
         self._workers: set[_Worker] = set()
         self._desk: WeatherDesk | None = None
         self._seen_alerts: dict[str, list[OfficialAlert]] = {}
+        self._place_snapshots: dict[str, WeatherSnapshot] = {}
 
         # Live radar / volume placeholders; radar modules populate via refresh_radar().
         self.live_radar_frames: list[Any] = []
@@ -200,7 +213,6 @@ class AppState(QObject):
         self._play_timer.setInterval(self.PLAY_INTERVAL_MS)
         self._play_timer.timeout.connect(self._advance_playback)
         self._persist_config(emit=False)
-        self._warm_pack()
 
     # ---- setup helpers ------------------------------------------------
     def _merge_saved_into_places(self) -> None:
@@ -238,13 +250,16 @@ class AppState(QObject):
     def _run(self, fn, on_done, on_error=None) -> None:
         worker = _Worker(fn)
         self._workers.add(worker)
+        _ACTIVE_WORKERS.add(worker)
 
         def finish(result):
             self._workers.discard(worker)
+            _ACTIVE_WORKERS.discard(worker)
             on_done(result)
 
         def fail(message):
             self._workers.discard(worker)
+            _ACTIVE_WORKERS.discard(worker)
             if on_error is not None:
                 on_error(message)
             else:
@@ -363,6 +378,7 @@ class AppState(QObject):
         self.snapshotChanged.emit()
         self.supplementalChanged.emit()
         self.alertsChanged.emit()
+        self._place_snapshots[place.id] = bundle.snapshot
         self._process_alert_lifecycle(place, bundle.alerts)
         if bundle.snapshot.mode == "sample":
             self.statusMessage.emit("Sample data loaded — not live weather.")
@@ -711,20 +727,91 @@ class AppState(QObject):
         self._desk = desk
         self.aiBusy.emit(True)
 
+        preset = None
+        try:
+            preset = next((p for p in self.config.dry_window_presets
+                           if p.name == self.config.active_dry_window_preset), None)
+        except Exception:
+            preset = None
+        saved_snapshots = []
+        for loc in self.saved_locations:
+            cached_snap = self._place_snapshots.get(loc.id)
+            if cached_snap is not None:
+                saved_snapshots.append(cached_snap)
+        if snap is not None and all(s.location.id != snap.location.id for s in saved_snapshots):
+            saved_snapshots.append(snap)
+        radar_summary = self._radar_summary()
+
+        def emit_chunk(chunk):
+            try:
+                self.aiStreamChunk.emit(chunk)
+            except RuntimeError:
+                pass
+
         request = DeskRequest(
             question=question, snapshot=snap, alerts=alerts, cursor=cursor, pack=pack,
             selection=selection, now=now, provider=provider, model=model,
             timeout=self.ai_timeout, known_places=known,
+            supplemental=(snap.supplemental if snap is not None and snap.supplemental is not None
+                          else self.supplemental),
+            saved_snapshots=saved_snapshots,
+            radar_summary=radar_summary,
+            app_mode=self.app_mode.value,
+            preset=preset,
+            ai_base_url=self._ai_base_url(provider),
+            stream_callback=emit_chunk,
         )
-        try:
-            setattr(request, "base_url", self._ai_base_url(provider))
-        except Exception:
-            pass
+        answer_fn = getattr(desk, "answer_stream", None) or desk.answer
         self._run(
-            lambda: desk.answer(request),
+            lambda: answer_fn(request),
             lambda answer: self._answer_done(token, answer),
             lambda message: self._answer_failed(token, message),
         )
+
+    def _radar_summary(self) -> dict:
+        """Compact live-radar facts for grounded AI tools; never fabricates values."""
+        if self.app_mode != AppMode.LIVE or self.offline:
+            return {"available": False, "reason": "Historical replay/offline radar is not live radar."}
+        lv = self.live_volume
+        if lv is None:
+            return {"available": False, "reason": self.live_volume_status or "Live radar has not been fetched."}
+        try:
+            vol = getattr(lv, "volume", lv)
+            import numpy as np
+            from .radar.pack import sample_composite
+            comp = vol.composite_dbz
+            finite = comp[np.isfinite(comp)]
+            max_dbz = float(finite.max()) if finite.size else None
+            cell_count = int(np.sum(comp >= 40.0))
+            from .util import format_age
+            scan_time = getattr(lv, "scan_time", None) or getattr(getattr(vol, "scan", None), "scan_time", None)
+            age_s = max(0.0, (utcnow() - scan_time).total_seconds()) if scan_time else None
+            stale = bool(age_s is not None and age_s > 900)
+            nearest = None
+            if self.location_configured:
+                s = sample_composite(vol, self.place.lat, self.place.lon)
+                nearest = {"dbz": s.dbz, "quality": s.quality, "quality_label": s.quality_label}
+            cells = []
+            if finite.size:
+                iy, ix = np.unravel_index(int(np.nanargmax(comp)), comp.shape)
+                from .radar.pack import grid_latlon
+                lat, lon = grid_latlon(vol, int(iy), int(ix))
+                cells.append({"dbz": max_dbz, "lat": round(float(lat), 4), "lon": round(float(lon), 4)})
+            return {
+                "available": True,
+                "station": getattr(lv, "station_id", "") or getattr(getattr(vol, "scan", None), "station", ""),
+                "scan_time": scan_time.isoformat() if scan_time else None,
+                "mode": "live",
+                "max_dbz": max_dbz,
+                "cell_count": cell_count,
+                "cells": cells,
+                "nearest_cell": nearest,
+                "source": "NOAA NEXRAD Level II",
+                "stale": stale,
+                "note": f"Live volume age {format_age(scan_time)}" if scan_time else "",
+            }
+        except Exception as exc:  # noqa: BLE001 - keep the desk deterministic
+            return {"available": False, "reason": f"Live radar summary unavailable: {exc}"}
 
     def _answer_done(self, token: int, answer: DeskAnswer) -> None:
         if token != self._ai_token:

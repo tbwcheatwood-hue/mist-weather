@@ -564,7 +564,7 @@ def _find_with_preset(
         headline = f"Lowest forecast rain chance: {window_text} on {day_label}"
         subject = "lowest forecast rain chance"
     else:
-        headline = f"Best {duration}-hour window for {preset.name}: {window_text} on {day_label}"
+        headline = f"Lowest forecast rain chance — best {duration}-hour window for {preset.name}: {window_text} on {day_label}"
         subject = f"{preset.name} limits"
     pops_text = ", ".join(
         f"{pop:g}% at {_hour_label((first_hour + i) % 24)}" for i, pop in enumerate(best.pop_values or [best.pop_first, best.pop_second])

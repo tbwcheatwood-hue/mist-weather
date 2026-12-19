@@ -434,12 +434,15 @@ def diff_alert_lifecycles(
             continue
         rank_old = alert_event_rank(old)
         rank_new = alert_event_rank(alert)
+        severity_words = {"unknown": 0, "minor": 1, "moderate": 2, "severe": 3, "extreme": 4}
+        sev_old = severity_words.get((old.severity or "").strip().lower(), 0)
+        sev_new = severity_words.get((alert.severity or "").strip().lower(), 0)
         is_update = (
             alert.message_type.strip().lower() == "update"
             or bool(alert.references)
             or old.id == alert.id
         )
-        if rank_new > rank_old:
+        if rank_new > rank_old or (rank_new == rank_old and sev_new > sev_old):
             changes.append((alert, "upgraded"))
         elif is_update and _changed(old, alert):
             changes.append((alert, "updated"))

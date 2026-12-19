@@ -7,6 +7,7 @@ with or without the AI desk.
 """
 from __future__ import annotations
 
+import os
 from datetime import datetime, time as dtime, timedelta
 
 from PySide6.QtCore import Qt, QTimer, QUrl, Signal

@@ -2,14 +2,28 @@
 from __future__ import annotations
 
 import base64
+import math
 import os
 import shutil
 import subprocess
 from datetime import datetime
 from typing import Any
 
-from PySide6.QtCore import QByteArray, QObject, QRunnable, Qt, QThreadPool, QTimer, Signal
-from PySide6.QtGui import QAction, QIcon, QKeySequence, QShortcut
+from PySide6.QtCore import QByteArray, QObject, QPointF, QRectF, QRunnable, QSize, Qt, QThreadPool, QTimer, Signal
+from PySide6.QtGui import (
+    QAction,
+    QBrush,
+    QColor,
+    QIcon,
+    QKeySequence,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QPolygonF,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -18,6 +32,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFormLayout,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -26,8 +41,10 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QSpinBox,
+    QSplitter,
     QStackedWidget,
     QSystemTrayIcon,
     QVBoxLayout,
@@ -43,11 +60,25 @@ from ..contracts import (
     normalize_ai_provider,
 )
 from ..state import AppState
-from ..util import format_age, format_local, format_utc, parse_time, utcnow
+from ..util import format_age, format_local, format_utc, parse_time, to_local, to_utc, utcnow
 from .ai_pane import AIPane
 from .radar_room import RadarRoomWorkspace
 from .storm_lab import StormLabWorkspace
-from .theme import AMBER, MUTED, role
+from .theme import (
+    ACCENT,
+    AMBER,
+    BORDER_HAIRLINE,
+    LIVE_GREEN,
+    LIVE_RED,
+    MUTED,
+    SEVERE_AMBER,
+    SPC_COLORS,
+    TEXT_MUTED,
+    TEXT_PRIMARY,
+    TEXT_SECONDARY,
+    role,
+    tone,
+)
 from .today import TodayWorkspace
 from .widgets import (
     BrandMark,
@@ -752,6 +783,926 @@ class LocationDialog(QDialog):
 
 
 # ---------------------------------------------------------------------------
+# Workstation shell visuals: vector nav icons, compact telemetry rail
+# ---------------------------------------------------------------------------
+def _coords_text(lat: float, lon: float) -> str:
+    ns = "N" if lat >= 0 else "S"
+    ew = "E" if lon >= 0 else "W"
+    return f"{abs(lat):.4f}°{ns}, {abs(lon):.4f}°{ew}"
+
+
+def _header_location_text(loc, state) -> str:
+    """Rich switcher label: CITY, ST (RADAR_ID) · lat, lon."""
+    name = str(getattr(loc, "name", "") or getattr(loc, "label", "") or "Location")
+    region = str(getattr(loc, "region", "") or "")
+    sample = bool(getattr(loc, "sample", False) or getattr(loc, "is_sample", False))
+    lat = float(getattr(loc, "lat", 0.0) or 0.0)
+    lon = float(getattr(loc, "lon", 0.0) or 0.0)
+    if sample:
+        return f"SAMPLE: {name} (fixture) · {_coords_text(lat, lon)}"
+    title = f"{name.upper()}, {region.upper()}" if region else name.upper()
+    station = ""
+    radars = getattr(loc, "nearest_radars", None) or []
+    if radars:
+        station = str(getattr(radars[0], "station_id", "") or "")
+    if not station and loc is getattr(state, "place", None):
+        sites = getattr(state, "radar_sites", None) or []
+        if sites:
+            station = str(getattr(sites[0], "station_id", "") or "")
+    tag = f" ({station})" if station else ""
+    return f"{title}{tag} · {_coords_text(lat, lon)}"
+
+
+def _nav_pixmap(kind: str, color: str, size: int = 16) -> QPixmap:
+    """Paint a crisp custom vector glyph for a navigation tab (no emoji)."""
+    dpr = 2
+    pm = QPixmap(size * dpr, size * dpr)
+    pm.setDevicePixelRatio(dpr)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing, True)
+    pen = QPen(QColor(color), 1.45)
+    pen.setCapStyle(Qt.RoundCap)
+    pen.setJoinStyle(Qt.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.NoBrush)
+    s = float(size)
+    c = QPointF(s / 2.0, s / 2.0)
+    if kind == "today":
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(color))
+        p.drawEllipse(c, s * 0.17, s * 0.17)
+        p.setPen(pen)
+        for i in range(8):
+            ang = math.radians(i * 45)
+            r1, r2 = s * 0.27, s * 0.40
+            p.drawLine(QPointF(c.x() + math.cos(ang) * r1, c.y() + math.sin(ang) * r1),
+                       QPointF(c.x() + math.cos(ang) * r2, c.y() + math.sin(ang) * r2))
+    elif kind == "radar":
+        for r in (0.20, 0.35, 0.49):
+            p.drawEllipse(c, s * r, s * r)
+        p.setPen(QPen(QColor(color), 1.7))
+        p.drawLine(c, QPointF(c.x() + s * 0.24, c.y() - s * 0.30))
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(color))
+        p.drawEllipse(c, s * 0.07, s * 0.07)
+    elif kind == "storm":
+        pts = []
+        for i in range(6):
+            ang = math.radians(i * 60 - 90)
+            pts.append(QPointF(c.x() + math.cos(ang) * s * 0.44, c.y() + math.sin(ang) * s * 0.44))
+        p.drawPolygon(QPolygonF(pts))
+        p.drawLine(QPointF(c.x(), c.y() - s * 0.44), c)
+        p.setPen(QPen(QColor(color), 1.2))
+        p.drawLine(c, QPointF(c.x() - s * 0.38, c.y() + s * 0.22))
+        p.drawLine(c, QPointF(c.x() + s * 0.38, c.y() + s * 0.22))
+    elif kind == "ai":
+        p.drawRoundedRect(QRectF(s * 0.14, s * 0.20, s * 0.72, s * 0.48), s * 0.15, s * 0.15)
+        p.drawLine(QPointF(s * 0.34, s * 0.68), QPointF(s * 0.25, s * 0.88))
+        p.drawLine(QPointF(s * 0.25, s * 0.88), QPointF(s * 0.50, s * 0.70))
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(color))
+        for dx in (-0.16, 0.0, 0.16):
+            p.drawEllipse(QPointF(c.x() + s * dx, s * 0.44), s * 0.038, s * 0.038)
+    elif kind == "replays":
+        p.drawArc(QRectF(s * 0.16, s * 0.16, s * 0.68, s * 0.68), 40 * 16, 290 * 16)
+        p.drawLine(c, QPointF(c.x(), s * 0.28))
+        p.drawLine(c, QPointF(c.x() + s * 0.20, c.y() + s * 0.08))
+        p.drawLine(QPointF(s * 0.16, s * 0.34), QPointF(s * 0.12, s * 0.50))
+        p.drawLine(QPointF(s * 0.16, s * 0.34), QPointF(s * 0.31, s * 0.40))
+    else:  # settings gear
+        p.drawEllipse(c, s * 0.21, s * 0.21)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(color))
+        p.drawEllipse(c, s * 0.055, s * 0.055)
+        p.setPen(pen)
+        for i in range(8):
+            ang = math.radians(i * 45)
+            p.drawLine(QPointF(c.x() + math.cos(ang) * s * 0.31, c.y() + math.sin(ang) * s * 0.31),
+                       QPointF(c.x() + math.cos(ang) * s * 0.43, c.y() + math.sin(ang) * s * 0.43))
+    p.end()
+    return pm
+
+
+class NavTabButton(QPushButton):
+    """Icon navigation tab with a glowing teal bottom indicator when active."""
+
+    def __init__(self, key: str, label: str, parent=None):
+        super().__init__(label, parent)
+        self.nav_key = key
+        self.setCursor(Qt.PointingHandCursor)
+        self.setProperty("role", "nav")
+        self.setProperty("active", "false")
+        self.setIconSize(QSize(15, 15))
+        self.setMinimumHeight(32)
+        self.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+        self._apply_icon(False)
+
+    def _apply_icon(self, active: bool) -> None:
+        color = ACCENT if active else "#8ea4bd"
+        self.setIcon(QIcon(_nav_pixmap(self.nav_key, color)))
+
+    def set_active(self, active: bool) -> None:
+        active = bool(active)
+        self.setProperty("active", "true" if active else "false")
+        self._apply_icon(active)
+        self.style().unpolish(self)
+        self.style().polish(self)
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        if self.property("active") == "true":
+            p = QPainter(self)
+            p.setRenderHint(QPainter.Antialiasing, True)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(ACCENT))
+            w = max(22.0, self.width() - 20.0)
+            p.drawRoundedRect(QRectF((self.width() - w) / 2.0, self.height() - 3.2, w, 2.4), 1.2, 1.2)
+            p.end()
+
+
+class _WarnGlyph(QWidget):
+    """Small painted severe-weather triangle glyph."""
+
+    def __init__(self, color: str = SEVERE_AMBER, size: int = 16, parent=None):
+        super().__init__(parent)
+        self._color = color
+        self.setFixedSize(size, size)
+
+    def set_color(self, color: str) -> None:
+        self._color = color
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        s = float(self.width())
+        path = QPainterPath()
+        path.moveTo(s * 0.5, s * 0.10)
+        path.lineTo(s * 0.94, s * 0.86)
+        path.lineTo(s * 0.06, s * 0.86)
+        path.closeSubpath()
+        p.setPen(QPen(QColor(self._color), 1.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        fill = QColor(self._color)
+        fill.setAlpha(34)
+        p.setBrush(fill)
+        p.drawPath(path)
+        p.setPen(QPen(QColor(self._color), 1.6, Qt.SolidLine, Qt.RoundCap))
+        p.drawLine(QPointF(s * 0.5, s * 0.36), QPointF(s * 0.5, s * 0.58))
+        p.drawPoint(QPointF(s * 0.5, s * 0.72))
+        p.end()
+
+
+def _cell_tracks(state, hosts=()) -> list:
+    for owner in (state, *hosts):
+        if owner is None:
+            continue
+        for attr in ("storm_cells", "cell_tracks", "tracked_cells"):
+            try:
+                val = getattr(owner, attr, None)
+            except Exception:
+                val = None
+            if callable(val):
+                try:
+                    val = val()
+                except Exception:
+                    val = None
+            if isinstance(val, (list, tuple)) and val:
+                return list(val)
+    return []
+
+
+def _lightning_strikes(state, hosts=()) -> list:
+    for owner in (state, *hosts):
+        if owner is None:
+            continue
+        for attr in ("lightning_strikes", "recent_strikes", "lightning_snapshot", "lightning"):
+            try:
+                val = getattr(owner, attr, None)
+            except Exception:
+                val = None
+            if callable(val):
+                try:
+                    val = val()
+                except Exception:
+                    val = None
+            if isinstance(val, (list, tuple)):
+                return list(val)
+            strikes = getattr(val, "strikes", None)
+            if strikes is not None:
+                try:
+                    return list(strikes)
+                except TypeError:
+                    pass
+    return []
+
+
+def _spc_risk(state):
+    for attr in ("spc_location_risk", "location_risk", "spc_risk"):
+        try:
+            val = getattr(state, attr, None)
+        except Exception:
+            val = None
+        if val is not None and (hasattr(val, "day1_label") or isinstance(val, dict)):
+            return val
+    return None
+
+
+class _SparklineWidget(QWidget):
+    """Compact 48-hour temperature spline with precipitation-probability wave."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._temps: list[float | None] = []
+        self._pops: list[float | None] = []
+        self._times: list = []
+        self._tz = "UTC"
+
+    def set_data(self, hourly, tz=None) -> None:
+        temps: list[float | None] = []
+        pops: list[float | None] = []
+        times: list = []
+        for hr in list(hourly or [])[:24]:
+            t = getattr(hr, "temperature_f", None)
+            temps.append(None if t is None else float(t))
+            p = getattr(hr, "pop_percent", None)
+            pops.append(None if p is None else float(p))
+            times.append(getattr(hr, "start", None))
+        self._temps, self._pops, self._times, self._tz = temps, pops, times, tz or "UTC"
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.TextAntialiasing, True)
+        w, h = float(self.width()), float(self.height())
+        vals = [(i, v) for i, v in enumerate(self._temps) if v is not None]
+        if len(vals) < 2 or w < 40 or h < 30:
+            f = p.font()
+            f.setPointSizeF(7.5)
+            p.setFont(f)
+            p.setPen(QColor(TEXT_MUTED))
+            p.drawText(self.rect(), Qt.AlignCenter, "48-hour trend needs hourly data")
+            p.end()
+            return
+        ml, mr, mt, mb = 6.0, 6.0, 11.0, 15.0
+        x0, x1 = ml, max(ml + 1.0, w - mr)
+        y0, y1 = mt, max(mt + 1.0, h - mb)
+        vmin = min(v for _, v in vals)
+        vmax = max(v for _, v in vals)
+        if vmax - vmin < 1.0:
+            vmin -= 1.0
+            vmax += 1.0
+        n = len(self._temps)
+
+        def pt(i: int, v: float) -> QPointF:
+            x = x0 + (x1 - x0) * (i / max(1, n - 1))
+            y = y1 - (y1 - y0) * ((v - vmin) / (vmax - vmin))
+            return QPointF(x, y)
+
+        pts = [pt(i, v) for i, v in vals]
+        path = QPainterPath(pts[0])
+        for a, b in zip(pts, pts[1:]):
+            midx = (a.x() + b.x()) / 2.0
+            path.cubicTo(QPointF(midx, a.y()), QPointF(midx, b.y()), b)
+        fill = QPainterPath(path)
+        fill.lineTo(QPointF(pts[-1].x(), y1))
+        fill.lineTo(QPointF(pts[0].x(), y1))
+        fill.closeSubpath()
+        grad = QLinearGradient(0, y0, 0, y1)
+        top = QColor(ACCENT)
+        top.setAlpha(86)
+        bot = QColor(ACCENT)
+        bot.setAlpha(4)
+        grad.setColorAt(0.0, top)
+        grad.setColorAt(1.0, bot)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QBrush(grad))
+        p.drawPath(fill)
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor(ACCENT), 1.8))
+        p.drawPath(path)
+        if any(v is not None and v > 0 for v in self._pops):
+            ppop = []
+            for i, v in enumerate(self._pops):
+                val = 0.0 if v is None else max(0.0, min(100.0, float(v)))
+                ppop.append(QPointF(x0 + (x1 - x0) * i / max(1, n - 1), y1 - (y1 - y0) * (val / 100.0)))
+            if len(ppop) >= 2:
+                wpath = QPainterPath(ppop[0])
+                for a, b in zip(ppop, ppop[1:]):
+                    midx = (a.x() + b.x()) / 2.0
+                    wpath.cubicTo(QPointF(midx, a.y()), QPointF(midx, b.y()), b)
+                p.setPen(QPen(QColor(56, 189, 248, 185), 1.25))
+                p.drawPath(wpath)
+        small = p.font()
+        small.setPointSizeF(6.8)
+        p.setFont(small)
+        p.setPen(QColor(TEXT_MUTED))
+        p.drawText(QRectF(0, 0, w - 2, mt + 1), Qt.AlignRight | Qt.AlignVCenter, f"{vmax:.0f}°")
+        p.drawText(QRectF(0, y1 - 1, w - 2, 11), Qt.AlignRight | Qt.AlignVCenter, f"{vmin:.0f}°")
+        for i, align in ((0, Qt.AlignLeft), (n - 1, Qt.AlignRight)):
+            t = self._times[i] if i < len(self._times) else None
+            if t is None:
+                continue
+            loc = to_local(t, self._tz)
+            if loc is None:
+                continue
+            label = loc.strftime("%I%p").lstrip("0")
+            p.drawText(QRectF(x0, h - 12, x1 - x0, 11), align | Qt.AlignVCenter, label)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(ACCENT))
+        p.drawEllipse(pts[-1], 2.3, 2.3)
+        p.end()
+
+
+class _HeatBarWidget(QWidget):
+    """Segmented hourly suitability heatbar (emerald / teal / amber / crimson)."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._hourly: list = []
+        self._best = None
+        self._tz = "UTC"
+        self.setToolTip(
+            "Hourly suitability for the dry-window solver: green = low rain chance, "
+            "amber = moderate, crimson = high. Outlined blocks are the best window."
+        )
+
+    def set_data(self, hourly, best=None, tz=None) -> None:
+        self._hourly = list(hourly or [])
+        self._best = best
+        self._tz = tz or "UTC"
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.TextAntialiasing, True)
+        w, h = float(self.width()), float(self.height())
+        if w < 20 or h < 18:
+            p.end()
+            return
+        now = utcnow()
+        entries: list = []
+        for hr in self._hourly[:24]:
+            end = to_utc(getattr(hr, "end", None)) if getattr(hr, "end", None) else None
+            if end is not None and end <= now:
+                continue
+            entries.append(hr)
+            if len(entries) >= 12:
+                break
+        if not entries and self._hourly:
+            entries = self._hourly[:12]
+        total = 12
+        gap = 2.0
+        seg_w = max(2.0, (w - gap * (total - 1)) / total)
+        bar_y, bar_h = 1.0, 11.0
+        bs = getattr(self._best, "start_local", None) if self._best is not None else None
+        be = getattr(self._best, "end_local", None) if self._best is not None else None
+        for i in range(total):
+            x = i * (seg_w + gap)
+            rect = QRectF(x, bar_y, seg_w, bar_h)
+            pop = getattr(entries[i], "pop_percent", None) if i < len(entries) else None
+            if pop is None:
+                col = QColor("#1b2838")
+            elif pop <= 15:
+                col = QColor(LIVE_GREEN)
+            elif pop <= 30:
+                col = QColor(ACCENT)
+            elif pop <= 50:
+                col = QColor(SEVERE_AMBER)
+            else:
+                col = QColor(LIVE_RED)
+            p.setPen(Qt.NoPen)
+            p.setBrush(col)
+            p.drawRoundedRect(rect, 1.5, 1.5)
+            if bs is not None and be is not None and i < len(entries):
+                loc = to_local(getattr(entries[i], "start", None), self._tz)
+                if loc is not None and bs <= loc < be:
+                    p.setPen(QPen(QColor(TEXT_PRIMARY), 1.1))
+                    p.setBrush(Qt.NoBrush)
+                    p.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), 2.0, 2.0)
+        small = p.font()
+        small.setPointSizeF(6.8)
+        p.setFont(small)
+        p.setPen(QColor(TEXT_MUTED))
+        for i in range(0, total, 3):
+            if i >= len(entries):
+                continue
+            loc = to_local(getattr(entries[i], "start", None), self._tz)
+            if loc is None:
+                continue
+            x = i * (seg_w + gap)
+            p.drawText(QRectF(x - 4, bar_y + bar_h + 2, max(34.0, seg_w * 3), 12),
+                       Qt.AlignLeft | Qt.AlignVCenter, loc.strftime("%I%p").lstrip("0"))
+        p.end()
+
+
+class TelemetryRail(QWidget):
+    """Persistent compact left rail: conditions, alert/SPC, dry window, 48h sparkline."""
+
+    def __init__(self, state, parent=None):
+        super().__init__(parent)
+        self.state = state
+        self._presets: list = []
+        self._active_alert = None
+        self._result = None
+        self.setObjectName("telemetryRail")
+        self.setMinimumWidth(250)
+        self.setMaximumWidth(380)
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
+        self._build()
+        for sig_name, slot in (
+            ("snapshotChanged", self.refresh),
+            ("alertsChanged", self.refresh),
+            ("supplementalChanged", self.refresh),
+            ("locationsChanged", self.refresh),
+            ("configChanged", self.refresh),
+            ("appModeChanged", lambda *_: self.refresh()),
+            ("weatherBusy", lambda *_: self.refresh()),
+        ):
+            sig = getattr(state, sig_name, None)
+            if sig is not None and hasattr(sig, "connect"):
+                try:
+                    sig.connect(slot)
+                except Exception:
+                    pass
+        self.dry_combo.currentTextChanged.connect(lambda *_: self._refresh_dry(getattr(self.state, "snapshot", None)))
+        self._countdown_timer = QTimer(self)
+        self._countdown_timer.setInterval(30_000)
+        self._countdown_timer.timeout.connect(self._update_countdown)
+        self._countdown_timer.start()
+        self.refresh()
+
+    # ---- construction -------------------------------------------------
+    def _build(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(12, 12, 12, 12)
+        root.setSpacing(10)
+        root.addWidget(self._build_conditions())
+        root.addWidget(self._build_alert())
+        root.addWidget(self._build_dry())
+        root.addWidget(self._build_spark())
+        root.addStretch(1)
+
+    @staticmethod
+    def _metric(grid: QGridLayout, col: int, caption: str) -> QLabel:
+        cap = QLabel(caption)
+        cap.setObjectName("small")
+        cap.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 9px; letter-spacing: 0.6px;")
+        val = QLabel("—")
+        val.setObjectName("telemetry")
+        val.setStyleSheet(f"color: {TEXT_PRIMARY}; font-size: 12px; font-weight: 600;")
+        grid.addWidget(cap, 0, col)
+        grid.addWidget(val, 1, col)
+        grid.setColumnStretch(col, 1)
+        return val
+
+    def _build_conditions(self) -> QFrame:
+        card = QFrame()
+        card.setObjectName("cardGlass")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(4)
+        head = QHBoxLayout()
+        head.setSpacing(6)
+        title = QLabel("CURRENT CONDITIONS")
+        title.setObjectName("sectionTitle")
+        head.addWidget(title)
+        head.addStretch(1)
+        self.rail_mode_pill = Pill("—", "muted")
+        head.addWidget(self.rail_mode_pill)
+        lay.addLayout(head)
+        self.temp_label = QLabel("—°F")
+        self.temp_label.setStyleSheet(
+            f"font-size: 34px; font-weight: 600; color: {TEXT_PRIMARY}; letter-spacing: -1.2px;"
+        )
+        lay.addWidget(self.temp_label)
+        self.cond_label = QLabel("Waiting for conditions")
+        self.cond_label.setObjectName("muted")
+        self.cond_label.setWordWrap(True)
+        lay.addWidget(self.cond_label)
+        self.feels_label = QLabel("")
+        self.feels_label.setObjectName("small")
+        lay.addWidget(self.feels_label)
+        self.wind_label = QLabel("Wind —")
+        self.wind_label.setObjectName("telemetry")
+        self.wind_label.setWordWrap(True)
+        self.wind_label.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 11px;")
+        lay.addWidget(self.wind_label)
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 4, 0, 0)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(1)
+        self.humidity_val = self._metric(grid, 0, "HUMIDITY")
+        self.dew_val = self._metric(grid, 1, "DEW POINT")
+        self.pressure_val = self._metric(grid, 2, "BAROMETER")
+        lay.addLayout(grid)
+        pills = QHBoxLayout()
+        pills.setContentsMargins(0, 4, 0, 0)
+        pills.setSpacing(5)
+        self.uv_pill = Pill("UV —", "muted")
+        self.aqi_pill = Pill("AQI —", "muted")
+        self.spc_pill = Pill("SPC —", "muted")
+        self.spc_pill.setVisible(False)
+        for pill in (self.uv_pill, self.aqi_pill, self.spc_pill):
+            pills.addWidget(pill)
+        pills.addStretch(1)
+        lay.addLayout(pills)
+        return card
+
+    def _build_alert(self) -> QFrame:
+        self.alert_card = QFrame()
+        self.alert_card.setObjectName("cardGlass")
+        lay = QVBoxLayout(self.alert_card)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(4)
+        head = QHBoxLayout()
+        head.setSpacing(7)
+        self.alert_glyph = _WarnGlyph(SEVERE_AMBER, 15)
+        head.addWidget(self.alert_glyph, 0, Qt.AlignTop)
+        self.alert_title = QLabel("No active alerts")
+        self.alert_title.setWordWrap(True)
+        self.alert_title.setStyleSheet(f"font-size: 12px; font-weight: 700; color: {TEXT_PRIMARY};")
+        head.addWidget(self.alert_title, 1)
+        lay.addLayout(head)
+        self.alert_meta = QLabel("Official NWS alerts")
+        self.alert_meta.setObjectName("small")
+        self.alert_meta.setWordWrap(True)
+        lay.addWidget(self.alert_meta)
+        self.alert_countdown = QLabel("")
+        self.alert_countdown.setStyleSheet(f"font-size: 11px; font-weight: 650; color: {SEVERE_AMBER};")
+        self.alert_countdown.setVisible(False)
+        lay.addWidget(self.alert_countdown)
+        self.cell_pill = Pill("", "amber")
+        self.cell_pill.setVisible(False)
+        lay.addWidget(self.cell_pill, 0, Qt.AlignLeft)
+        self.alert_card.setToolTip("Most significant active official NWS alert for the selected location.")
+        return self.alert_card
+
+    def _build_dry(self) -> QFrame:
+        card = QFrame()
+        card.setObjectName("cardGlass")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(4)
+        title = QLabel("CUSTOM DRY-WINDOW SOLVER")
+        title.setObjectName("sectionTitle")
+        lay.addWidget(title)
+        self.dry_combo = QComboBox()
+        self.dry_combo.setObjectName("railDryPreset")
+        self.dry_combo.setToolTip("Active dry-window preset. Edit presets in Today.")
+        self.dry_combo.setAccessibleName("Dry-window preset")
+        lay.addWidget(self.dry_combo)
+        self.dry_headline = QLabel("—")
+        self.dry_headline.setWordWrap(True)
+        self.dry_headline.setStyleSheet(f"font-size: 15px; font-weight: 750; color: {ACCENT}; letter-spacing: 0.2px;")
+        lay.addWidget(self.dry_headline)
+        self.dry_range = QLabel("")
+        self.dry_range.setObjectName("small")
+        self.dry_range.setWordWrap(True)
+        lay.addWidget(self.dry_range)
+        self.heatbar = _HeatBarWidget(self)
+        self.heatbar.setFixedHeight(34)
+        lay.addWidget(self.heatbar)
+        return card
+
+    def _build_spark(self) -> QFrame:
+        card = QFrame()
+        card.setObjectName("cardGlass")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(12, 10, 12, 8)
+        lay.setSpacing(2)
+        head = QHBoxLayout()
+        title = QLabel("COMPACT 48-HOUR")
+        title.setObjectName("sectionTitle")
+        head.addWidget(title)
+        head.addStretch(1)
+        sub = QLabel("Temp · Precip")
+        sub.setObjectName("small")
+        head.addWidget(sub)
+        lay.addLayout(head)
+        self.sparkline = _SparklineWidget(self)
+        self.sparkline.setFixedHeight(82)
+        self.sparkline.setToolTip("Next 24 hourly periods: temperature spline and precipitation probability wave.")
+        lay.addWidget(self.sparkline)
+        return card
+
+    # ---- refresh ------------------------------------------------------
+    def refresh(self, *args) -> None:
+        snap = getattr(self.state, "snapshot", None)
+        sup = getattr(self.state, "supplemental", None)
+        if sup is None and snap is not None:
+            sup = getattr(snap, "supplemental", None)
+        self._refresh_mode()
+        self._refresh_conditions(snap, sup)
+        self._refresh_alert(snap)
+        self._refresh_dry(snap)
+        self._refresh_spark(snap)
+
+    def _refresh_mode(self) -> None:
+        try:
+            label = self.state.mode_label()
+        except Exception:
+            label = "NO DATA"
+        value = {
+            "LIVE": "live",
+            "CACHED": "amber",
+            "SAMPLE DATA": "amber",
+            "REPLAY MODE": "amber",
+            "REPLAY": "amber",
+            "ERROR": "red",
+        }.get(label, "muted")
+        short = {
+            "SAMPLE DATA": "SAMPLE",
+            "REPLAY MODE": "REPLAY",
+            "NO DATA": "NO DATA",
+        }.get(label, label)
+        if getattr(self.state, "offline", False) and short == "LIVE":
+            short = "OFFLINE"
+        self.rail_mode_pill.set_state(short, value)
+        self.rail_mode_pill.setToolTip(f"Data mode: {label}")
+
+    def _refresh_conditions(self, snap, sup) -> None:
+        cur = getattr(snap, "current", None) if snap is not None else None
+        hourly = list(getattr(snap, "hourly", None) or []) if snap is not None else []
+        if cur is not None:
+            temp = getattr(cur, "temperature_f", None)
+            self.temp_label.setText(f"{float(temp):.0f}°F" if temp is not None else "—°F")
+            cond = getattr(cur, "text_description", "") or getattr(cur, "short_forecast", "") or ""
+            if not cond and hourly:
+                cond = getattr(hourly[0], "short_forecast", "") or ""
+            self.cond_label.setText(cond or "Conditions available")
+            feels = getattr(cur, "feels_like_f", None)
+            if feels is None and hourly:
+                feels = getattr(hourly[0], "feels_like_f", None)
+            self.feels_label.setText(f"Feels like {float(feels):.0f}°F" if feels is not None else "")
+            self.feels_label.setVisible(bool(self.feels_label.text()))
+            wind = getattr(cur, "wind_speed_mph", None)
+            gust = getattr(cur, "wind_gust_mph", None)
+            wtext = str(getattr(cur, "wind_speed_text", "") or "")
+            if wind is not None:
+                wtxt = wtext or f"{float(wind):.0f} mph"
+                if gust:
+                    wtxt += f"  (Gusts {float(gust):.0f} mph)"
+            else:
+                wtxt = wtext or "Wind —"
+            self.wind_label.setText(wtxt)
+            hum = getattr(cur, "humidity_percent", None)
+            self.humidity_val.setText(f"{float(hum):.0f}%" if hum is not None else "—")
+            dew = getattr(cur, "dewpoint_f", None)
+            self.dew_val.setText(f"{float(dew):.0f}°F" if dew is not None else "—")
+            pres = getattr(cur, "pressure_inhg", None)
+            self.pressure_val.setText(f"{float(pres):.2f} inHg" if pres is not None else "—")
+        else:
+            loading = bool(getattr(self.state, "weather_loading", False))
+            self.temp_label.setText("—°F")
+            self.cond_label.setText("Loading conditions…" if loading else "No observation available")
+            self.feels_label.setVisible(False)
+            self.wind_label.setText("Wind —")
+            for lbl in (self.humidity_val, self.dew_val, self.pressure_val):
+                lbl.setText("—")
+        uv = getattr(sup, "uv_index", None) if sup is not None else None
+        if uv is not None:
+            uv_val = float(uv)
+            cat = ("Low" if uv_val < 3 else "Moderate" if uv_val < 6 else "High" if uv_val < 8
+                   else "Very High" if uv_val < 11 else "Extreme")
+            self.uv_pill.set_state(f"UV {uv_val:.0f} {cat}",
+                                   "live" if cat == "Low" else "amber" if cat in {"Moderate", "High"} else "red")
+        else:
+            self.uv_pill.set_state("UV —", "muted")
+        aqi = getattr(sup, "us_aqi", None) if sup is not None else None
+        if aqi is not None:
+            aqi_val = int(aqi)
+            if aqi_val <= 50:
+                cat, aqi_tone = "Good", "live"
+            elif aqi_val <= 100:
+                cat, aqi_tone = "Moderate", "amber"
+            elif aqi_val <= 150:
+                cat, aqi_tone = "USG", "amber"
+            elif aqi_val <= 200:
+                cat, aqi_tone = "Unhealthy", "red"
+            elif aqi_val <= 300:
+                cat, aqi_tone = "Very Unhealthy", "red"
+            else:
+                cat, aqi_tone = "Hazardous", "red"
+            self.aqi_pill.set_state(f"AQI {aqi_val} {cat}", aqi_tone)
+        else:
+            self.aqi_pill.set_state("AQI —", "muted")
+        risk = _spc_risk(self.state)
+        day1 = None
+        if risk is not None:
+            day1 = risk.get("day1_label") if isinstance(risk, dict) else getattr(risk, "day1_label", None)
+        if day1:
+            label = str(day1).upper()
+            spc_tone = ("live" if label in {"TSTM", "MRGL"} else "amber" if label in {"SLGT", "ENH"}
+                        else "red" if label in {"MDT", "HIGH"} else "muted")
+            self.spc_pill.set_state(f"SPC D1 · {label}", spc_tone)
+            tags = risk.get("active_prob_tags") if isinstance(risk, dict) else getattr(risk, "active_prob_tags", None)
+            tip = "Official NOAA SPC Day 1 convective outlook for this location."
+            if tags:
+                tip += " Probabilities: " + ", ".join(str(t) for t in tags) + "."
+            self.spc_pill.setToolTip(tip)
+            self.spc_pill.setVisible(True)
+        else:
+            self.spc_pill.setVisible(False)
+
+    def _refresh_alert(self, snap) -> None:
+        feed = getattr(self.state, "alerts", None)
+        active: list = []
+        if feed is not None:
+            try:
+                active = list(feed.current_alerts())
+            except Exception:
+                active = []
+
+        def _prio(a) -> int:
+            ev = str(getattr(a, "event", "")).lower()
+            if "tornado warning" in ev:
+                return 6
+            if "severe thunderstorm warning" in ev:
+                return 5
+            if "flash flood warning" in ev:
+                return 4
+            if "warning" in ev:
+                return 3
+            if "watch" in ev:
+                return 2
+            if "advisory" in ev:
+                return 1
+            return 0
+
+        if active:
+            alert = max(active, key=_prio)
+            self.alert_card.setObjectName("severeCard")
+            self.alert_glyph.set_color(SEVERE_AMBER)
+            self.alert_title.setText(str(getattr(alert, "event", "Weather alert")))
+            aid = str(getattr(alert, "id", "") or "")
+            short_id = aid.split(":")[-1] if aid else ""
+            tz = (getattr(snap, "timezone", None) if snap is not None else None) \
+                or getattr(getattr(snap, "location", None), "timezone", None) \
+                or getattr(getattr(self.state, "place", None), "timezone", None)
+            exp = getattr(alert, "expires", None) or getattr(alert, "ends", None)
+            parts = []
+            if short_id:
+                parts.append(f"#{short_id}")
+            if exp is not None:
+                parts.append(f"EXP {format_local(exp, tz, '%I:%M %p %Z').lstrip('0')}")
+            self.alert_meta.setText(" · ".join(parts) or str(getattr(alert, "area_desc", "") or "Official NWS alert"))
+            self._active_alert = alert
+            self.alert_countdown.setVisible(True)
+            self._update_countdown()
+        else:
+            self.alert_card.setObjectName("cardGlass")
+            self.alert_glyph.set_color(TEXT_MUTED)
+            state_txt = str(getattr(feed, "state", "unavailable")) if feed is not None else "unavailable"
+            quiet = state_txt in {"active", "none", "sample", "replay"}
+            self.alert_title.setText("No active alerts" if quiet else "Alerts unavailable")
+            self.alert_meta.setText(f"Official NWS alerts · {state_txt}")
+            self.alert_countdown.setVisible(False)
+            self._active_alert = None
+        self.alert_card.style().unpolish(self.alert_card)
+        self.alert_card.style().polish(self.alert_card)
+        self.alert_card.update()
+        tracks = _cell_tracks(self.state)
+        eta_tracks = [t for t in tracks if getattr(t, "eta_minutes", None) is not None]
+        if eta_tracks:
+            t = min(eta_tracks, key=lambda x: float(getattr(x, "eta_minutes", 0) or 0))
+            cid = str(getattr(t, "cell_id", "") or "CELL")
+            peak = float(getattr(t, "peak_dbz", 0) or 0)
+            eta = float(t.eta_minutes)
+            self.cell_pill.set_state(f"CELL {cid} · {peak:.0f} dBZ · ETA {eta:.0f}m", "amber")
+            self.cell_pill.setToolTip(
+                f"Tracked storm cell approaching: {cid}, peak {peak:.0f} dBZ, ETA {eta:.0f} min."
+            )
+            self.cell_pill.setVisible(True)
+        else:
+            self.cell_pill.setVisible(False)
+
+    def _update_countdown(self) -> None:
+        alert = self._active_alert
+        if alert is None:
+            return
+        exp = getattr(alert, "expires", None) or getattr(alert, "ends", None)
+        if exp is None:
+            self.alert_countdown.setVisible(False)
+            return
+        try:
+            from ..util import human_duration
+            secs = (to_utc(exp) - utcnow()).total_seconds()
+        except Exception:
+            self.alert_countdown.setVisible(False)
+            return
+        if secs <= 0:
+            self.alert_countdown.setText("Expired")
+            self.alert_countdown.setStyleSheet(f"font-size: 11px; font-weight: 650; color: {TEXT_MUTED};")
+        else:
+            self.alert_countdown.setText(f"{human_duration(secs)} remaining")
+            self.alert_countdown.setStyleSheet(f"font-size: 11px; font-weight: 650; color: {SEVERE_AMBER};")
+
+    def _sync_presets(self) -> None:
+        try:
+            from ..contracts import DEFAULT_DRY_WINDOW_PRESETS, DryWindowPreset
+        except Exception:
+            return
+        cfg = getattr(self.state, "config", None)
+        raw = getattr(cfg, "dry_window_presets", None) if cfg is not None else None
+        presets: list = []
+        if raw:
+            for item in raw:
+                if isinstance(item, DryWindowPreset):
+                    presets.append(item)
+                elif isinstance(item, dict):
+                    try:
+                        presets.append(DryWindowPreset(**item))
+                    except TypeError:
+                        pass
+        if not presets:
+            presets = list(DEFAULT_DRY_WINDOW_PRESETS)
+        names = [p.name for p in presets]
+        active = str(getattr(cfg, "active_dry_window_preset", "") or "") if cfg is not None else ""
+        current = [self.dry_combo.itemText(i) for i in range(self.dry_combo.count())]
+        if names != current:
+            self.dry_combo.blockSignals(True)
+            self.dry_combo.clear()
+            self.dry_combo.addItems(names)
+            self.dry_combo.blockSignals(False)
+        if active not in names and names:
+            active = names[0]
+        idx = self.dry_combo.findText(active)
+        if idx >= 0 and idx != self.dry_combo.currentIndex():
+            self.dry_combo.blockSignals(True)
+            self.dry_combo.setCurrentIndex(idx)
+            self.dry_combo.blockSignals(False)
+        self._presets = presets
+
+    def _refresh_dry(self, snap) -> None:
+        self._sync_presets()
+        hourly = list(getattr(snap, "hourly", None) or []) if snap is not None else []
+        if not hourly:
+            self._result = None
+            self.dry_headline.setText("No forecast periods available")
+            self.dry_headline.setStyleSheet(f"font-size: 13px; font-weight: 700; color: {TEXT_SECONDARY};")
+            self.dry_range.setText("The solver needs hourly rain chance, wind and temperature.")
+            self.heatbar.set_data([], None, "UTC")
+            return
+        preset = next((p for p in self._presets if p.name == self.dry_combo.currentText()), None)
+        tz = (getattr(snap, "timezone", "") or getattr(getattr(snap, "location", None), "timezone", "") or "UTC")
+        try:
+            from ..analysis.dry_window import find_driest_two_hour_window
+            result = find_driest_two_hour_window(
+                hourly,
+                getattr(getattr(snap, "location", None), "label", ""),
+                tz,
+                now=utcnow(),
+                source_url=getattr(getattr(snap, "forecast_status", None), "url", "") or "",
+                mode=getattr(snap, "mode", "live"),
+                preset=preset,
+            )
+        except Exception:
+            result = None
+        self._result = result
+        best = getattr(result, "best", None) if result is not None else None
+        if best is not None:
+            score = max(0, min(100, int(round(100.0 - float(getattr(best, "max_pop", 0.0) or 0.0)))))
+            color = LIVE_GREEN if score >= 70 else SEVERE_AMBER if score >= 40 else LIVE_RED
+            self.dry_headline.setText(f"{score}% FAVORABLE WINDOW")
+            self.dry_headline.setStyleSheet(f"font-size: 15px; font-weight: 750; color: {color}; letter-spacing: 0.2px;")
+            start_l = getattr(best, "start_local", None)
+            end_l = getattr(best, "end_local", None)
+
+            def _clock(dt) -> str:
+                return dt.strftime("%I:%M %p").lstrip("0") if dt is not None else "—"
+
+            max_pop = float(getattr(best, "max_pop", 0.0) or 0.0)
+            self.dry_range.setText(f"{_clock(start_l)} – {_clock(end_l)} · max rain chance {max_pop:.0f}%")
+            tip = "\n".join(x for x in (
+                str(getattr(result, "headline", "") or ""),
+                str(getattr(result, "explanation", "") or ""),
+                "Favorable score = 100 minus the lowest forecast rain chance in the window; not a guarantee.",
+            ) if x)
+            self.dry_headline.setToolTip(tip)
+            self.heatbar.set_data(hourly, best, tz)
+        elif result is not None:
+            self.dry_headline.setText(str(getattr(result, "headline", "") or "No favorable window"))
+            self.dry_headline.setStyleSheet(f"font-size: 13px; font-weight: 700; color: {SEVERE_AMBER};")
+            self.dry_range.setText(str(getattr(result, "explanation", "") or "")[:170])
+            self.heatbar.set_data(hourly, None, tz)
+        else:
+            self.dry_headline.setText("Dry-window solver unavailable")
+            self.dry_headline.setStyleSheet(f"font-size: 13px; font-weight: 700; color: {TEXT_SECONDARY};")
+            self.dry_range.setText("")
+            self.heatbar.set_data([], None, tz)
+
+    def _refresh_spark(self, snap) -> None:
+        hourly = list(getattr(snap, "hourly", None) or []) if snap is not None else []
+        tz = (getattr(snap, "timezone", "") if snap is not None else "") \
+            or getattr(getattr(snap, "location", None), "timezone", None) or "UTC"
+        self.sparkline.set_data(hourly[:24], tz)
+
+
+# ---------------------------------------------------------------------------
 # Main window
 # ---------------------------------------------------------------------------
 class MainWindow(QMainWindow):
@@ -764,6 +1715,8 @@ class MainWindow(QMainWindow):
         self._force_quit = False
         self._closed = False
         self._ai_place_id = getattr(getattr(self.state, "place", None), "id", "")
+        self._active_nav_key = getattr(self.state, "workspace", "today") or "today"
+        self.freshness_label: QLabel | None = None
         self.tray_icon: QSystemTrayIcon | None = None
         self.tray_menu: QMenu | None = None
         self.last_notification: tuple[str, str] | None = None
@@ -780,9 +1733,14 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"{APP_NAME} — {APP_LONG_NAME}")
         self.setWindowIcon(logo_pixmap(128))
         self.resize(1500, 950)
-        self.setMinimumSize(1180, 760)
+        self.setMinimumSize(1120, 680)
         self._build()
         self._wire()
+        self._footer_timer = QTimer(self)
+        self._footer_timer.setObjectName("telemetryFooterTimer")
+        self._footer_timer.setInterval(500)
+        self._footer_timer.timeout.connect(self._update_telemetry_footer)
+        self._footer_timer.start()
         self._restore_geometry()
         self._update_mode()
         self._update_workspace(self.state.workspace)
@@ -790,6 +1748,7 @@ class MainWindow(QMainWindow):
         self._update_timeline_controls()
         self._update_freshness()
         self._populate_header_locations()
+        self._update_telemetry_footer()
         self._ai_visible = True
         self.ai_pane.setVisible(True)
         self.ai_btn.setChecked(True)
@@ -809,75 +1768,111 @@ class MainWindow(QMainWindow):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
-        # ---- persistent top bar ----
+        # ---- command header bar ----
         self.top_bar = QWidget()
-        self.top_bar.setObjectName("topBar")
-        self.top_bar.setFixedHeight(66)
+        self.top_bar.setObjectName("commandHeader")
+        self.top_bar.setFixedHeight(64)
         tb = QHBoxLayout(self.top_bar)
-        tb.setContentsMargins(14, 8, 12, 8)
-        tb.setSpacing(7)
-        tb.addWidget(BrandMark(34))
-        brand_col = QVBoxLayout()
-        brand_col.setSpacing(0)
-        brand = QLabel(APP_NAME)
+        tb.setContentsMargins(12, 7, 10, 7)
+        tb.setSpacing(6)
+        tb.addWidget(BrandMark(38), 0, Qt.AlignVCenter)
+        brand_block = QWidget()
+        brand_block.setObjectName("brandBlock")
+        brand_block.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
+        brand_col = QVBoxLayout(brand_block)
+        brand_col.setContentsMargins(0, 0, 0, 0)
+        brand_col.setSpacing(2)
+        brand_row = QHBoxLayout()
+        brand_row.setSpacing(6)
+        brand = QLabel("MIST WEATHER")
         brand.setObjectName("brand")
-        brand_col.addWidget(brand)
-        brand_sub = QLabel("METEOROLOGICAL INSIGHT AND SKY TRACKING")
-        brand_sub.setObjectName("brandSub")
-        brand_col.addWidget(brand_sub)
-        tb.addLayout(brand_col)
-        sep = QFrame()
-        sep.setFixedWidth(1)
-        sep.setStyleSheet("background: #1c2d40;")
-        sep.setFixedHeight(30)
-        tb.addSpacing(2)
-        tb.addWidget(sep)
-        tb.addSpacing(1)
-
-        self.nav_buttons: dict[str, QPushButton] = {}
-        for key, label, tip in (
-            ("today", "Today", "Current conditions, forecast and official alerts (Ctrl+1)"),
-            ("radar", "Radar Room", "2D radar map and shared timeline (Ctrl+2)"),
-            ("storm", "Storm Lab", "3D volume, vertical slice and data inspector (Ctrl+3)"),
-        ):
-            b = QPushButton(label)
-            self.nav_buttons[key] = b
-            b.setCursor(Qt.PointingHandCursor)
-            b.setToolTip(tip)
-            b.setAccessibleName(label)
-            b.clicked.connect(lambda _=False, k=key: self.state.set_workspace(k))
-            tb.addWidget(b)
-
-        # Persistent Saved Location switcher + manager.
-        self.location_combo = QComboBox()
-        self.location_combo.setObjectName("savedLocationSwitcher")
-        self.location_combo.setMinimumWidth(148)
-        self.location_combo.setMaximumWidth(190)
-        self.location_combo.setToolTip("Switch between saved locations")
-        self.location_combo.setAccessibleName("Saved location switcher")
-        self.location_combo.currentIndexChanged.connect(self._on_header_location_changed)
-        tb.addWidget(self.location_combo)
-        self.locations_btn = QPushButton("Locations")
-        self.locations_btn.setObjectName("locationsButton")
-        self.locations_btn.setProperty("role", "ghost")
-        self.locations_btn.setToolTip("Search for a place and manage saved locations")
-        self.locations_btn.clicked.connect(self.open_locations)
-        tb.addWidget(self.locations_btn)
-        tb.addStretch(1)
-
-        self.freshness_label = QLabel("")
-        self.freshness_label.setObjectName("headerFreshness")
-        self.freshness_label.setStyleSheet(f"color: {MUTED}; font-size: 10px;")
-        self.freshness_label.setToolTip("Independent freshness of forecast, observation and alert feeds")
-        tb.addWidget(self.freshness_label)
-
+        brand.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
+        brand_row.addWidget(brand)
+        self.version_pill = Pill(f"v{__version__}", "teal")
+        self.version_pill.setObjectName("versionPill")
+        self.version_pill.setToolTip("MIST Weather — Atmospheric Workstation")
+        brand_row.addWidget(self.version_pill)
+        brand_row.addStretch(1)
+        brand_col.addLayout(brand_row)
+        brand_sub_row = QHBoxLayout()
+        brand_sub_row.setSpacing(6)
         self.mode_pill = Pill("LOADING", "muted")
         self.mode_pill.setObjectName("headerModePill")
         self.mode_pill.setToolTip("Data mode. LIVE, REPLAY, cached and unavailable states are never mixed silently.")
-        tb.addWidget(self.mode_pill)
+        brand_sub_row.addWidget(self.mode_pill)
+        brand_sub_row.addStretch(1)
+        brand_col.addLayout(brand_sub_row)
+        tb.addWidget(brand_block)
+        sep = QFrame()
+        sep.setFixedWidth(1)
+        sep.setFixedHeight(36)
+        sep.setStyleSheet(f"background: {BORDER_HAIRLINE};")
+        tb.addWidget(sep)
+
+        # Rich location switcher: CITY, ST (RADAR_ID) · lat, lon + feed status line.
+        loc_wrap = QWidget()
+        loc_wrap.setObjectName("locationBlock")
+        loc_wrap.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        lw = QVBoxLayout(loc_wrap)
+        lw.setContentsMargins(0, 0, 0, 0)
+        lw.setSpacing(1)
+        loc_row = QHBoxLayout()
+        loc_row.setSpacing(6)
+        self.location_combo = QComboBox()
+        self.location_combo.setObjectName("savedLocationSwitcher")
+        self.location_combo.setMinimumWidth(240)
+        self.location_combo.setMaximumWidth(300)
+        self.location_combo.setFixedHeight(28)
+        self.location_combo.setToolTip("Switch between saved locations")
+        self.location_combo.setAccessibleName("Saved location switcher")
+        self.location_combo.currentIndexChanged.connect(self._on_header_location_changed)
+        loc_row.addWidget(self.location_combo)
+        self.locations_btn = QPushButton("Manage")
+        self.locations_btn.setObjectName("locationsButton")
+        self.locations_btn.setProperty("role", "ghost")
+        self.locations_btn.setFixedHeight(28)
+        self.locations_btn.setToolTip("Search for a place and manage saved locations")
+        self.locations_btn.clicked.connect(self.open_locations)
+        loc_row.addWidget(self.locations_btn)
+        lw.addLayout(loc_row)
+        status_row = QHBoxLayout()
+        status_row.setContentsMargins(2, 0, 0, 0)
+        status_row.setSpacing(4)
+        self.location_dot = QLabel("●")
+        self.location_dot.setStyleSheet(f"color: {LIVE_GREEN}; font-size: 9px;")
+        self.location_dot.setToolTip("Feed status indicator")
+        status_row.addWidget(self.location_dot)
+        self.location_status_label = QLabel("LIVE · NEXRAD LEVEL II ACTIVE")
+        self.location_status_label.setObjectName("small")
+        self.location_status_label.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 10px;")
+        status_row.addWidget(self.location_status_label)
+        status_row.addStretch(1)
+        lw.addLayout(status_row)
+        tb.addWidget(loc_wrap)
+
+        self.updated_label = QLabel("Updated\n—")
+        self.updated_label.setObjectName("telemetry")
+        self.updated_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.updated_label.setToolTip("Local time of the latest observation or fetch for the active location.")
+        tb.addWidget(self.updated_label)
+        tb.addStretch(1)
+
+        self.network_label = QLabel("● ONLINE")
+        self.network_label.setObjectName("networkStatus")
+        self.network_label.setToolTip("Network and live feed status")
+        tb.addWidget(self.network_label)
+
+        self.refresh_btn = QPushButton("REFRESH NOW")
+        self.refresh_btn.setObjectName("headerRefreshButton")
+        self.refresh_btn.setProperty("role", "primary")
+        self.refresh_btn.setFixedHeight(30)
+        self.refresh_btn.setToolTip("Refresh weather for the selected place (Ctrl+R / F5)")
+        self.refresh_btn.clicked.connect(self.state.refresh)
+        tb.addWidget(self.refresh_btn)
         self.offline_btn = QPushButton("Offline")
         self.offline_btn.setProperty("role", "toggle")
         self.offline_btn.setCheckable(True)
+        self.offline_btn.setFixedHeight(28)
         self.offline_btn.setToolTip("Offline mode: cached weather only, storm replay always works (Ctrl+Shift+O)")
         self.offline_btn.toggled.connect(self._on_offline_toggled)
         tb.addWidget(self.offline_btn)
@@ -885,26 +1880,23 @@ class MainWindow(QMainWindow):
         self.ai_btn.setProperty("role", "toggle")
         self.ai_btn.setCheckable(True)
         self.ai_btn.setChecked(True)
-        self.ai_btn.setToolTip("Show or hide the AI Weather Desk pane (Ctrl+Shift+A)")
+        self.ai_btn.setFixedHeight(28)
+        self.ai_btn.setToolTip("Show or hide the AI Weather Desk rail (Ctrl+Shift+A)")
         self.ai_btn.toggled.connect(self._set_ai_visible)
         tb.addWidget(self.ai_btn)
-        self.settings_btn = QPushButton("Settings")
-        self.settings_btn.setObjectName("settingsButton")
-        self.settings_btn.setProperty("role", "ghost")
-        self.settings_btn.setToolTip("Units, polling intervals, AI endpoint, notifications and tray")
-        self.settings_btn.clicked.connect(self.open_settings)
-        tb.addWidget(self.settings_btn)
         self.present_btn = QPushButton("Present")
         self.present_btn.setProperty("role", "ghost")
+        self.present_btn.setFixedHeight(28)
         self.present_btn.setToolTip("Presentation view: hide controls, keep mode and provenance (F11)")
         self.present_btn.clicked.connect(lambda: self.state.set_presentation(not self.state.presentation))
         tb.addWidget(self.present_btn)
-        self.refresh_btn = QPushButton("Refresh")
-        self.refresh_btn.setObjectName("headerRefreshButton")
-        self.refresh_btn.setProperty("role", "primary")
-        self.refresh_btn.setToolTip("Refresh weather for the selected place (Ctrl+R / F5)")
-        self.refresh_btn.clicked.connect(self.state.refresh)
-        tb.addWidget(self.refresh_btn)
+        self.settings_btn = QPushButton("Settings")
+        self.settings_btn.setObjectName("settingsButton")
+        self.settings_btn.setProperty("role", "ghost")
+        self.settings_btn.setFixedHeight(28)
+        self.settings_btn.setToolTip("Units, polling intervals, AI endpoint, notifications and tray")
+        self.settings_btn.clicked.connect(self.open_settings)
+        tb.addWidget(self.settings_btn)
         outer.addWidget(self.top_bar)
 
         # ---- presentation bar (provenance + mode stay visible) ----
@@ -928,22 +1920,81 @@ class MainWindow(QMainWindow):
         self.presentation_bar.setVisible(False)
         outer.addWidget(self.presentation_bar)
 
-        # ---- workspace + AI pane ----
+        # ---- secondary icon navigation bar ----
+        self.nav_bar = QWidget()
+        self.nav_bar.setObjectName("navBar")
+        self.nav_bar.setFixedHeight(42)
+        nb = QHBoxLayout(self.nav_bar)
+        nb.setContentsMargins(14, 4, 12, 4)
+        nb.setSpacing(4)
+        self.nav_buttons: dict[str, NavTabButton] = {}
+        for key, label, tip in (
+            ("today", "TODAY", "Current conditions, forecast and official alerts (Ctrl+1)"),
+            ("radar", "RADAR ROOM", "2D radar map and shared timeline (Ctrl+2)"),
+            ("storm", "STORM LAB (3D)", "3D volumetric storm, lightning and vertical slice (Ctrl+3)"),
+            ("ai", "AI WEATHER DESK", "Focus the Mist AI Weather Desk rail (Ctrl+4)"),
+            ("replays", "HISTORICAL REPLAYS", "Shared historical replay timeline and bundled scenes (Ctrl+5)"),
+            ("settings", "SETTINGS", "Units, polling intervals, AI endpoint, notifications and tray (Ctrl+,)"),
+        ):
+            b = NavTabButton(key, label)
+            b.setToolTip(tip)
+            b.setAccessibleName(label)
+            b.clicked.connect(lambda _=False, k=key: self._on_nav_clicked(k))
+            self.nav_buttons[key] = b
+            nb.addWidget(b)
+        nb.addStretch(1)
+        self.nav_hint = QLabel("")
+        self.nav_hint.setObjectName("small")
+        self.nav_hint.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px;")
+        nb.addWidget(self.nav_hint)
+        outer.addWidget(self.nav_bar)
+
+        # ---- 3-pane workstation: telemetry rail | workspace | AI desk ----
         self.content_row = QWidget()
         self.content_row.setObjectName("workspaceArea")
-        cr = QHBoxLayout(self.content_row)
+        cr = QVBoxLayout(self.content_row)
         cr.setContentsMargins(0, 0, 0, 0)
         cr.setSpacing(0)
+        self.workstation_splitter = QSplitter(Qt.Horizontal)
+        self.workstation_splitter.setObjectName("workstationSplitter")
+        self.workstation_splitter.setChildrenCollapsible(False)
+        self.workstation_splitter.setHandleWidth(3)
+
+        self.telemetry_rail_scroll = QScrollArea()
+        self.telemetry_rail_scroll.setObjectName("telemetryRailScroll")
+        self.telemetry_rail_scroll.setWidgetResizable(True)
+        self.telemetry_rail_scroll.setFrameShape(QFrame.NoFrame)
+        self.telemetry_rail_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.telemetry_rail_scroll.setMinimumWidth(262)
+        self.telemetry_rail_scroll.setMaximumWidth(380)
+        self.telemetry_rail = self._build_telemetry_rail()
+        self.telemetry_rail_scroll.setWidget(self.telemetry_rail)
+        self.workstation_splitter.addWidget(self.telemetry_rail_scroll)
+
         self.stack = QStackedWidget()
+        self.stack.setMinimumSize(0, 0)
         self.today = TodayWorkspace(self.state)
         self.radar = RadarRoomWorkspace(self.state)
         self.storm = StormLabWorkspace(self.state)
+        # Allow the center pane to shrink inside the 3-pane splitter on 1280x720.
+        self.today.setMinimumWidth(360)
+        for ws in (self.radar, self.storm):
+            ws.setMinimumSize(0, 0)
+            ws.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
         self.stack.addWidget(self.today)
         self.stack.addWidget(self.radar)
         self.stack.addWidget(self.storm)
-        cr.addWidget(self.stack, 1)
+        self.workstation_splitter.addWidget(self.stack)
+
         self.ai_pane = AIPane(self.state)
-        cr.addWidget(self.ai_pane, 0)
+        self.ai_pane.setMinimumWidth(280)
+        self.ai_pane.setMaximumWidth(460)
+        self.workstation_splitter.addWidget(self.ai_pane)
+        self.workstation_splitter.setStretchFactor(0, 0)
+        self.workstation_splitter.setStretchFactor(1, 1)
+        self.workstation_splitter.setStretchFactor(2, 0)
+        self.workstation_splitter.setSizes([300, 900, 340])
+        cr.addWidget(self.workstation_splitter)
         outer.addWidget(self.content_row, 1)
 
         # ---- shared timeline dock ----
@@ -991,9 +2042,33 @@ class MainWindow(QMainWindow):
         td.addWidget(self.timeline_bar)
         outer.addWidget(self.timeline_dock)
 
-        self.setStyleSheet("QStatusBar { background: #07111d; color: #a9bccf; font-size: 10px; }")
+        # ---- 24px micro-telemetry footer strip ----
+        self.telemetry_footer = QWidget()
+        self.telemetry_footer.setObjectName("telemetryFooter")
+        self.telemetry_footer.setFixedHeight(24)
+        ff = QHBoxLayout(self.telemetry_footer)
+        ff.setContentsMargins(14, 0, 12, 0)
+        ff.setSpacing(18)
+        self.footer_stream = QLabel("STREAM  —")
+        self.footer_radar = QLabel("RADAR  —")
+        self.footer_cells = QLabel("CELLS  0")
+        self.footer_lightning = QLabel("LIGHTNING  0")
+        self.footer_renderer = QLabel("RENDERER  —")
+        for lbl in (self.footer_stream, self.footer_radar, self.footer_cells,
+                    self.footer_lightning, self.footer_renderer):
+            lbl.setObjectName("telemetry")
+            lbl.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 10px;")
+            ff.addWidget(lbl)
+        ff.addStretch(1)
+        self.freshness_label = QLabel("")
+        self.freshness_label.setObjectName("telemetry")
+        self.freshness_label.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px;")
+        self.freshness_label.setToolTip("Independent freshness of forecast, observation and alert feeds")
+        ff.addWidget(self.freshness_label)
+        outer.addWidget(self.telemetry_footer)
+
         self.statusBar().setSizeGripEnabled(False)
-        self.statusBar().setFixedHeight(20)
+        self.statusBar().setFixedHeight(22)
         self.statusBar().showMessage(f"{APP_NAME} {__version__} · Ready")
 
         self._build_shortcuts()
@@ -1007,6 +2082,8 @@ class MainWindow(QMainWindow):
         bind("Ctrl+1", lambda: self.state.set_workspace("today"))
         bind("Ctrl+2", lambda: self.state.set_workspace("radar"))
         bind("Ctrl+3", lambda: self.state.set_workspace("storm"))
+        bind("Ctrl+4", lambda: self._on_nav_clicked("ai"))
+        bind("Ctrl+5", lambda: self._on_nav_clicked("replays"))
         bind("Ctrl+R", self.state.refresh)
         bind("F5", self.state.refresh)
         bind("F11", lambda: self.state.set_presentation(not self.state.presentation))
@@ -1026,6 +2103,11 @@ class MainWindow(QMainWindow):
         s.snapshotChanged.connect(self._update_freshness)
         s.snapshotChanged.connect(self._update_tray_tooltip)
         s.snapshotChanged.connect(self._populate_header_locations)
+        s.snapshotChanged.connect(self._update_location_header)
+        s.snapshotChanged.connect(self._update_telemetry_footer)
+        s.supplementalChanged.connect(self._update_location_header)
+        s.alertsChanged.connect(self._update_telemetry_footer)
+        s.cursorChanged.connect(self._update_telemetry_footer)
         s.weatherBusy.connect(lambda busy, _msg: self._on_weather_busy(busy))
         s.offlineChanged.connect(self._on_offline_changed)
         s.cursorChanged.connect(self._update_timeline_controls)
@@ -1046,11 +2128,15 @@ class MainWindow(QMainWindow):
             ("alertsChanged", self._update_freshness),
             ("alertsChanged", self._update_tray_tooltip),
             ("locationsChanged", self._populate_header_locations),
+            ("locationsChanged", self._update_location_header),
+            ("locationsChanged", self._update_telemetry_footer),
             ("configChanged", self._populate_header_locations),
             ("configChanged", self._on_config_changed),
             ("appModeChanged", self._on_app_mode_changed),
             ("alertNotification", self._on_alert_notification),
             ("pollingStatus", lambda msg: self._show_poll_status(str(msg))),
+            ("liveRadarChanged", self._update_telemetry_footer),
+            ("liveVolumeChanged", self._update_telemetry_footer),
         ):
             sig = getattr(s, sig_name, None)
             if sig is not None and hasattr(sig, "connect"):
@@ -1086,6 +2172,7 @@ class MainWindow(QMainWindow):
         if self.state.offline and label not in {"LOADING", "SAMPLE DATA", "REPLAY MODE"}:
             label = f"{label} · OFFLINE"
         self.mode_pill.set_state(label, tone)
+        self._update_location_header()
         self._update_provenance()
 
     def _on_offline_changed(self, offline: bool) -> None:
@@ -1095,6 +2182,8 @@ class MainWindow(QMainWindow):
         self.offline_btn.blockSignals(False)
         self._update_mode()
         self._update_freshness()
+        self._update_location_header()
+        self._update_telemetry_footer()
         self._apply_polling_for_mode()
 
     def _on_offline_toggled(self, checked: bool) -> None:
@@ -1105,6 +2194,8 @@ class MainWindow(QMainWindow):
         self._update_mode()
         self._update_freshness()
         self._populate_header_locations()
+        self._update_location_header()
+        self._update_telemetry_footer()
         self._apply_polling_for_mode()
         self._update_tray_tooltip()
 
@@ -1112,6 +2203,8 @@ class MainWindow(QMainWindow):
         self._update_polling_intervals()
         self._refresh_tray_visibility()
         self._update_freshness()
+        self._update_location_header()
+        self._update_telemetry_footer()
         self._update_tray_tooltip()
 
     def _current_mode(self) -> str:
@@ -1173,10 +2266,18 @@ class MainWindow(QMainWindow):
         if combo is None:
             return
         self._syncing_location = True
+        combo.blockSignals(True)
         try:
             populate_location_combo(combo, self.state)
+            for i in range(combo.count()):
+                lid = combo.itemData(i)
+                loc = self._locate_entry(lid) if lid else None
+                if loc is not None:
+                    combo.setItemText(i, _header_location_text(loc, self.state))
         finally:
+            combo.blockSignals(False)
             self._syncing_location = False
+        self._update_location_header()
 
     def _locate_entry(self, location_id: str):
         for loc in self._header_locations():
@@ -1191,6 +2292,207 @@ class MainWindow(QMainWindow):
         if not lid or lid == getattr(getattr(self.state, "place", None), "id", ""):
             return
         select_state_location(self.state, lid)
+
+    def _update_location_header(self) -> None:
+        """Refresh the header feed-status line, network dot and Updated stamp."""
+        place = getattr(self.state, "place", None)
+        snap = getattr(self.state, "snapshot", None)
+        offline = bool(getattr(self.state, "offline", False))
+        loading = bool(getattr(self.state, "weather_loading", False))
+        mode = self._current_mode()
+        if offline:
+            status, color = "OFFLINE · CACHED DATA ONLY", SEVERE_AMBER
+        elif loading and snap is None:
+            status, color = "LOADING · CONNECTING TO FEEDS", TEXT_MUTED
+        elif mode == "replay" or getattr(place, "sample", False):
+            status, color = "REPLAY · SAMPLE DATA", SEVERE_AMBER
+        else:
+            status, color = "LIVE · NEXRAD LEVEL II ACTIVE", LIVE_GREEN
+        label = getattr(self, "location_status_label", None)
+        if label is not None:
+            label.setText(status)
+            label.setStyleSheet(f"color: {TEXT_SECONDARY if color == LIVE_GREEN else color}; font-size: 10px;")
+        dot = getattr(self, "location_dot", None)
+        if dot is not None:
+            dot.setStyleSheet(f"color: {color}; font-size: 9px;")
+        net = getattr(self, "network_label", None)
+        if net is not None:
+            net.setText("● OFFLINE" if offline else "● ONLINE")
+            net.setStyleSheet(
+                f"color: {SEVERE_AMBER if offline else LIVE_GREEN}; font-size: 10px; font-weight: 700; letter-spacing: 0.5px;"
+            )
+        updated = getattr(self, "updated_label", None)
+        if updated is not None:
+            tz = (getattr(snap, "timezone", None) if snap is not None else None) \
+                or getattr(place, "timezone", None)
+            ts = None
+            if snap is not None:
+                cur = getattr(snap, "current", None)
+                ts = getattr(cur, "timestamp", None) if cur is not None else None
+                if ts is None:
+                    obs = getattr(snap, "observation_status", None)
+                    ts = getattr(obs, "fetched_at", None) or getattr(snap, "fetched_at", None)
+            if ts is not None:
+                local = to_local(ts, tz)
+                txt = local.strftime("%I:%M %p %Z").lstrip("0") if local is not None else "—"
+                updated.setText(f"Updated\n{txt}")
+            else:
+                updated.setText("Updated\n—")
+
+    # ---- workstation chrome ---------------------------------------------
+    def _build_telemetry_rail(self):
+        """Use a compact Today rail when the Today module provides one, else built-in rail."""
+        try:
+            import inspect
+            params = inspect.signature(TodayWorkspace.__init__).parameters
+            for kw in ("compact", "rail_mode", "compact_mode"):
+                if kw in params:
+                    rail = TodayWorkspace(self.state, **{kw: True})
+                    try:
+                        rail.locationSearchRequested.connect(self.open_locations)
+                    except Exception:
+                        pass
+                    return rail
+        except Exception:
+            pass
+        return TelemetryRail(self.state)
+
+    def _refresh_nav_active(self) -> None:
+        for key, btn in getattr(self, "nav_buttons", {}).items():
+            try:
+                btn.set_active(key == self._active_nav_key)
+            except Exception:
+                pass
+        hint = getattr(self, "nav_hint", None)
+        if hint is not None:
+            if self._active_nav_key == "replays":
+                hint.setText("HISTORICAL REPLAY TIMELINE ACTIVE")
+            elif self._active_nav_key == "ai":
+                hint.setText("AI WEATHER DESK FOCUSED")
+            else:
+                hint.setText("")
+
+    def _on_nav_clicked(self, key: str) -> None:
+        if key in {"today", "radar", "storm"}:
+            self._active_nav_key = key
+            self.state.set_workspace(key)
+            self._refresh_nav_active()
+        elif key == "replays":
+            self._active_nav_key = "replays"
+            self.state.set_workspace("radar")
+            self._refresh_nav_active()
+            try:
+                self.timeline_bar.setFocus(Qt.OtherFocusReason)
+            except Exception:
+                pass
+            self.statusBar().showMessage(
+                "Historical replay timeline — bundled KTLX scenes; use Play and the shared scrubber.", 6000
+            )
+        elif key == "ai":
+            self._active_nav_key = "ai"
+            self._set_ai_visible(True)
+            self._refresh_nav_active()
+            focus_fn = getattr(self.ai_pane, "focus_input", None)
+            if callable(focus_fn):
+                try:
+                    focus_fn()
+                except Exception:
+                    pass
+            else:
+                edit = getattr(self.ai_pane, "input", None) or getattr(self.ai_pane, "question_edit", None)
+                if edit is not None and hasattr(edit, "setFocus"):
+                    try:
+                        edit.setFocus(Qt.OtherFocusReason)
+                    except Exception:
+                        pass
+        elif key == "settings":
+            self.open_settings()
+
+    def _update_telemetry_footer(self) -> None:
+        """Refresh the 24px monospace telemetry strip (stream, radar, cells, lightning, renderer)."""
+        try:
+            label = self.state.mode_label()
+        except Exception:
+            label = "NO DATA"
+        stream = "LIVE STREAM" if label == "LIVE" and not getattr(self.state, "offline", False) else label
+        try:
+            self.footer_stream.setText(f"STREAM  {stream}")
+        except Exception:
+            pass
+        station, vcp, sweeps = self._footer_radar_info()
+        try:
+            if station:
+                vcp_txt = f"VCP-{int(vcp):03d}" if isinstance(vcp, (int, float)) and vcp else "VCP-—"
+                self.footer_radar.setText(f"RADAR  {station} · {vcp_txt} · {sweeps} SWEEPS")
+            else:
+                self.footer_radar.setText("RADAR  —")
+        except Exception:
+            pass
+        hosts = (getattr(self, "storm", None), getattr(self, "radar", None))
+        cells = _cell_tracks(self.state, hosts)
+        strikes = _lightning_strikes(self.state, hosts)
+        try:
+            self.footer_cells.setText(f"CELLS  {len(cells)}")
+            self.footer_lightning.setText(f"LIGHTNING  {len(strikes)}")
+        except Exception:
+            pass
+        renderer, fps = self._footer_render_info()
+        try:
+            txt = f"RENDERER  {renderer}"
+            if fps and fps > 0.2:
+                txt += f" · {fps:.0f} FPS"
+            self.footer_renderer.setText(txt)
+        except Exception:
+            pass
+
+    def _footer_radar_info(self) -> tuple[str, int | None, int]:
+        """Active radar station, VCP and sweep count (live volume first, else replay scan)."""
+        lv = getattr(self.state, "live_volume", None)
+        if lv is not None:
+            try:
+                vol = getattr(lv, "volume", lv)
+                scan = getattr(lv, "scan", None) or getattr(vol, "scan", None)
+                station = str(getattr(lv, "station_id", "") or getattr(scan, "station", "") or "")
+                vcp = getattr(lv, "vcp", None) or getattr(scan, "vcp", None)
+                sweeps = getattr(lv, "sweeps", None) or getattr(scan, "sweeps", None) or []
+                if station:
+                    return station, vcp if isinstance(vcp, int) else None, len(list(sweeps))
+            except Exception:
+                pass
+        try:
+            storm = getattr(self, "storm", None)
+            active = storm._active_view() if storm is not None else None
+            vol = active.volume() if active is not None and hasattr(active, "volume") else None
+            if vol is None:
+                vol = self.state.frame_volume()
+            scan = getattr(vol, "scan", None) if vol is not None else None
+            if scan is not None:
+                station = str(getattr(scan, "station", "") or "")
+                vcp = getattr(scan, "vcp", None)
+                sweeps = getattr(scan, "sweeps", None) or []
+                if station:
+                    return station, vcp if isinstance(vcp, int) else None, len(list(sweeps))
+        except Exception:
+            pass
+        return "", None, 0
+
+    def _footer_render_info(self) -> tuple[str, float]:
+        storm = getattr(self, "storm", None)
+        if storm is None:
+            return "SOFTWARE FALLBACK", 0.0
+        try:
+            info = storm.telemetry()
+            active = storm._active_view()
+            gl_widget = getattr(storm, "gl_widget", None)
+            fps = float(info.get("fps") or 0.0)
+            if gl_widget is not None and active is gl_widget and bool(info.get("is_gpu")):
+                return "VOLUMETRIC GL", fps
+            renderer = str(info.get("renderer") or info.get("adapter") or "")
+            if gl_widget is not None and active is gl_widget and "OpenGL" in renderer:
+                return "VOLUMETRIC GL", fps
+            return "SOFTWARE FALLBACK", fps
+        except Exception:
+            return "SOFTWARE FALLBACK", 0.0
 
     # ---- dialogs --------------------------------------------------------
     def open_locations(self) -> LocationDialog:
@@ -1599,12 +2901,11 @@ class MainWindow(QMainWindow):
     def _update_workspace(self, name: str) -> None:
         idx = {"today": 0, "radar": 1, "storm": 2}.get(name, 0)
         self.stack.setCurrentIndex(idx)
-        for key, btn in self.nav_buttons.items():
-            btn.setProperty("role", "nav")
-            btn.setProperty("active", "true" if key == name else "false")
-            btn.style().unpolish(btn)
-            btn.style().polish(btn)
-            btn.update()
+        if name in {"today", "storm"}:
+            self._active_nav_key = name
+        elif name == "radar" and self._active_nav_key != "replays":
+            self._active_nav_key = "radar"
+        self._refresh_nav_active()
         if name == "storm":
             self.storm.setFocus(Qt.OtherFocusReason)
         elif name == "radar":
@@ -1616,15 +2917,29 @@ class MainWindow(QMainWindow):
         self._ai_visible = bool(visible)
         if not self.state.presentation:
             self.ai_pane.setVisible(self._ai_visible)
+            if self._ai_visible:
+                try:
+                    sizes = self.workstation_splitter.sizes()
+                    if len(sizes) == 3 and sizes[2] < 40:
+                        total = max(1, sum(sizes))
+                        center = max(320, total - sizes[0] - 340)
+                        self.workstation_splitter.setSizes([sizes[0], center, 340])
+                except Exception:
+                    pass
         self.ai_btn.blockSignals(True)
         self.ai_btn.setChecked(self._ai_visible)
         self.ai_btn.blockSignals(False)
+        if not self._ai_visible and self._active_nav_key == "ai":
+            self._active_nav_key = getattr(self.state, "workspace", "today") or "today"
+            self._refresh_nav_active()
 
     def _apply_presentation(self, enabled: bool) -> None:
         enabled = bool(enabled)
         self.top_bar.setVisible(not enabled)
+        self.nav_bar.setVisible(not enabled)
         self.presentation_bar.setVisible(enabled)
         self.ai_pane.setVisible((not enabled) and self._ai_visible)
+        self.telemetry_rail_scroll.setVisible(not enabled)
         self.timeline_controls.setVisible(not enabled)
         # Presentation keeps the instrument view, data inspector, timeline and
         # provenance, and hides control surfaces only.
@@ -1667,6 +2982,7 @@ class MainWindow(QMainWindow):
             )
         self._update_play_button(self.state.playing)
         self._update_provenance()
+        self._update_telemetry_footer()
 
     def changeEvent(self, event) -> None:
         super().changeEvent(event)
@@ -1689,6 +3005,8 @@ class MainWindow(QMainWindow):
             except RuntimeError:
                 pass
         self._stop_polling()
+        if getattr(self, "_footer_timer", None) is not None:
+            self._footer_timer.stop()
         cfg = getattr(self.state, "config", None)
         if (not self._force_quit and self.tray_icon is not None and self.tray_icon.isVisible()
                 and cfg is not None and bool(getattr(cfg, "close_to_tray", False))):

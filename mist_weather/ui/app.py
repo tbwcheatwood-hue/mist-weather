@@ -118,8 +118,24 @@ def run_gui(*, offline: bool | None = None, place_id: str | None = None,
     from .main_window import MainWindow
     from .theme import apply_theme
 
-    QGuiApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
+    # HiDPI-safe setup: pass through fractional scale factors and keep pixmaps
+    # crisp on 1080p/1440p/4K displays. Qt 6 enables scaling by default.
+    try:
+        QGuiApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
+    except Exception:  # pragma: no cover - older Qt/platform plugins
+        pass
+    try:
+        attr = getattr(getattr(Qt, "ApplicationAttribute", Qt), "AA_UseHighDpiPixmaps", None)
+        if attr is not None:
+            QApplication.setAttribute(attr, True)
+    except Exception:  # pragma: no cover
+        pass
     app = QApplication.instance() or QApplication(sys.argv[:1])
+    try:
+        app.setAttribute(Qt.WidgetAttribute.WA_UseHighDpiPixmaps, True)
+        app.setAttribute(Qt.WidgetAttribute.AA_UseHighDpiPixmaps, True)
+    except Exception:  # pragma: no cover
+        pass
     app.setApplicationName(APP_NAME)
     app.setApplicationDisplayName(f"{APP_NAME} — {APP_LONG_NAME}")
     app.setOrganizationName("MIST")

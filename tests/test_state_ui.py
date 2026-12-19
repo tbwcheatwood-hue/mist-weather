@@ -23,7 +23,13 @@ from mist_weather.contracts import (  # noqa: E402
 from mist_weather.providers.places import PLACES, SAMPLE_PLACE  # noqa: E402
 from mist_weather.state import AppState  # noqa: E402
 from mist_weather.cli import build_parser  # noqa: E402
-from mist_weather.ui.main_window import LocationDialog, MainWindow, SettingsDialog  # noqa: E402
+from mist_weather.ui.main_window import (  # noqa: E402
+    LocationDialog,
+    MainWindow,
+    NavTabButton,
+    SettingsDialog,
+    TelemetryRail,
+)
 from mist_weather.ui.storm_lab import StormLabWorkspace  # noqa: E402
 from mist_weather.ui.theme import apply_theme  # noqa: E402
 from mist_weather.util import iso_utc  # noqa: E402
@@ -884,3 +890,246 @@ def test_cli_home_override_is_applied_before_check(tmp_path, monkeypatch):
     target = str(tmp_path / "mist-data")
     assert cli.main(["--check", "--home", target]) == 0
     assert seen["home"] == target
+
+
+# ---------------------------------------------------------------------------
+# Workstation shell: command header, icon nav, 3-pane layout, telemetry footer
+# ---------------------------------------------------------------------------
+def test_workstation_shell_command_header_three_pane_and_footer(qapp, tmp_path, monkeypatch):
+    monkeypatch.setenv("MIST_DISABLE_POLLING", "1")
+    monkeypatch.setenv("MIST_DISABLE_TRAY", "1")
+    monkeypatch.setenv("MIST_DISABLE_LIVE_RADAR", "1")
+    monkeypatch.setenv("MIST_DISABLE_LIVE_TILES", "1")
+    state = AppState(home=tmp_path, offline=True, place_id=SAMPLE_PLACE.id)
+    window = MainWindow(state)
+    window.show()
+    try:
+        assert wait_until(lambda: state.snapshot is not None and not state.weather_loading)
+        window.resize(1280, 720)
+        pump(80)
+        assert (window.width(), window.height()) == (1280, 720)
+        assert window.top_bar.objectName() == "commandHeader"
+        assert window.nav_bar.objectName() == "navBar"
+        assert window.workstation_splitter.count() == 3
+        assert window.workstation_splitter.widget(0) is window.telemetry_rail_scroll
+        assert window.workstation_splitter.widget(1) is window.stack
+        assert window.workstation_splitter.widget(2) is window.ai_pane
+        sizes = window.workstation_splitter.sizes()
+        assert sizes[0] >= 240 and sizes[2] >= 240 and sizes[1] >= 300
+        assert window.telemetry_rail_scroll.isVisible() and window.ai_pane.isVisible()
+        # Header pills and rich location status line.
+        assert window.version_pill.text().startswith("v")
+        assert window.mode_pill.text() == "SAMPLE DATA"
+        text = window.location_combo.currentText()
+        assert "SAMPLE: Cedar Valley" in text and "°N" in text and "°W" in text
+        status = window.location_status_label.text()
+        assert "SAMPLE" in status or "REPLAY" in status or "OFFLINE" in status
+        assert "Updated" in window.updated_label.text()
+        # Persistent left rail hosts conditions, alert/SPC, dry window and 48h sparkline.
+        rail = window.telemetry_rail
+        assert rail is not None and window.telemetry_rail_scroll.widget() is rail
+        if isinstance(rail, TelemetryRail):
+            assert "°F" in rail.temp_label.text()
+            assert rail.dry_headline.text()
+            assert rail.sparkline is not None
+        else:
+            assert hasattr(rail, "body")
+        # 24px monospace micro-telemetry footer.
+        footer = window.telemetry_footer
+        assert footer.objectName() == "telemetryFooter" and footer.height() == 24
+        assert "SAMPLE DATA" in window.footer_stream.text()
+        assert "KTLX" in window.footer_radar.text() and "SWEEPS" in window.footer_radar.text()
+        assert window.footer_cells.text().startswith("CELLS")
+        assert window.footer_lightning.text().startswith("LIGHTNING")
+        assert "SOFTWARE FALLBACK" in window.footer_renderer.text() or "GL" in window.footer_renderer.text()
+        assert "Fcst" in window.freshness_label.text()
+        # Collapsing and restoring the AI desk rail keeps a usable center pane.
+        window._set_ai_visible(False)
+        pump(40)
+        assert not window.ai_pane.isVisible()
+        window._set_ai_visible(True)
+        pump(40)
+        assert window.ai_pane.isVisible()
+        assert window.workstation_splitter.sizes()[1] >= 300
+    finally:
+        close_window(window, state)
+
+
+def test_nav_bar_switches_workspaces_ai_and_replays_tabs(qapp, tmp_path, monkeypatch):
+    monkeypatch.setenv("MIST_DISABLE_POLLING", "1")
+    monkeypatch.setenv("MIST_DISABLE_TRAY", "1")
+    monkeypatch.setenv("MIST_DISABLE_LIVE_RADAR", "1")
+    monkeypatch.setenv("MIST_DISABLE_LIVE_TILES", "1")
+    state = AppState(home=tmp_path, offline=True, place_id=SAMPLE_PLACE.id)
+    window = MainWindow(state)
+    window.show()
+    try:
+        assert wait_until(lambda: state.snapshot is not None and not state.weather_loading)
+        nav = window.nav_buttons
+        assert list(nav) == ["today", "radar", "storm", "ai", "replays", "settings"]
+        assert all(isinstance(b, NavTabButton) and not b.icon().isNull() for b in nav.values())
+        nav["radar"].click()
+        pump(40)
+        assert state.workspace == "radar" and window.stack.currentIndex() == 1
+        assert [k for k, b in nav.items() if b.property("active") == "true"] == ["radar"]
+        nav["storm"].click()
+        pump(40)
+        assert state.workspace == "storm" and window.stack.currentIndex() == 2
+        assert [k for k, b in nav.items() if b.property("active") == "true"] == ["storm"]
+        # AI desk nav reveals the right rail without changing the center workspace.
+        window._set_ai_visible(False)
+        pump(20)
+        assert not window.ai_pane.isVisible()
+        nav["ai"].click()
+        pump(40)
+        assert window.ai_pane.isVisible() and window._active_nav_key == "ai" and state.workspace == "storm"
+        assert [k for k, b in nav.items() if b.property("active") == "true"] == ["ai"]
+        # Collapsing the AI rail returns the highlight to the active workspace tab.
+        window._set_ai_visible(False)
+        pump(20)
+        assert [k for k, b in nav.items() if b.property("active") == "true"] == ["storm"]
+        # Historical replays opens the shared replay timeline on Radar Room.
+        nav["replays"].click()
+        pump(40)
+        assert state.workspace == "radar" and window._active_nav_key == "replays"
+        assert window.timeline_bar.isVisible() and "HISTORICAL REPLAY" in window.timeline_title.text().upper()
+        assert [k for k, b in nav.items() if b.property("active") == "true"] == ["replays"]
+        nav["today"].click()
+        pump(40)
+        assert state.workspace == "today" and window._active_nav_key == "today"
+        assert [k for k, b in nav.items() if b.property("active") == "true"] == ["today"]
+        # Presentation hides nav + telemetry rail chrome and restores it afterwards.
+        state.set_presentation(True)
+        pump(40)
+        assert not window.nav_bar.isVisible() and not window.telemetry_rail_scroll.isVisible()
+        state.set_presentation(False)
+        pump(40)
+        assert window.nav_bar.isVisible() and window.telemetry_rail_scroll.isVisible()
+    finally:
+        close_window(window, state)
+
+
+def test_telemetry_rail_shows_alert_spc_cell_and_dry_window(qapp):
+    from mist_weather.contracts import (
+        AlertFeed,
+        HourlyPeriod,
+        Observation,
+        OfficialAlert,
+        Place,
+        SpcLocationRisk,
+        StormCellTrack,
+        SupplementalMetrics,
+        WeatherSnapshot,
+    )
+    from zoneinfo import ZoneInfo
+
+    from mist_weather.util import utcnow
+
+    now = utcnow()
+    # Pick a fixed-offset local timezone where it is late morning, so the
+    # afternoon solver always has untouched windows regardless of the test clock.
+    offset_h = 0 if now.hour < 12 else 11 - now.hour
+    tz_name = "UTC" if offset_h == 0 else f"Etc/GMT{-offset_h:+d}"
+    tz_obj = ZoneInfo(tz_name)
+    local_today = now.astimezone(tz_obj).date()
+    hourly = []
+    for day_off in (0, 1):
+        day = local_today + timedelta(days=day_off)
+        for h in range(12, 18):
+            start = datetime(day.year, day.month, day.day, h, 0, tzinfo=tz_obj).astimezone(timezone.utc)
+            hourly.append(HourlyPeriod(
+                start=start, end=start + timedelta(hours=1), temperature_f=70.0 + h,
+                pop_percent=10.0 if h in (13, 14) else 45.0, wind_speed_mph=8.0,
+                short_forecast="Partly cloudy",
+            ))
+    snap = WeatherSnapshot(
+        location=Place("test", "Testville", "CO", 39.7, -105.0, tz_name), timezone=tz_name, mode="live",
+        hourly=hourly,
+        current=Observation(
+            "KDEN", "Denver Station", now, text_description="Light mist", temperature_f=42.0,
+            wind_speed_mph=14.0, wind_gust_mph=22.0,
+            humidity_percent=84.0, dewpoint_f=38.0, pressure_inhg=29.88, feels_like_f=36.0,
+        ),
+    )
+    alert = OfficialAlert(id="urn:test:412", event="Severe Thunderstorm Warning",
+                          issued=now - timedelta(minutes=5), expires=now + timedelta(hours=1))
+
+    class FakeState:
+        def __init__(self):
+            self.snapshot = snap
+            self.supplemental = SupplementalMetrics(us_aqi=38, uv_index=1.2)
+            self.alerts = AlertFeed(state="active", alerts=[alert])
+            self.offline = False
+            self.weather_loading = False
+            self.config = None
+            self.cache = None
+            self.spc_location_risk = SpcLocationRisk(day1_label="ENH", day1_rank=4,
+                                                     active_prob_tags=["Tornado 10%", "Wind 30%"])
+            self.storm_cells = [StormCellTrack(
+                cell_id="KFTG-04", centroid_lat=39.6, centroid_lon=-104.7, peak_dbz=64.0,
+                echo_top_km=11.5, speed_mph=28.0, heading_deg=140.0, eta_minutes=22.0,
+                closest_approach_nm=9.0,
+            )]
+
+        def mode_label(self):
+            return "LIVE"
+
+    fake = FakeState()
+    rail = TelemetryRail(fake)
+    try:
+        assert rail.objectName() == "telemetryRail"
+        assert rail.rail_mode_pill.text() == "LIVE"
+        assert rail.temp_label.text() == "42°F"
+        assert "Light mist" in rail.cond_label.text()
+        assert "feels like 36" in rail.feels_label.text().lower()
+        assert "Gusts 22 mph" in rail.wind_label.text()
+        assert rail.humidity_val.text() == "84%"
+        assert rail.dew_val.text() == "38°F" and "29.88" in rail.pressure_val.text()
+        assert "UV 1 Low" == rail.uv_pill.text()
+        assert rail.aqi_pill.text() == "AQI 38 Good"
+        assert not rail.spc_pill.isHidden() and "ENH" in rail.spc_pill.text()
+        assert rail.alert_card.objectName() == "severeCard"
+        assert rail.alert_title.text() == "Severe Thunderstorm Warning"
+        assert "#412" in rail.alert_meta.text() and "EXP" in rail.alert_meta.text()
+        assert "remaining" in rail.alert_countdown.text()
+        assert not rail.cell_pill.isHidden()
+        assert "KFTG-04" in rail.cell_pill.text() and "64 dBZ" in rail.cell_pill.text()
+        assert "ETA 22m" in rail.cell_pill.text()
+        assert "FAVORABLE WINDOW" in rail.dry_headline.text() and "%" in rail.dry_headline.text()
+        assert rail.heatbar._hourly and rail.sparkline._temps
+        # Clearing alerts, cells and SPC risk returns the rail to calm states.
+        fake.alerts = AlertFeed(state="none", alerts=[])
+        fake.storm_cells = []
+        fake.spc_location_risk = SpcLocationRisk()
+        rail.refresh()
+        assert rail.alert_card.objectName() == "cardGlass"
+        assert rail.alert_title.text() == "No active alerts"
+        assert rail.cell_pill.isHidden() and rail.spc_pill.isHidden()
+    finally:
+        rail.close()
+
+
+def test_header_location_pill_shows_city_station_and_coordinates(qapp, tmp_path, monkeypatch):
+    monkeypatch.setenv("MIST_DISABLE_POLLING", "1")
+    monkeypatch.setenv("MIST_DISABLE_TRAY", "1")
+    monkeypatch.setenv("MIST_DISABLE_LIVE_RADAR", "1")
+    monkeypatch.setenv("MIST_DISABLE_LIVE_TILES", "1")
+    state = AppState(home=tmp_path, offline=True, place_id="denver-co")
+    window = MainWindow(state)
+    window.show()
+    try:
+        pump(80)
+        text = window.location_combo.currentText()
+        assert "DENVER, CO" in text and "(KFTG)" in text
+        assert "°N" in text and "°W" in text
+        assert "39.7392" in text and "104.9903" in text
+        assert "Updated" in window.updated_label.text()
+        assert window.top_bar.objectName() == "commandHeader"
+        assert window.telemetry_footer.height() == 24
+        assert "OFFLINE" in window.network_label.text()
+        state.offline = False
+        window._on_offline_changed(False)
+        pump(30)
+        assert "ONLINE" in window.network_label.text()
+    finally:
+        close_window(window, state)

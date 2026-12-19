@@ -18,7 +18,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any
+from enum import Enum
+from typing import Any, Callable
 
 # Radar quality codes. 0 means unknown space, NOT clear air.
 QUALITY_NONE = 0
@@ -152,6 +153,7 @@ class WeatherSnapshot:
     observation_status: FeedStatus = field(default_factory=FeedStatus)
     provenance: list[DataProvenance] = field(default_factory=list)
     fetched_at: datetime | None = None
+    supplemental: "SupplementalMetrics | None" = None
 
 
 @dataclass
@@ -276,6 +278,8 @@ class RadarScan:
     sweeps: list[RadarSweep] = field(default_factory=list)
     source_ids: list[str] = field(default_factory=list)
     provenance: DataProvenance | None = None
+    vcp: int | None = None
+    is_live: bool = False
 
 
 @dataclass
@@ -331,3 +335,303 @@ class DerivedVolume:
     composite_quality: Any      # np.ndarray uint8 [ny, nx]
     composite_source_sweep: Any # np.ndarray int16 [ny, nx]
     method: str = "nearest-gate splat onto a regular lat/lon/height grid"
+
+
+# ---------------------------------------------------------------------------
+# Phase 0 frozen contracts for the live daily-driver upgrade (v0.2.0).
+# Existing names above remain backward compatible; new fields have defaults.
+# ---------------------------------------------------------------------------
+
+
+class AppMode(str, Enum):
+    """Top-level operating mode. LIVE is the default; REPLAY is explicit demo/replay."""
+
+    LIVE = "live"
+    REPLAY = "replay"
+
+    @classmethod
+    def from_value(cls, value: "AppMode | str | None") -> "AppMode":
+        if isinstance(value, cls):
+            return value
+        text = str(value or "").strip().lower()
+        if text in {"replay", "demo", "sample"}:
+            return cls.REPLAY
+        return cls.LIVE
+
+
+@dataclass(frozen=True)
+class RadarSite:
+    """One WSR-88D site from the bundled lookup table, optionally with offsets."""
+
+    station_id: str
+    name: str
+    lat: float
+    lon: float
+    elevation_m: float = 0.0
+    state: str = ""
+    distance_km: float | None = None
+    bearing_deg: float | None = None
+
+
+@dataclass
+class SavedLocation:
+    """A user location persisted in AppConfig, with its nearest radar sites."""
+
+    id: str
+    name: str
+    region: str = ""
+    lat: float = 0.0
+    lon: float = 0.0
+    timezone: str = ""
+    nearest_radars: list[RadarSite] = field(default_factory=list)
+    is_home: bool = False
+    is_sample: bool = False
+    zip_code: str = ""
+    pinned: bool = True
+    order: int = 0
+
+    @property
+    def label(self) -> str:
+        return f"{self.name}, {self.region}" if self.region else self.name
+
+    @property
+    def state(self) -> str:
+        """Alias kept for UI code that calls the region a state."""
+        return self.region
+
+    def to_place(self) -> Place:
+        kind = "sample" if self.is_sample else "city"
+        return Place(
+            id=self.id, name=self.name, region=self.region, lat=self.lat, lon=self.lon,
+            timezone=self.timezone or None, kind=kind, sample=self.is_sample,
+        )
+
+    @classmethod
+    def from_place(cls, place: Place, *, order: int = 0) -> "SavedLocation":
+        return cls(
+            id=place.id, name=place.name, region=place.region, lat=place.lat, lon=place.lon,
+            timezone=place.timezone or "", is_sample=place.sample, order=order,
+            is_home=place.id == "denver-co",
+        )
+
+
+@dataclass
+class SupplementalMetrics:
+    """Keyless Open-Meteo enrichment. Units are explicit in the field names."""
+
+    us_aqi: int | None = None
+    pm25: float | None = None              # micrograms per cubic metre (PM2.5)
+    ozone: float | None = None             # micrograms per cubic metre (O3)
+    uv_index: float | None = None
+    sunrise: str | None = None             # ISO-8601 timestamp
+    sunset: str | None = None              # ISO-8601 timestamp
+    daylight_duration: int | None = None   # seconds
+    precip_24h_in: float | None = None
+    precip_48h_in: float | None = None
+    source_tag: str = "open-meteo"
+    source_url: str = "https://open-meteo.com/"
+    valid_date: str = ""
+    fetched_at: datetime | None = None
+    stale: bool = False
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class DryWindowPreset:
+    """User-editable outdoor window constraints. None means the factor is unconstrained."""
+
+    name: str
+    max_precip_prob: float = 30.0
+    max_wind_mph: float | None = None
+    min_temp_f: float | None = None
+    max_temp_f: float | None = None
+    min_duration_hours: int = 2
+
+
+DEFAULT_DRY_WINDOW_PRESETS: tuple[DryWindowPreset, ...] = (
+    DryWindowPreset("Yard / Mowing", max_precip_prob=20.0, max_wind_mph=15.0, min_temp_f=50.0, max_temp_f=95.0, min_duration_hours=2),
+    DryWindowPreset("Dog Walk", max_precip_prob=25.0, max_wind_mph=20.0, min_temp_f=20.0, max_temp_f=95.0, min_duration_hours=1),
+    DryWindowPreset("Commute", max_precip_prob=30.0, max_wind_mph=25.0, min_temp_f=15.0, max_temp_f=100.0, min_duration_hours=1),
+    DryWindowPreset("Outdoor Project / Grilling", max_precip_prob=15.0, max_wind_mph=12.0, min_temp_f=45.0, max_temp_f=95.0, min_duration_hours=2),
+)
+
+
+def default_dry_window_presets() -> list[DryWindowPreset]:
+    return list(DEFAULT_DRY_WINDOW_PRESETS)
+
+
+@dataclass
+class LiveRadarTileFrame:
+    """One timestamped live or nowcast radar composite frame for Radar Room."""
+
+    frame_id: str
+    timestamp: datetime | None = None
+    url_template: str = ""
+    source: str = ""                 # e.g. rainviewer | iem
+    label: str = ""
+    layer: str = "reflectivity"
+    is_forecast: bool = False
+    host: str = ""
+    tile_size: int = 256
+    attribution: str = ""
+
+
+@dataclass
+class LiveVolumeScan:
+    """A live NEXRAD volume in the same voxel grid contract as replayed volumes."""
+
+    volume: DerivedVolume
+    station_id: str
+    vcp: int | None
+    scan_time: datetime
+    is_live: bool = True
+    site_name: str = ""
+    source_key: str = ""
+    source_url: str = ""
+    is_fallback_composite: bool = False
+    status: str = "ok"
+    detail: str = ""
+
+    @property
+    def frame_id(self) -> str:
+        return self.volume.frame_id
+
+    @property
+    def scan(self) -> RadarScan:
+        return self.volume.scan
+
+
+@dataclass
+class AIStreamChunk:
+    """Token/stream event from a local or LAN model server worker."""
+
+    kind: str = "token"             # token | done | error | status
+    text: str = ""
+    done: bool = False
+    error: str = ""
+    provider: str = ""
+    model: str = ""
+    index: int = 0
+
+
+DEFAULT_AI_BASE_URLS: dict[str, str] = {
+    "ollama": "http://127.0.0.1:11434",
+    "lm_studio": "http://127.0.0.1:1234/v1",
+    "llama_server": "http://127.0.0.1:8080/v1",
+    "vllm": "http://127.0.0.1:8000/v1",
+    "openai_compatible": "http://127.0.0.1:8000/v1",
+}
+
+_AI_PROVIDER_ALIASES = {
+    "lmstudio": "lm_studio",
+    "lm-studio": "lm_studio",
+    "lm studio": "lm_studio",
+    "llama-server": "llama_server",
+    "llama.cpp": "llama_server",
+    "llamacpp": "llama_server",
+    "openai": "openai_compatible",
+    "openai-compatible": "openai_compatible",
+    "openai compatible": "openai_compatible",
+}
+
+
+def normalize_ai_provider(provider: str | None) -> str:
+    text = str(provider or "ollama").strip().lower()
+    text = _AI_PROVIDER_ALIASES.get(text, text)
+    return text if text in DEFAULT_AI_BASE_URLS else "ollama"
+
+
+def default_ai_base_url(provider: str | None) -> str:
+    return DEFAULT_AI_BASE_URLS[normalize_ai_provider(provider)]
+
+
+@dataclass
+class AIEndpointConfig:
+    """One configurable AI endpoint. Public internet hosts are rejected by ai/base.py.
+
+    Allowed destinations are loopback, RFC1918 LAN addresses, Tailscale
+    (100.64.0.0/10 or *.ts.net) and mDNS (*.local) hosts only.
+    """
+
+    provider: str = "ollama"
+    base_url: str = ""
+    model: str = ""
+    timeout: float = 30.0
+    stream_callback: Callable[[AIStreamChunk], None] | None = None
+
+    def resolved_base_url(self) -> str:
+        return (self.base_url or "").strip().rstrip("/") or default_ai_base_url(self.provider)
+
+    @property
+    def normalized_provider(self) -> str:
+        return normalize_ai_provider(self.provider)
+
+
+@dataclass
+class AppConfig:
+    """Persisted user configuration (config.json v2), with safe defaults."""
+
+    version: int = 2
+    saved_locations: list[SavedLocation] = field(default_factory=list)
+    home_location_id: str = ""
+    active_location_id: str = ""
+    units: str = "imperial"
+    temperature_unit: str = "F"        # F | C
+    wind_unit: str = "mph"             # mph | km/h | m/s
+    pressure_unit: str = "inHg"        # inHg | hPa
+    distance_unit: str = "mi"          # mi | km
+    precip_unit: str = "in"            # in | mm
+    poll_alerts_seconds: int = 120
+    poll_radar_seconds: int = 300
+    poll_forecast_seconds: int = 600
+    offline: bool = False
+    ai_enabled: bool = False
+    ai_provider: str = "ollama"
+    ai_base_url: str = ""
+    ai_model: str = ""
+    ai_timeout: float = 30.0
+    tray_enabled: bool = True
+    minimize_to_tray: bool = False
+    close_to_tray: bool = False
+    notify_watch: bool = True
+    notify_warning: bool = True
+    notify_advisories: bool = False
+    dry_window_presets: list[DryWindowPreset] = field(default_factory=default_dry_window_presets)
+    active_dry_window_preset: str = "Yard / Mowing"
+    window_geometry: str = ""           # base64 Qt saveGeometry() payload
+    window_width: int = 1500
+    window_height: int = 950
+    window_x: int = -1
+    window_y: int = -1
+    window_maximized: bool = False
+    last_place_id: str = ""
+
+    def ai_endpoint(self) -> AIEndpointConfig:
+        return AIEndpointConfig(
+            provider=self.ai_provider, base_url=self.ai_base_url, model=self.ai_model,
+            timeout=self.ai_timeout,
+        )
+
+
+# Frozen AppState surface for the live upgrade (implemented in state.py):
+#   attributes: config, app_mode, saved_locations, radar_sites, supplemental,
+#               live_radar_frames, live_radar_status, live_volume, live_volume_status
+#   signals:    locationsChanged(), configChanged(), appModeChanged(object),
+#               liveRadarChanged(), liveVolumeChanged(), pollingStatus(str),
+#               alertNotification(object, str)   # (OfficialAlert, change kind)
+#   methods:    search_places(query, callback), add_saved_location(loc),
+#               remove_saved_location(id), switch_location(id),
+#               set_home_location(id), reorder_locations(ids), set_app_mode(mode),
+#               refresh_alerts(), refresh_radar(), set_ai_config(enabled, provider,
+#               model, base_url=""), set_ai_endpoint(AIEndpointConfig)
+#
+# Frozen radar module surface (implemented in radar/live_tiles.py and
+# radar/live_nexrad.py):
+#   live_tiles:   fetch_live_radar_frames(session=None, now=None, cache=None, limit=...)
+#                 -> list[LiveRadarTileFrame]
+#                 fetch_radar_tile_bytes(frame, x, y, z, session=None, cache=None) -> bytes
+#                 fetch_basemap_tile_bytes(x, y, z, session=None, cache=None) -> bytes
+#   live_nexrad:  find_latest_level2_key(station_id, *, now=None, session=None, timeout=...)
+#                 -> tuple[str, str, datetime]   # (key, https url, scan UTC time)
+#                 fetch_live_volume(station_id, *, cache_dir=None, session=None, timeout=...) -> LiveVolumeScan
+#                 decode_level2_bytes(data, station_id, *, is_live=True, ...) -> LiveVolumeScan

@@ -665,3 +665,133 @@ def test_unconfigured_live_state_shows_setup_not_fixture(app, tmp_path):
     btn.click()
     flush(app)
     assert requested == [True]
+
+
+def test_today_selecting_unsaved_builtin_place_loads_it(app, tmp_path, monkeypatch):
+    state = make_sample_state(tmp_path)
+    workspace = make_workspace(app, state)
+    target = next(p for p in PLACES if p.id not in {getattr(x, "id", "") for x in state.saved_locations or []})
+    switched = []
+    loaded = []
+    state.switch_location = lambda lid: switched.append(lid)
+    state.load_place = lambda place: loaded.append(place)
+    state.place = state.snapshot.location
+    state.places = list(state.places or []) + ([target] if all(p.id != target.id for p in state.places or []) else [])
+    workspace._populate_places()
+    idx = workspace.place_combo.findData(target.id)
+    assert idx >= 0
+    workspace.place_combo.setCurrentIndex(idx)
+    flush(app)
+    assert switched == []
+    assert loaded and loaded[0].id == target.id
+
+
+def test_settings_unit_choices_change_today_displays(app, tmp_path):
+    from PySide6.QtWidgets import QComboBox  # noqa: F401
+    from mist_weather.ui.main_window import SettingsDialog
+
+    state = make_sample_state(tmp_path)
+    state.snapshot.supplemental = SupplementalMetrics(
+        precip_24h_in=0.12, precip_48h_in=0.30, us_aqi=42, uv_index=4.0,
+    )
+    state.supplemental = None
+    workspace = make_workspace(app, state)
+    dialog = SettingsDialog(state.config)
+    dialog.temperature_combo.setCurrentIndex(dialog.temperature_combo.findData("C"))
+    dialog.wind_combo.setCurrentIndex(dialog.wind_combo.findData("kmh"))
+    dialog.pressure_combo.setCurrentIndex(dialog.pressure_combo.findData("hPa"))
+    dialog.distance_combo.setCurrentIndex(dialog.distance_combo.findData("km"))
+    dialog.precip_combo.setCurrentIndex(dialog.precip_combo.findData("mm"))
+    values = dialog.values()
+    for key, value in values.items():
+        setattr(state.config, key, value)
+    state.configChanged.emit()
+    flush(app)
+
+    assert workspace.findChild(QLabel, "currentTemp").text() == "20°"
+    metrics = {
+        lbl.property("metric"): lbl.text()
+        for lbl in workspace.findChildren(QLabel)
+        if lbl.property("metric")
+    }
+    assert "km/h" in metrics["wind"]
+    assert "hPa" in metrics["pressure"]
+    assert "km" in metrics["visibility"]
+    assert "°C" in metrics["dew_point"]
+    assert "20°C" in workspace.findChild(QLabel, "heroFeelsLine").text() or "°C" in workspace.findChild(QLabel, "heroFeelsLine").text()
+    assert "24h rain 3.048 mm" in workspace.findChild(QLabel, "precipTotalsLine").text()
+    rows = hourly_rows(workspace)
+    assert any("°C" in row.text() and "km/h" in row.text() for row in rows)
+    assert workspace.findChild(QLabel, "hourlyHeader").text().startswith("DAY / HOUR")
+    assert workspace.forecast_chart.temperature_unit == "C"
+    assert workspace.wind_chart.wind_unit == "kmh"
+    assert "°C, km/h, %, hPa, km, mm" in workspace.findChild(QLabel, "sourceLine").text()
+
+
+def test_timeline_arrow_keys_ignore_empty_frame_list(app):
+    from PySide6.QtCore import QEvent, QObject, Qt, Signal
+    from PySide6.QtGui import QKeyEvent
+    from mist_weather.ui.widgets import TimelineBar
+
+    class Signals(QObject):
+        cursorChanged = Signal()
+
+    signals = Signals()
+    state = type("FakeState", (), {})()
+    state.cursor = type("Cursor", (), {"frames": [], "index": 0})()
+    state.cursorChanged = signals.cursorChanged
+    bar = TimelineBar(state)
+    emitted = []
+    bar.frameRequested.connect(emitted.append)
+    bar.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_Left, Qt.NoModifier))
+    bar.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_Right, Qt.NoModifier))
+    assert emitted == []
+
+
+def test_custom_dry_preset_not_duplicated_in_combo(app, tmp_path):
+    state = make_sample_state(tmp_path)
+    custom = DryWindowPreset("Custom", 100.0, None, None, None, 1)
+    state.config.dry_window_presets = list(state.config.dry_window_presets or []) + [custom]
+    state.config.active_dry_window_preset = "Custom"
+    workspace = make_workspace(app, state)
+    names = [workspace.dry_preset_combo.itemText(i) for i in range(workspace.dry_preset_combo.count())]
+    assert names.count("Custom") == 1
+
+
+def test_sample_button_path_switches_replay_without_duplicate_load(app, tmp_path):
+    state = make_sample_state(tmp_path)
+    workspace = make_workspace(app, state)
+    modes, loads = [], []
+
+    class FakeState:
+        place = type("P", (), {"id": "some-other-place"})()
+
+        def set_app_mode(self, mode):
+            modes.append(mode)
+            self.place = type("P", (), {"id": SAMPLE_PLACE.id})()
+
+        def load_place(self, place):
+            loads.append(place)
+
+    workspace.state = FakeState()
+    workspace._load_sample_place(SAMPLE_PLACE)
+    assert modes and str(modes[0]).lower().endswith("replay")
+    assert loads == []  # set_app_mode already loaded the sample
+
+
+def test_rapid_refresh_scroll_timer_does_not_use_deleted_scrollbar(app, tmp_path):
+    state = make_sample_state(tmp_path)
+    workspace = make_workspace(app, state)
+    key = workspace.state.selected_period_key
+    if not key:
+        rows = hourly_rows(workspace)
+        assert rows
+        key = rows[0].property("periodKey")
+        state.selected_period_key = key
+    # Two rebuilds in the same event-loop turn must not fire against deleted widgets.
+    workspace._scroll_to_selected()
+    workspace.refresh()
+    workspace._scroll_to_selected()
+    workspace.refresh()
+    flush(app)
+    assert workspace._hourly_scroll is not None

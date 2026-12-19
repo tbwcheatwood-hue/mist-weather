@@ -181,6 +181,10 @@ def run_gui(*, offline: bool | None = None, place_id: str | None = None,
             place = getattr(state, "place", None)
             print(f"MIST_smoke=ok place={getattr(place, 'id', 'none')} snapshot={'yes' if state.snapshot is not None else 'no'} "
                   f"alerts={state.alerts.state if state.alerts else 'none'} cursor={state.cursor.index}")
+            # Exercise the real window shutdown path (stops timers, saves state,
+            # and does not hide to tray when close-to-tray is enabled).
+            window._force_quit = True
+            window.close()
             app.quit()
         try:
             delay = max(200, int(os.environ.get("MIST_SMOKE_MS", "3500")))

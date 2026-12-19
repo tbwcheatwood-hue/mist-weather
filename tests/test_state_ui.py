@@ -624,3 +624,174 @@ def test_presentation_hides_new_header_controls_and_settings_tray_guards(qapp, t
         assert window.location_combo.isVisible() and window.refresh_btn.isVisible()
     finally:
         close_window(window, state)
+
+
+def test_location_dialog_ignores_stale_search_results_and_late_callback(qapp):
+    import threading
+
+    callbacks = []
+
+    class FakeState:
+        def __init__(self):
+            self.saved_locations = []
+            self.place = None
+            self.config = None
+            self.cache = None
+            self.location_configured = False
+
+        def search_places(self, query, callback):
+            callbacks.append((query, callback))
+
+    first = SavedLocation(id="1", name="First", region="GA", lat=33.0, lon=-84.0)
+    second = SavedLocation(id="2", name="Second", region="GA", lat=34.0, lon=-85.0)
+    dialog = LocationDialog(FakeState())
+    dialog.show()
+    try:
+        dialog.search_edit.setText("first")
+        dialog.search_edit.returnPressed.emit()
+        dialog.search_edit.setText("second")
+        dialog.search_edit.returnPressed.emit()
+        assert len(callbacks) == 2
+        assert not dialog.search_btn.isEnabled()
+        # The second search finishes first.
+        callbacks[1][1]([second], "")
+        qapp.processEvents()
+        assert dialog.results_list.count() == 1
+        assert "Second" in dialog.results_list.item(0).text()
+        assert dialog.search_btn.isEnabled()
+        # The older request arrives late and must not replace the newer results.
+        callbacks[0][1]([first], "")
+        qapp.processEvents()
+        assert dialog.results_list.count() == 1
+        assert "Second" in dialog.results_list.item(0).text()
+
+        # A callback from a worker thread is delivered on the GUI thread.
+        seen_threads = []
+        original = dialog._set_search_results
+        def record(results, error=""):
+            seen_threads.append(threading.current_thread() is threading.main_thread())
+            original(results, error)
+        dialog._set_search_results = record
+        dialog.search_btn.click()
+        worker = threading.Thread(target=lambda: callbacks[2][1]([first], ""))
+        worker.start()
+        worker.join(timeout=2)
+        assert wait_until(lambda: seen_threads, timeout=2.0)
+        assert seen_threads == [True]
+        assert "First" in dialog.results_list.item(0).text()
+
+        # Closing invalidates pending searches.
+        dialog.search_btn.click()
+        dialog.close()
+        callbacks[-1][1]([second], "")
+        qapp.processEvents()
+        assert dialog.results_list.count() == 0
+        assert not dialog.search_btn.isEnabled()
+    finally:
+        dialog.close()
+
+
+def test_location_dialog_delete_fallback_and_empty_persist(qapp):
+    saved = [
+        SavedLocation(id="a", name="Alpha", region="GA", lat=33.0, lon=-84.0, is_home=True),
+        SavedLocation(id="b", name="Beta", region="GA", lat=34.0, lon=-85.0),
+    ]
+    cfg = SimpleNamespace(saved_locations=list(saved), home_location_id="a")
+
+    class FakeState:
+        def __init__(self):
+            self.saved_locations = list(saved)
+            self.place = saved[0]
+            self.config = cfg
+            self.cache = None
+            self.location_configured = True
+
+    state = FakeState()
+    dialog = LocationDialog(state)
+    dialog.show()
+    try:
+        dialog.saved_list.setCurrentRow(0)
+        dialog.delete_btn.click()
+        qapp.processEvents()
+        assert [x.id for x in state.saved_locations] == ["b"]
+        assert dialog.saved_list.count() == 1
+        dialog._persist_manage()
+        assert [x.id for x in cfg.saved_locations] == ["b"]
+
+        # Deleting the last remaining location persists an empty list, not the old list.
+        dialog.saved_list.setCurrentRow(0)
+        dialog.delete_btn.click()
+        qapp.processEvents()
+        assert state.saved_locations == []
+        dialog._persist_manage()
+        assert cfg.saved_locations == []
+    finally:
+        dialog.close()
+
+
+def test_mainwindow_same_place_busy_keeps_ai_conversation(qapp, tmp_path, monkeypatch):
+    monkeypatch.setenv("MIST_DISABLE_POLLING", "1")
+    monkeypatch.setenv("MIST_DISABLE_TRAY", "1")
+    state = AppState(home=tmp_path, offline=True, place_id=SAMPLE_PLACE.id)
+    window = MainWindow(state)
+    window.show()
+    try:
+        assert wait_until(lambda: state.snapshot is not None and not state.weather_loading)
+        window.ai_pane.submit_question("What's the driest two-hour window this afternoon?")
+        assert wait_until(lambda: state.last_answer is not None and not window.ai_pane.busy_row.isVisible())
+        assert window.ai_pane._answer_cards
+        # A routine refresh/poll for the same location keeps the conversation visible.
+        window._on_weather_busy(True)
+        pump(30)
+        assert window.ai_pane._answer_cards
+        # Switching to another location clears the old-place conversation.
+        state.load_place(PLACES[0])
+        pump(40)
+        assert window.ai_pane._answer_cards == []
+        assert wait_until(lambda: not state.weather_loading)
+    finally:
+        close_window(window, state)
+
+
+def test_offline_and_tray_restore_control_polling_timers(qapp, tmp_path, monkeypatch):
+    monkeypatch.delenv("MIST_DISABLE_POLLING", raising=False)
+    monkeypatch.setenv("MIST_DISABLE_TRAY", "1")
+    state = AppState(home=tmp_path, offline=True, place_id=SAMPLE_PLACE.id)
+    window = MainWindow(state)
+    window.show()
+    try:
+        assert wait_until(lambda: state.snapshot is not None and not state.weather_loading)
+        state.app_mode = AppMode.LIVE
+        state.offline = True
+        window._on_offline_changed(True)
+        assert not window._alert_timer.isActive()
+        assert not window._radar_timer.isActive()
+        assert not window._forecast_timer.isActive()
+
+        state.offline = False
+        window._on_offline_changed(False)
+        assert window._alert_timer.isActive()
+        assert window._radar_timer.isActive()
+        assert window._forecast_timer.isActive()
+
+        # Close-to-tray stops timers; restoring from the tray starts them again.
+        window._stop_polling()
+        assert not window._alert_timer.isActive()
+        window._restore_from_tray()
+        assert window._alert_timer.isActive()
+        assert window._radar_timer.isActive()
+        assert window._forecast_timer.isActive()
+    finally:
+        close_window(window, state)
+    assert not window._alert_timer.isActive()
+
+
+def test_cli_home_override_is_applied_before_check(tmp_path, monkeypatch):
+    import mist_weather.cli as cli
+
+    monkeypatch.delenv("MIST_HOME", raising=False)
+    seen = {}
+    monkeypatch.setattr(cli, "_check", lambda: seen.setdefault("home", os.environ.get("MIST_HOME")) and 0 or 0)
+    target = str(tmp_path / "mist-data")
+    assert cli.main(["--check", "--home", target]) == 0
+    assert seen["home"] == target

@@ -68,11 +68,13 @@ ROW_FONT_FAMILY = "DejaVu Sans Mono"
 # ---------------------------------------------------------------------------
 # Deterministic helpers
 # ---------------------------------------------------------------------------
-def _fmt_temp(value: float | None, *, degree_only: bool = False) -> str:
+def _fmt_temp(value: float | None, *, degree_only: bool = False, unit: str = "F") -> str:
     if value is None:
         return "—"
-    unit = "°" if degree_only else "°F"
-    return f"{value:.0f}{unit}"
+    if unit == "C":
+        converted = (float(value) - 32.0) * 5.0 / 9.0
+        return f"{converted:.0f}{'°' if degree_only else '°C'}"
+    return f"{value:.0f}{'°' if degree_only else '°F'}"
 
 
 def _fmt_pop(value: float | None) -> str:
@@ -81,10 +83,64 @@ def _fmt_pop(value: float | None) -> str:
     return f"{value:g}%"
 
 
-def _fmt_wind(value: float | None) -> str:
+def _fmt_wind(value: float | None, unit: str = "mph") -> str:
     if value is None:
         return "—"
+    if unit == "kmh":
+        return f"{float(value) * 1.609344:.0f} km/h"
+    if unit == "ms":
+        return f"{float(value) * 0.44704:.0f} m/s"
     return f"{value:.0f} mph"
+
+
+def _fmt_pressure(value: float | None, unit: str = "inHg") -> str:
+    if value is None:
+        return "—"
+    if unit == "hPa":
+        return f"{float(value) * 33.8639:.0f} hPa"
+    return f"{float(value):.2f} inHg"
+
+
+def _fmt_distance(value: float | None, unit: str = "mi") -> str:
+    if value is None:
+        return "—"
+    if unit == "km":
+        return f"{float(value) * 1.609344:.1f} km"
+    return f"{float(value):.1f} mi"
+
+
+def _fmt_precip(value: float | None, unit: str = "in") -> str:
+    if value is None:
+        return "—"
+    if unit == "mm":
+        return f"{float(value) * 25.4:g} mm"
+    return f"{value:g} in"
+
+
+def _units_for(state) -> dict[str, str]:
+    cfg = getattr(state, "config", None)
+    temp = str(getattr(cfg, "temperature_unit", "F") or "F").upper()
+    wind = str(getattr(cfg, "wind_unit", "mph") or "mph")
+    pressure = str(getattr(cfg, "pressure_unit", "inHg") or "inHg")
+    distance = str(getattr(cfg, "distance_unit", "mi") or "mi")
+    precip = str(getattr(cfg, "precip_unit", "in") or "in")
+    return {
+        "temperature_unit": "C" if temp == "C" else "F",
+        "wind_unit": wind if wind in {"mph", "kmh", "ms"} else "mph",
+        "pressure_unit": "hPa" if pressure == "hPa" else "inHg",
+        "distance_unit": "km" if distance == "km" else "mi",
+        "precip_unit": "mm" if precip == "mm" else "in",
+    }
+
+
+def _unit_labels(units: dict[str, str]) -> dict[str, str]:
+    return {
+        "temperature": "°C" if units["temperature_unit"] == "C" else "°F",
+        "wind": {"mph": "mph", "kmh": "km/h", "ms": "m/s"}[units["wind_unit"]],
+        "pressure": units["pressure_unit"],
+        "distance": units["distance_unit"],
+        "precip": units["precip_unit"],
+    }
 
 
 def _hour_label(dt: datetime, tz_name: str, reference_date=None) -> str:
@@ -224,21 +280,25 @@ def _visible_hourly(hourly: list[HourlyPeriod], tz_name: str, now: datetime, lim
     return rows[:limit]
 
 
-def _observation_metric_rows(obs: Observation, tz_name: str, now: datetime) -> list[tuple[str, str, str]]:
+def _observation_metric_rows(obs: Observation, tz_name: str, now: datetime,
+                             units: dict[str, str] | None = None) -> list[tuple[str, str, str]]:
     """(label, value, note) rows. Missing values are an em dash, never zero."""
+    u = units or {"temperature_unit": "F", "wind_unit": "mph", "pressure_unit": "inHg",
+                  "distance_unit": "mi", "precip_unit": "in"}
     rows: list[tuple[str, str, str]] = [
-        ("WIND", _fmt_wind(obs.wind_speed_mph), ""),
+        ("WIND", _fmt_wind(obs.wind_speed_mph, u["wind_unit"]), ""),
     ]
     if obs.wind_gust_mph is not None:
-        rows.append(("GUSTS", _fmt_wind(obs.wind_gust_mph), ""))
+        rows.append(("GUSTS", _fmt_wind(obs.wind_gust_mph, u["wind_unit"]), ""))
     rows.extend([
         ("HUMIDITY", "—" if obs.humidity_percent is None else f"{obs.humidity_percent:.0f}%", ""),
-        ("PRESSURE", "—" if obs.pressure_inhg is None else f"{obs.pressure_inhg:.2f} inHg", ""),
-        ("VISIBILITY", "—" if obs.visibility_mi is None else f"{obs.visibility_mi:.1f} mi", ""),
-        ("DEW POINT", _fmt_temp(obs.dewpoint_f), ""),
+        ("PRESSURE", _fmt_pressure(obs.pressure_inhg, u["pressure_unit"]), ""),
+        ("VISIBILITY", _fmt_distance(obs.visibility_mi, u["distance_unit"]), ""),
+        ("DEW POINT", _fmt_temp(obs.dewpoint_f, unit=u["temperature_unit"]), ""),
     ])
     if obs.feels_like_f is not None:
-        rows.append(("FEELS LIKE", _fmt_temp(obs.feels_like_f), obs.feels_like_basis or "Provided"))
+        rows.append(("FEELS LIKE", _fmt_temp(obs.feels_like_f, unit=u["temperature_unit"]),
+                     obs.feels_like_basis or "Provided"))
     return rows
 
 
@@ -322,6 +382,10 @@ class TodayWorkspace(QWidget):
         self._dry_result = None
         self._selected_preset_obj: DryWindowPreset | None = None
         self._pressure_history: dict[str, list[tuple[datetime, float]]] = {}
+        self._pending_scroll_key = ""
+        self._scroll_timer = QTimer(self)
+        self._scroll_timer.setSingleShot(True)
+        self._scroll_timer.timeout.connect(self._apply_pending_scroll)
         self.setObjectName("todayWorkspace")
         self.setMinimumWidth(640)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -471,6 +535,22 @@ class TodayWorkspace(QWidget):
                 return place
         return None
 
+    def _load_sample_place(self, place) -> None:
+        to_place = getattr(place, "to_place", None)
+        base_place = to_place() if callable(to_place) else place
+        set_mode = getattr(self.state, "set_app_mode", None)
+        if callable(set_mode):
+            try:
+                from ..contracts import AppMode
+                set_mode(AppMode.REPLAY)
+            except Exception:
+                pass
+        # state.set_app_mode(REPLAY) loads the sample itself; avoid a duplicate fetch.
+        if getattr(getattr(self.state, "place", None), "id", None) != getattr(base_place, "id", None):
+            load = getattr(self.state, "load_place", None)
+            if callable(load):
+                load(base_place)
+
     def _on_place_changed(self, index: int) -> None:
         if index < 0:
             return
@@ -482,27 +562,21 @@ class TodayWorkspace(QWidget):
                          or getattr(place, "is_sample", False))
         to_place = getattr(place, "to_place", None)
         if is_sample:
-            base_place = to_place() if callable(to_place) else place
-            set_mode = getattr(self.state, "set_app_mode", None)
-            if callable(set_mode):
-                try:
-                    from ..contracts import AppMode
-                    set_mode(AppMode.REPLAY)
-                except Exception:
-                    pass
-            if hasattr(self.state, "load_place"):
-                self.state.load_place(base_place)
+            self._load_sample_place(place)
             return
+        saved_ids = {getattr(x, "id", "") for x in getattr(self.state, "saved_locations", []) or []}
         switch = getattr(self.state, "switch_location", None)
-        if callable(switch):
+        # switch_location only knows saved locations; built-in places must still load.
+        if callable(switch) and place_id in saved_ids:
             try:
                 switch(place_id)
                 return
             except Exception:
                 pass
         base_place = to_place() if callable(to_place) else place
-        if hasattr(self.state, "load_place"):
-            self.state.load_place(base_place)
+        load = getattr(self.state, "load_place", None)
+        if callable(load):
+            load(base_place)
 
     def _on_refresh(self) -> None:
         if not self.state.weather_loading:
@@ -651,7 +725,7 @@ class TodayWorkspace(QWidget):
         self.body_layout.addWidget(scroll)
 
         if self.state.selected_period_key in self._row_map:
-            QTimer.singleShot(0, self._scroll_to_selected)
+            self._scroll_to_selected()
 
     # ---- empty / loading ---------------------------------------------
     def _build_empty_state(self, title: str, detail: str, *, loading: bool) -> None:
@@ -690,7 +764,7 @@ class TodayWorkspace(QWidget):
             if sample_place is not None and sample_place.id != self.state.place.id:
                 sample_btn = QPushButton(f"Open sample: {sample_place.name}")
                 sample_btn.setProperty("role", "ghost")
-                sample_btn.clicked.connect(lambda _=False, p=sample_place: self.state.load_place(p))
+                sample_btn.clicked.connect(lambda _=False, p=sample_place: self._load_sample_place(p))
                 row.addWidget(sample_btn)
             row.addStretch(1)
             cl.addLayout(row)
@@ -776,6 +850,9 @@ class TodayWorkspace(QWidget):
         lay.addWidget(text, 1)
         return banner
 
+    def _units(self) -> dict[str, str]:
+        return _units_for(self.state)
+
     def _supplemental_for(self, snapshot: WeatherSnapshot) -> SupplementalMetrics | None:
         sup = getattr(self.state, "supplemental", None)
         if sup is None:
@@ -846,10 +923,11 @@ class TodayWorkspace(QWidget):
 
         precip_bits = []
         if sup is not None:
+            precip_unit = self._units()["precip_unit"]
             if getattr(sup, "precip_24h_in", None) is not None:
-                precip_bits.append(f"24h rain {sup.precip_24h_in:g} in")
+                precip_bits.append(f"24h rain {_fmt_precip(sup.precip_24h_in, precip_unit)}")
             if getattr(sup, "precip_48h_in", None) is not None:
-                precip_bits.append(f"48h rain {sup.precip_48h_in:g} in")
+                precip_bits.append(f"48h rain {_fmt_precip(sup.precip_48h_in, precip_unit)}")
         if precip_bits:
             precip_line = QLabel("  ·  ".join(precip_bits))
             precip_line.setObjectName("precipTotalsLine")
@@ -892,14 +970,16 @@ class TodayWorkspace(QWidget):
             return card
         curve = ForecastCurveWidget()
         curve.setObjectName("forecastCurve")
+        units = self._units()
         curve.set_periods(upcoming, tz,
                           highlight_keys=getattr(self.state, "highlight_period_keys", set()),
-                          selected_key=getattr(self.state, "selected_period_key", ""))
+                          selected_key=getattr(self.state, "selected_period_key", ""),
+                          temperature_unit=units["temperature_unit"])
         self.forecast_chart = curve
         lay.addWidget(curve)
         wind = WindBarChartWidget()
         wind.setObjectName("windBarChart")
-        wind.set_periods(upcoming, tz)
+        wind.set_periods(upcoming, tz, wind_unit=units["wind_unit"])
         self.wind_chart = wind
         lay.addWidget(wind)
         return card
@@ -1000,7 +1080,8 @@ class TodayWorkspace(QWidget):
         for preset in presets:
             if self.dry_preset_combo.findText(preset.name) < 0:
                 self.dry_preset_combo.addItem(preset.name)
-        self.dry_preset_combo.addItem("Custom")
+        if self.dry_preset_combo.findText("Custom") < 0:
+            self.dry_preset_combo.addItem("Custom")
         selected_obj = self._selected_preset_obj
         if selected_obj is not None:
             if selected_obj.name not in [self.dry_preset_combo.itemText(i) for i in range(self.dry_preset_combo.count())]:
@@ -1240,7 +1321,9 @@ class TodayWorkspace(QWidget):
 
         hero = QHBoxLayout()
         hero.setSpacing(10)
-        temp_label = QLabel(_fmt_temp(obs.temperature_f if obs_available and obs else None, degree_only=True))
+        units = self._units()
+        temp_label = QLabel(_fmt_temp(obs.temperature_f if obs_available and obs else None,
+                                      degree_only=True, unit=units["temperature_unit"]))
         temp_label.setObjectName("currentTemp")
         temp_label.setStyleSheet(
             "font-size: 70px; font-weight: 300; color: #f3f7fb;" + ("" if temp_label.text() != "—" else " color: #8fa4ba;")
@@ -1271,8 +1354,8 @@ class TodayWorkspace(QWidget):
         lay.addWidget(sub)
 
         if obs_available and obs:
-            feels_text = "—" if obs.feels_like_f is None else _fmt_temp(obs.feels_like_f)
-            dew_text = "—" if obs.dewpoint_f is None else _fmt_temp(obs.dewpoint_f)
+            feels_text = _fmt_temp(obs.feels_like_f, unit=units["temperature_unit"])
+            dew_text = _fmt_temp(obs.dewpoint_f, unit=units["temperature_unit"])
             hero_note = QLabel(f"Feels like {feels_text}  ·  Dew point {dew_text}")
             hero_note.setObjectName("heroFeelsLine")
             hero_note.setWordWrap(True)
@@ -1297,7 +1380,8 @@ class TodayWorkspace(QWidget):
             compass_row.setSpacing(8)
             compass = CompassWidget()
             compass.setObjectName("windCompass")
-            compass.set_wind(direction_deg, obs.wind_speed_mph, obs.wind_gust_mph)
+            compass.set_wind(direction_deg, obs.wind_speed_mph, obs.wind_gust_mph,
+                             wind_unit=units["wind_unit"])
             self.wind_compass = compass
             compass_row.addWidget(compass)
             dir_col = QVBoxLayout()
@@ -1331,7 +1415,7 @@ class TodayWorkspace(QWidget):
             grid = QGridLayout()
             grid.setHorizontalSpacing(14)
             grid.setVerticalSpacing(10)
-            metrics = _observation_metric_rows(obs, tz, now)
+            metrics = _observation_metric_rows(obs, tz, now, units)
             for i, (name, value, note) in enumerate(metrics):
                 cell = QVBoxLayout()
                 cell.setSpacing(1)
@@ -1397,13 +1481,20 @@ class TodayWorkspace(QWidget):
         delta = cur_p - prev_p
         if hours <= 0 or hours > 12:
             return "Pressure trend — (previous reading too old to compare)"
-        if delta >= 0.02:
+        p_unit = self._units()["pressure_unit"]
+        factor = 33.8639 if p_unit == "hPa" else 1.0
+        label = "hPa" if p_unit == "hPa" else "inHg"
+        decimals = 1 if p_unit == "hPa" else 2
+        threshold = 0.02 * factor
+        if delta >= threshold:
             arrow, word = "▲", "rising"
-        elif delta <= -0.02:
+        elif delta <= -threshold:
             arrow, word = "▼", "falling"
         else:
             arrow, word = "→", "steady"
-        return f"{arrow} Pressure {word} {delta:+.2f} inHg over {hours:.1f} h (from {prev_p:.2f} to {cur_p:.2f} inHg)"
+        prev_d, cur_d, delta_d = prev_p * factor, cur_p * factor, delta * factor
+        return (f"{arrow} Pressure {word} {delta_d:+.{decimals}f} {label} over {hours:.1f} h "
+                f"(from {prev_d:.{decimals}f} to {cur_d:.{decimals}f} {label})")
 
     # ---- official alerts ---------------------------------------------
     def _build_alerts_card(self) -> QWidget:
@@ -1674,7 +1765,9 @@ class TodayWorkspace(QWidget):
         sec = QLabel("HOURLY TIMELINE")
         sec.setObjectName("sectionTitle")
         top.addWidget(sec)
-        hint = QLabel("local time  ·  °F  ·  rain chance  ·  wind")
+        units = self._units()
+        labels = _unit_labels(units)
+        hint = QLabel(f"local time  ·  {labels['temperature']}  ·  rain chance  ·  wind {labels['wind']}")
         hint.setObjectName("small")
         top.addWidget(hint)
         top.addStretch(1)
@@ -1729,12 +1822,13 @@ class TodayWorkspace(QWidget):
             local = to_local(period.start, tz)
             day = local.strftime("%a") if local else "—"
             hour = local.strftime("%I %p").lstrip("0") if local else "—"
-            temp = _fmt_temp(period.temperature_f)
+            temp = _fmt_temp(period.temperature_f, unit=units["temperature_unit"])
             rain = _fmt_pop(period.pop_percent)
             cond = (period.short_forecast or "—").strip()
-            wind = _fmt_wind(period.wind_speed_mph)
+            wind = _fmt_wind(period.wind_speed_mph, units["wind_unit"])
             if period.wind_gust_mph is not None:
-                wind += f" G{period.wind_gust_mph:.0f}"
+                gust = _fmt_wind(period.wind_gust_mph, units["wind_unit"])
+                wind += f" G{gust.rsplit(' ', 1)[0]}"
             text = f"{day + ' ' + hour:>10}  {temp:>7}  {rain:>5}   {cond[:24]:<24}  {wind:>8}"
             btn = QPushButton(text)
             btn.setObjectName("hourlyRow")
@@ -1776,16 +1870,21 @@ class TodayWorkspace(QWidget):
         return card
 
     def _scroll_to_selected(self) -> None:
+        self._pending_scroll_key = getattr(self.state, "selected_period_key", "")
+        self._scroll_timer.start(0)
+
+    def _apply_pending_scroll(self) -> None:
         if self._hourly_scroll is None:
             return
-        key = self.state.selected_period_key
+        key = self._pending_scroll_key or getattr(self.state, "selected_period_key", "")
         btn = self._row_map.get(key)
-        if btn is not None:
-            # Centre the selected/highlighted row so both dry-window periods stay in view.
-            bar = self._hourly_scroll.verticalScrollBar()
-            viewport_h = self._hourly_scroll.viewport().height()
-            target = int(btn.y() - max(24, (viewport_h - btn.height()) // 2))
-            QTimer.singleShot(0, lambda v=max(0, target): bar.setValue(v))
+        if btn is None:
+            return
+        # Centre the selected/highlighted row so both dry-window periods stay in view.
+        bar = self._hourly_scroll.verticalScrollBar()
+        viewport_h = self._hourly_scroll.viewport().height()
+        target = int(btn.y() - max(24, (viewport_h - btn.height()) // 2))
+        bar.setValue(max(0, target))
 
     def _on_period_focus(self, key: str) -> None:
         if not self._row_map:
@@ -1801,7 +1900,7 @@ class TodayWorkspace(QWidget):
             if bool(btn.property("selected")) != sel:
                 btn.setProperty("selected", sel)
                 _repolish(btn)
-        QTimer.singleShot(0, self._scroll_to_selected)
+        self._scroll_to_selected()
 
     def _on_ai_answer(self, _answer) -> None:
         """Model/navigation answers can change highlight or selected periods."""
@@ -1819,7 +1918,7 @@ class TodayWorkspace(QWidget):
                 changed = True
             if changed:
                 _repolish(btn)
-        QTimer.singleShot(0, self._scroll_to_selected)
+        self._scroll_to_selected()
 
     # ---- multi-day ----------------------------------------------------
     def _build_daily_card(self, snapshot: WeatherSnapshot) -> QWidget:
@@ -1838,6 +1937,7 @@ class TodayWorkspace(QWidget):
         lay.addLayout(top)
 
         tz = snapshot.timezone or snapshot.location.timezone or "UTC"
+        units = self._units()
         days = [d for d in snapshot.daily if d.is_daytime][:7]
         if not days:
             msg = QLabel(
@@ -1874,12 +1974,15 @@ class TodayWorkspace(QWidget):
             name.setWordWrap(True)
             date = QLabel(format_local(day.start, tz, "%a, %b %d"))
             date.setStyleSheet("color: #8fa4ba; font-size: 10px;")
-            temp = QLabel(_fmt_temp(day.temperature_f))
+            temp = QLabel(_fmt_temp(day.temperature_f, unit=units["temperature_unit"]))
             temp.setObjectName("dailyTemp")
             temp.setStyleSheet("font-size: 22px; font-weight: 600; color: #f3f7fb;")
             rain = QLabel("Rain chance " + _fmt_pop(day.pop_percent))
             rain.setStyleSheet("color: #b9cce0; font-size: 11px;")
-            wind_text = day.wind_speed_text or _fmt_wind(day.wind_speed_mph)
+            if units["wind_unit"] == "mph":
+                wind_text = day.wind_speed_text or _fmt_wind(day.wind_speed_mph, "mph")
+            else:
+                wind_text = _fmt_wind(day.wind_speed_mph, units["wind_unit"])
             wind = QLabel("Wind " + (wind_text or "—"))
             wind.setStyleSheet("color: #8fa4ba; font-size: 10px;")
             short = QLabel(day.short_forecast or "—")
@@ -2013,17 +2116,19 @@ class TodayWorkspace(QWidget):
         fetch_text = (
             local_fetch.strftime("%a %b %d, %Y %I:%M %p %Z").replace(" 0", " ") if local_fetch else "unknown"
         )
+        labels = _unit_labels(self._units())
+        unit_text = f"{labels['temperature']}, {labels['wind']}, %, {labels['pressure']}, {labels['distance']}, {labels['precip']}"
         if sample:
             source_text = (
                 "Sample source: MIST fixtures for the fictional Cedar Valley sample city. "
                 "These values are not live weather and are not an official alert source. "
-                f"Units: °F, mph, %, inHg, mi. Local timezone: {tz}. Loaded {fetch_text}."
+                f"Units: {unit_text}. Local timezone: {tz}. Loaded {fetch_text}."
             )
         else:
             source_text = (
                 "Sources: NOAA National Weather Service (api.weather.gov) — NWS hourly forecast, multi-day forecast, "
                 "latest station observation and active official alerts. "
-                f"Units: °F, mph, %, inHg, mi. Local timezone: {tz}. Data retrieved {fetch_text}. "
+                f"Units: {unit_text}. Local timezone: {tz}. Data retrieved {fetch_text}. "
                 "MIST supplements official warning channels; it does not replace them. "
                 "Missing values are shown as — and are never treated as zero."
             )

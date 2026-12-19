@@ -153,11 +153,12 @@ class TimelineBar(QWidget):
         super().mouseMoveEvent(event)
 
     def keyPressEvent(self, event):
-        if event.key() == Qt.Key_Left:
+        frames = self.state.cursor.frames
+        if frames and event.key() == Qt.Key_Left:
             self.frameRequested.emit(max(0, self.state.cursor.index - 1))
             return
-        if event.key() == Qt.Key_Right:
-            self.frameRequested.emit(min(len(self.state.cursor.frames) - 1, self.state.cursor.index + 1))
+        if frames and event.key() == Qt.Key_Right:
+            self.frameRequested.emit(min(len(frames) - 1, self.state.cursor.index + 1))
             return
         super().keyPressEvent(event)
 
@@ -274,7 +275,9 @@ class CompassWidget(QWidget):
         self.setToolTip("Wind direction has not been reported by the station feed.")
         self.setStyleSheet("background: transparent;")
 
-    def set_wind(self, direction_deg=None, speed_mph=None, gust_mph=None) -> None:
+    def set_wind(self, direction_deg=None, speed_mph=None, gust_mph=None, wind_unit: str = "mph") -> None:
+        wind_unit = "km/h" if wind_unit == "kmh" else ("m/s" if wind_unit == "ms" else "mph")
+        factor = {"mph": 1.0, "km/h": 1.609344, "m/s": 0.44704}[wind_unit]
         if direction_deg is None:
             self.direction_deg = None
         elif isinstance(direction_deg, str):
@@ -291,9 +294,9 @@ class CompassWidget(QWidget):
             card = names[int((self.direction_deg + 11.25) // 22.5) % 16]
             bits = [f"Wind from {card} ({self.direction_deg:.0f}°)"]
             if speed_mph is not None:
-                bits.append(f"{speed_mph:g} mph")
+                bits.append(f"{float(speed_mph) * factor:.0f} {wind_unit}")
             if gust_mph is not None:
-                bits.append(f"gust {gust_mph:g} mph")
+                bits.append(f"gust {float(gust_mph) * factor:.0f} {wind_unit}")
             text = " · ".join(bits)
             self.setToolTip(text)
             self.setAccessibleDescription(text)
@@ -440,6 +443,7 @@ class ForecastCurveWidget(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.timezone_name = "UTC"
+        self.temperature_unit = "F"
         self.periods: list = []
         self.highlight_keys: set[str] = set()
         self.selected_key = ""
@@ -450,10 +454,12 @@ class ForecastCurveWidget(QWidget):
         self.setAccessibleName("48-hour temperature and precipitation probability chart")
         self.setToolTip("Forecast chart. Missing temperature or rain chance is drawn as a gap, never zero.")
 
-    def set_periods(self, periods, timezone_name: str = "UTC", *, highlight_keys=None, selected_key: str = "") -> None:
+    def set_periods(self, periods, timezone_name: str = "UTC", *, highlight_keys=None, selected_key: str = "",
+                    temperature_unit: str = "F") -> None:
         ordered = sorted(periods or [], key=lambda p: to_utc(p.start))
         self.periods = ordered[:48]
         self.timezone_name = timezone_name or "UTC"
+        self.temperature_unit = "C" if str(temperature_unit).upper() == "C" else "F"
         self.highlight_keys = set(highlight_keys or set())
         self.selected_key = selected_key or ""
         self.missing_temp_count = sum(1 for p in self.periods if p.temperature_f is None)
@@ -481,7 +487,11 @@ class ForecastCurveWidget(QWidget):
         left, right, top, bottom = 36.0, 34.0, 14.0, 24.0
         pw, ph = max(10.0, w - left - right), max(10.0, h - top - bottom)
 
-        temps = [float(p.temperature_f) for p in self.periods if p.temperature_f is not None]
+        def t_disp(value_f: float) -> float:
+            return (float(value_f) - 32.0) * 5.0 / 9.0 if self.temperature_unit == "C" else float(value_f)
+
+        temp_label = "°C" if self.temperature_unit == "C" else "°F"
+        temps = [t_disp(p.temperature_f) for p in self.periods if p.temperature_f is not None]
         if temps:
             t_lo, t_hi = min(temps), max(temps)
             if t_hi - t_lo < 8:
@@ -564,7 +574,7 @@ class ForecastCurveWidget(QWidget):
             if period.temperature_f is None:
                 pen_down = False
                 continue
-            pt = QPointF(x_at(i), y_temp(float(period.temperature_f)))
+            pt = QPointF(x_at(i), y_temp(t_disp(period.temperature_f)))
             if pen_down:
                 temp_path.lineTo(pt)
             else:
@@ -577,7 +587,7 @@ class ForecastCurveWidget(QWidget):
         p.setPen(Qt.NoPen)
         for i, period in enumerate(self.periods):
             if period.temperature_f is not None:
-                p.drawEllipse(QPointF(x_at(i), y_temp(float(period.temperature_f))), 2.3, 2.3)
+                p.drawEllipse(QPointF(x_at(i), y_temp(t_disp(period.temperature_f))), 2.3, 2.3)
 
         # X labels every six hours.
         p.setFont(QFont("DejaVu Sans", 6))
@@ -590,7 +600,7 @@ class ForecastCurveWidget(QWidget):
 
         # Legend
         p.setPen(QColor(AMBER))
-        p.drawText(QRectF(left, 0, 130, 12), Qt.AlignLeft | Qt.AlignVCenter, "— Temperature (°F)")
+        p.drawText(QRectF(left, 0, 130, 12), Qt.AlignLeft | Qt.AlignVCenter, f"— Temperature ({temp_label})")
         p.setPen(QColor("#7da9d6"))
         p.drawText(QRectF(left + 136, 0, 150, 12), Qt.AlignLeft | Qt.AlignVCenter, "— Rain chance (%)")
         p.end()
@@ -602,6 +612,7 @@ class WindBarChartWidget(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.timezone_name = "UTC"
+        self.wind_unit = "mph"
         self.periods: list = []
         self.missing_count = 0
         self.setMinimumHeight(128)
@@ -609,9 +620,10 @@ class WindBarChartWidget(QWidget):
         self.setAccessibleName("48-hour wind and gust chart")
         self.setToolTip("Wind and gust bars. Hours without wind data are empty, not zero.")
 
-    def set_periods(self, periods, timezone_name: str = "UTC") -> None:
+    def set_periods(self, periods, timezone_name: str = "UTC", *, wind_unit: str = "mph") -> None:
         self.periods = sorted(periods or [], key=lambda p: to_utc(p.start))[:48]
         self.timezone_name = timezone_name or "UTC"
+        self.wind_unit = wind_unit if wind_unit in {"mph", "kmh", "ms"} else "mph"
         self.missing_count = sum(1 for p in self.periods if p.wind_speed_mph is None and p.wind_gust_mph is None)
         self.setAccessibleDescription(
             f"{len(self.periods)} hourly periods; {self.missing_count} hours have no wind data."
@@ -631,10 +643,12 @@ class WindBarChartWidget(QWidget):
             return
         left, right, top, bottom = 34.0, 10.0, 14.0, 22.0
         pw, ph = max(10.0, w - left - right), max(10.0, h - top - bottom)
+        unit_label = {"mph": "mph", "kmh": "km/h", "ms": "m/s"}.get(self.wind_unit, "mph")
+        factor = {"mph": 1.0, "kmh": 1.609344, "ms": 0.44704}.get(self.wind_unit, 1.0)
         values = []
         for period in self.periods:
-            values.extend(v for v in (period.wind_speed_mph, period.wind_gust_mph) if v is not None)
-        max_v = max([20.0] + [float(v) for v in values])
+            values.extend(float(v) * factor for v in (period.wind_speed_mph, period.wind_gust_mph) if v is not None)
+        max_v = max([20.0] + values)
         max_v = math.ceil(max_v / 10.0) * 10.0
 
         p.setBrush(QColor("#08131f"))
@@ -656,7 +670,7 @@ class WindBarChartWidget(QWidget):
                                        (bar_w * 0.55, period.wind_gust_mph, AMBER)):
                 if val is None:
                     continue
-                bh = ph * max(0.0, min(1.0, float(val) / max_v))
+                bh = ph * max(0.0, min(1.0, (float(val) * factor) / max_v))
                 p.fillRect(QRectF(cx + offset - bar_w / 2, top + ph - bh, bar_w, bh), QColor(color))
         p.setFont(QFont("DejaVu Sans", 6))
         p.setPen(QColor(MUTED))
@@ -667,7 +681,7 @@ class WindBarChartWidget(QWidget):
             cx = left + slot * (i + 0.5)
             p.drawText(QRectF(cx - 30, top + ph + 4, 60, 14), Qt.AlignHCenter | Qt.AlignTop, label)
         p.setPen(QColor("#5f8eb9"))
-        p.drawText(QRectF(left, 0, 110, 12), Qt.AlignLeft | Qt.AlignVCenter, "▮ Wind")
+        p.drawText(QRectF(left, 0, 110, 12), Qt.AlignLeft | Qt.AlignVCenter, f"▮ Wind ({unit_label})")
         p.setPen(QColor(AMBER))
         p.drawText(QRectF(left + 60, 0, 110, 12), Qt.AlignLeft | Qt.AlignVCenter, "▮ Gust")
         p.end()

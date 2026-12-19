@@ -1535,3 +1535,152 @@ def test_answer_stream_does_not_forward_duplicate_adapter_error_chunks():
     assert kinds == ["token", "reset", "done"]
     assert answer.answer_source == "deterministic_fallback" and "boom" in answer.fallback_reason
     assert len([c for c in chunks if c.kind == "reset"]) == 1
+
+
+def test_ai_pane_tactical_composer_quick_grid_and_status_badge(qapp):
+    from PySide6.QtCore import QObject, Signal
+    from PySide6.QtWidgets import QLabel
+    from mist_weather.ai import DeskAnswer
+    from mist_weather.ui.ai_pane import AIPane
+
+    class FakeState(QObject):
+        aiBusy = Signal(bool)
+        aiAnswer = Signal(object)
+        aiError = Signal(str)
+        aiTestResult = Signal(bool, str)
+        aiConfigChanged = Signal()
+        aiStreamChunk = Signal(object)
+
+        def __init__(self):
+            super().__init__()
+            self.ai_enabled = False
+            self.ai_provider = "ollama"
+            self.ai_model = ""
+            self.ai_base_url = ""
+            self.ai_timeout = 30.0
+            self.config = None
+            self.asked = []
+            self.cancelled = False
+
+        def ask(self, question):
+            self.asked.append(question)
+
+        def cancel_ai(self):
+            self.cancelled = True
+
+        def set_ai_config(self, enabled, provider, model, base_url=""):
+            self.ai_enabled = bool(enabled)
+            self.ai_provider = provider
+            self.ai_model = model
+            self.ai_base_url = base_url
+
+        def list_ai_models(self, provider, done, base_url=None):
+            done([], "")
+
+        def test_ai_connection(self, provider, model, base_url=None):
+            pass
+
+    state = FakeState()
+    pane = AIPane(state)
+    pane.resize(360, 760)
+    pane.show()
+    qapp.processEvents()
+    try:
+        texts = [lbl.text() for lbl in pane.findChildren(QLabel)]
+        assert "MIST AI DESK" in texts
+        assert pane.connection_label.text().startswith("OFFLINE")
+        assert "DETERMINISTIC" in pane.connection_label.text()
+        assert pane.input_edit.placeholderText().startswith("Ask Mist AI")
+
+        # 2x2 quick-action grid above the composer exposes the four desk chips.
+        labels = {pane.quick_buttons[k].text() for k in (
+            "Generate Morning Brief", "Storm Threat Check", "Run Dry-Window Presets", "Radar Cross-Section")}
+        assert labels == {"Generate Morning Brief", "Storm Threat Check", "Run Dry-Window Presets", "Radar Cross-Section"}
+        pane.quick_buttons["Generate Morning Brief"].click()
+        pane.quick_buttons["Storm Threat Check"].click()
+        pane.quick_buttons["Radar Cross-Section"].click()
+        assert state.asked == ["Morning brief", "Storm threat check",
+                               "Radar cross-section for the nearest storm cell"]
+
+        # Recessed composer: Send -> crimson Stop while busy, clicking Stop cancels.
+        assert pane.send_btn.text() == "Send"
+        assert pane.send_btn.property("role") == "primary"
+        pane.input_edit.setText("Any severe cells nearby?")
+        pane.send_btn.click()
+        assert state.asked[-1] == "Any severe cells nearby?"
+        pane._on_busy(True)
+        assert pane.send_btn.text() == "Stop"
+        assert pane.send_btn.property("role") == "danger"
+        assert pane.cancel_btn.text() == "Stop"
+        pane.send_btn.click()
+        assert state.cancelled is True
+        assert "Stopped" in pane.busy_label.text()
+        assert pane.send_btn.text() == "Send"
+        pane._on_busy(False)
+        qapp.processEvents()
+
+        # Animated streaming indicator and teal-accented markdown preview.
+        pane.empty.setVisible(False)
+        pane._on_busy(True)
+        state.aiStreamChunk.emit(AIStreamChunk(kind="token", text="## Briefing\n**64 dBZ** core"))
+        qapp.processEvents()
+        assert pane._stream_card is not None and pane._stream_label is not None
+        assert pane._stream_dots_label is not None and pane._stream_dots_label.text() == "●"
+        assert pane._dot_timer.isActive()
+        assert "#2dd4bf" in pane._stream_label.text()
+        assert "<b>64 dBZ</b>" in pane._stream_label.text()
+        pane._animate_stream_dots()
+        assert pane._stream_dots_label.text() == "●●"
+        state.aiStreamChunk.emit(AIStreamChunk(kind="reset", text="rejected"))
+        qapp.processEvents()
+        assert pane._stream_card is None and pane._stream_dots_label is None
+        assert not pane._dot_timer.isActive()
+        pane._on_busy(False)
+        qapp.processEvents()
+
+        # Online badge with active model, then offline fallback.
+        state.ai_enabled = True
+        state.ai_provider = "ollama"
+        state.ai_model = "llama3.1:8b-smoke-very-long-model-name"
+        state.aiConfigChanged.emit()
+        qapp.processEvents()
+        assert pane.connection_label.text().startswith("ONLINE ·")
+        assert "#7eddb7" in pane.connection_dot.styleSheet()
+        assert "OLLAMA" in pane.model_pill.text()
+        state.ai_enabled = False
+        state.aiConfigChanged.emit()
+        qapp.processEvents()
+        assert pane.connection_label.text().startswith("OFFLINE")
+        assert "NO MODEL" in pane.model_pill.text()
+
+        # Grounded briefing card renders with sources and metric emphasis.
+        state.aiAnswer.emit(DeskAnswer(
+            headline="Severe storm briefing",
+            text="**Storm Cell KTLX-04**: peak reflectivity **64 dBZ** at 4.2 km moving SE 28 mph.",
+            citations=[Citation(id="nws", label="NWS", url="https://weather.gov", action="open_url")],
+            answer_source="deterministic", kind="general",
+        ))
+        qapp.processEvents()
+        assert pane._answer_cards
+        from PySide6.QtWidgets import QPushButton
+        card_texts = [lbl.text() for lbl in pane._answer_cards[-1].findChildren(QLabel)]
+        assert any("<b>64 dBZ</b>" in t for t in card_texts)
+        card_buttons = [btn.text() for btn in pane._answer_cards[-1].findChildren(QPushButton)]
+        assert any("NWS" in t for t in card_buttons)
+
+        # Model popover opens cleanly without errors.
+        pane.quick_model_combo.addItem("llama3.1:8b")
+        pane._show_model_menu()
+        qapp.processEvents()
+        assert pane._model_menu is not None
+        pane._model_menu.close()
+        qapp.processEvents()
+
+        assert not pane.grab().toImage().isNull()
+    finally:
+        if pane._model_menu is not None:
+            pane._model_menu.close()
+        pane._dot_timer.stop()
+        pane.close()
+        pane.deleteLater()
+        qapp.processEvents()

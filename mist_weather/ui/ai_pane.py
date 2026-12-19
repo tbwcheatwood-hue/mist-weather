@@ -4,7 +4,7 @@ from __future__ import annotations
 import html
 import re
 
-from PySide6.QtCore import QTimer, Qt, QUrl, Signal
+from PySide6.QtCore import QPoint, QTimer, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QFont
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -24,7 +25,24 @@ from PySide6.QtWidgets import (
 
 from ..ai.base import validate_endpoint_url
 from ..contracts import AIStreamChunk, default_ai_base_url, normalize_ai_provider
-from .theme import AMBER, MUTED, PANEL_ALT, RED, role, tone
+from .theme import (
+    ACCENT,
+    ACCENT_WASH,
+    ACTIVE_BORDER,
+    AMBER,
+    BORDER_HAIRLINE,
+    LIVE_GREEN,
+    LIVE_RED,
+    MUTED,
+    PANEL_ALT,
+    RED,
+    SEVERE_AMBER,
+    TEXT_MUTED,
+    TEXT_PRIMARY,
+    TEXT_SECONDARY,
+    role,
+    tone,
+)
 from .widgets import Card, HLine, Pill
 
 MORNING_QUESTION = "Morning brief"
@@ -37,6 +55,13 @@ QUICK_ACTIONS = [
     ("Storm Threat Check", STORM_THREAT_QUESTION),
     ("Best Dry Window Today", DRY_QUESTION),
     ("Compare Saved Cities", COMPARE_QUESTION),
+]
+# 2x2 quick-action grid shown above the composer.
+DESK_QUICK_ACTIONS = [
+    ("Generate Morning Brief", MORNING_QUESTION),
+    ("Storm Threat Check", STORM_THREAT_QUESTION),
+    ("Run Dry-Window Presets", DRY_QUESTION),
+    ("Radar Cross-Section", "Radar cross-section for the nearest storm cell"),
 ]
 QUICK_QUESTIONS = QUICK_ACTIONS + [
     ("Why is there a gap?", "Why is there a gap here?"),
@@ -77,7 +102,7 @@ def _markdown_inline(escaped: str) -> str:
         return f'<a href="{url}" style="color: {AMBER};">{label}</a>'
 
     text = _SAFE_LINK_RE.sub(link_repl, escaped)
-    text = re.sub(r"`([^`]+)`", r'<code style="background:#13263a; padding:1px 4px;">\1</code>', text)
+    text = re.sub(r"`([^`]+)`", r'<code style="background:#13263a; color:#a5f3ea; padding:1px 4px;">\1</code>', text)
     text = re.sub(r"\*\*([^*]+)\*\*", r"<b>\1</b>", text)
     text = re.sub(r"__([^_]+)__", r"<b>\1</b>", text)
     return text
@@ -107,11 +132,11 @@ def render_markdown(text: str) -> str:
             continue
         escaped = html.escape(line)
         if line.startswith("### "):
-            lines.append("<span style='font-size:13px; font-weight:700;'>" + _markdown_inline(html.escape(line[4:])) + "</span>")
+            lines.append(f"<span style='font-size:12px; font-weight:700; color:{ACCENT}; letter-spacing:0.6px;'>" + _markdown_inline(html.escape(line[4:])) + "</span>")
         elif line.startswith("## "):
-            lines.append("<span style='font-size:14px; font-weight:700;'>" + _markdown_inline(html.escape(line[3:])) + "</span>")
+            lines.append(f"<span style='font-size:13px; font-weight:700; color:{ACCENT}; letter-spacing:0.6px;'>" + _markdown_inline(html.escape(line[3:])) + "</span>")
         elif line.startswith("# "):
-            lines.append("<span style='font-size:15px; font-weight:700;'>" + _markdown_inline(html.escape(line[2:])) + "</span>")
+            lines.append(f"<span style='font-size:14px; font-weight:800; color:{ACCENT}; letter-spacing:0.8px;'>" + _markdown_inline(html.escape(line[2:])) + "</span>")
         elif re.match(r"^\s*[-*]\s+", line):
             lines.append("&nbsp;&nbsp;• " + _markdown_inline(re.sub(r"^\s*[-*]\s+", "", escaped)))
         elif re.match(r"^\s*\d+\.\s+", line):
@@ -129,13 +154,18 @@ def render_markdown(text: str) -> str:
 class AnswerCard(QFrame):
     def __init__(self, answer, state, parent=None):
         super().__init__(parent)
-        self.setObjectName("cardAlt")
+        self.setObjectName("cardGlass")
+        self.setStyleSheet(
+            f"QFrame#cardGlass {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:1, "
+            f"stop:0 #121d2c, stop:1 #0d1521); border: 1px solid {BORDER_HAIRLINE}; "
+            f"border-left: 2px solid {ACCENT}; border-radius: 10px; }}"
+        )
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         self.setMinimumWidth(0)
         self.answer = answer
         self.state = state
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(13, 12, 13, 12)
+        lay.setContentsMargins(13, 11, 13, 12)
         lay.setSpacing(8)
 
         top = QHBoxLayout()
@@ -168,7 +198,9 @@ class AnswerCard(QFrame):
         head = QLabel(answer.headline)
         head.setWordWrap(True)
         head.setTextFormat(Qt.PlainText)
-        head.setStyleSheet(f"font-size: 15px; font-weight: 750; color: {AMBER if answer.kind != 'alerts' else '#ffd0d0'};")
+        head.setStyleSheet(
+            f"font-size: 14px; font-weight: 750; color: {('#ffb3b3' if answer.kind == 'alerts' else TEXT_PRIMARY)};"
+        )
         head.setMinimumWidth(0)
         head.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         lay.addWidget(head)
@@ -179,7 +211,7 @@ class AnswerCard(QFrame):
         body.setText(render_markdown(answer.text))
         body.setOpenExternalLinks(False)
         body.linkActivated.connect(_open_safe_link)
-        body.setStyleSheet("font-size: 12px; color: #dbe6f1;")
+        body.setStyleSheet("font-size: 12px; color: #d6e2ee; line-height: 140%;")
         body.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.LinksAccessibleByMouse)
         body.setMinimumWidth(0)
         body.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
@@ -271,6 +303,12 @@ class AIPane(QFrame):
         self._busy = False
         self._models_request = 0
         self._last_default_base = default_ai_base_url("ollama")
+        self._dots_step = 0
+        self._stream_dots_label: QLabel | None = None
+        self._model_menu: QMenu | None = None
+        self._dot_timer = QTimer(self)
+        self._dot_timer.setInterval(340)
+        self._dot_timer.timeout.connect(self._animate_stream_dots)
         self._build()
         state.aiBusy.connect(self._on_busy)
         state.aiAnswer.connect(self._on_answer)
@@ -287,65 +325,63 @@ class AIPane(QFrame):
     # ---- UI construction ---------------------------------------------
     def _build(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(16, 16, 16, 12)
-        root.setSpacing(9)
+        root.setContentsMargins(14, 14, 14, 10)
+        root.setSpacing(8)
 
         head = QHBoxLayout()
         head.setSpacing(8)
-        mark = QLabel("✦")
-        mark.setStyleSheet(f"color: {AMBER}; font-size: 18px;")
-        head.addWidget(mark)
-        title = QLabel("AI Weather Desk")
-        title.setStyleSheet("font-size: 16px; font-weight: 750; color: #f3f7fb;")
-        head.addWidget(title)
-        head.addStretch(1)
-        self.model_pill = Pill("NO MODEL", "muted")
-        head.addWidget(self.model_pill)
-        hide_btn = QPushButton("Hide")
-        hide_btn.setProperty("role", "ghost")
-        hide_btn.setFixedHeight(26)
-        hide_btn.setToolTip("Collapse the AI Weather Desk (A)")
-        hide_btn.clicked.connect(self.collapseRequested.emit)
-        head.addWidget(hide_btn)
+        badge = QLabel("AI")
+        badge.setAlignment(Qt.AlignCenter)
+        badge.setFixedSize(28, 28)
+        badge.setStyleSheet(
+            f"background: {ACCENT_WASH}; color: {ACCENT}; border: 1px solid {ACTIVE_BORDER}; "
+            "border-radius: 7px; font-size: 10px; font-weight: 800; letter-spacing: 0.4px;"
+        )
+        head.addWidget(badge)
+        titles = QVBoxLayout()
+        titles.setSpacing(0)
+        title = QLabel("MIST AI DESK")
+        title.setStyleSheet(
+            f"font-size: 13px; font-weight: 800; letter-spacing: 1.2px; color: {TEXT_PRIMARY};"
+        )
+        titles.addWidget(title)
+        status_row = QHBoxLayout()
+        status_row.setSpacing(4)
+        self.connection_dot = QLabel("●")
+        self.connection_dot.setStyleSheet(f"color: {MUTED}; font-size: 10px;")
+        self.connection_dot.setToolTip("Model connection status")
+        status_row.addWidget(self.connection_dot)
+        self.connection_label = QLabel("OFFLINE · DETERMINISTIC DATA")
+        self.connection_label.setObjectName("mono")
+        self.connection_label.setMinimumWidth(0)
+        self.connection_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        status_row.addWidget(self.connection_label, 1)
+        titles.addLayout(status_row)
+        head.addLayout(titles, 1)
+        self.model_btn = QPushButton("MODEL ▾")
+        self.model_btn.setProperty("role", "ghost")
+        self.model_btn.setFixedHeight(24)
+        self.model_btn.setToolTip("Choose a loaded local model")
+        self.model_btn.clicked.connect(self._show_model_menu)
+        head.addWidget(self.model_btn)
+        collapse_btn = QPushButton("▾")
+        collapse_btn.setProperty("role", "ghost")
+        collapse_btn.setFixedSize(24, 24)
+        collapse_btn.setToolTip("Collapse the AI Weather Desk (A)")
+        collapse_btn.setAccessibleName("Collapse AI Weather Desk")
+        collapse_btn.clicked.connect(self.collapseRequested.emit)
+        head.addWidget(collapse_btn)
         root.addLayout(head)
 
-        sub = QLabel("The guide explains; the data answers. Local and opt-in.")
-        sub.setObjectName("muted")
-        sub.setWordWrap(True)
-        root.addWidget(sub)
-
-        # One-click quick-action chips (always visible).
-        self.quick_buttons: dict[str, QPushButton] = {}
-        quick_grid = QGridLayout()
-        quick_grid.setContentsMargins(0, 0, 0, 0)
-        quick_grid.setHorizontalSpacing(6)
-        quick_grid.setVerticalSpacing(6)
-        for idx, (label, question) in enumerate(QUICK_ACTIONS):
-            btn = QPushButton(label)
-            btn.setProperty("role", "chip")
-            btn.setCursor(Qt.PointingHandCursor)
-            btn.setToolTip(question)
-            btn.setAccessibleName(label)
-            btn.clicked.connect(lambda _=False, q=question: self.submit_question(q))
-            quick_grid.addWidget(btn, idx // 2, idx % 2)
-            self.quick_buttons[label] = btn
-        root.addLayout(quick_grid)
+        self.model_pill = Pill("NO MODEL", "muted")
 
         # Model selector + connection indicator bar.
         self.model_bar = QFrame()
         self.model_bar.setObjectName("cardAlt")
         mb = QHBoxLayout(self.model_bar)
-        mb.setContentsMargins(9, 5, 9, 5)
+        mb.setContentsMargins(8, 4, 8, 4)
         mb.setSpacing(6)
-        self.connection_dot = QLabel("●")
-        self.connection_dot.setStyleSheet(f"color: {MUTED}; font-size: 11px;")
-        self.connection_dot.setToolTip("Model connection status")
-        mb.addWidget(self.connection_dot)
-        self.connection_label = QLabel("Model off · data answers")
-        self.connection_label.setObjectName("small")
-        self.connection_label.setMinimumWidth(0)
-        self.connection_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        mb.addWidget(self.connection_label, 1)
+        mb.addWidget(self.model_pill)
         self.quick_model_combo = QComboBox()
         self.quick_model_combo.setEditable(True)
         self.quick_model_combo.setInsertPolicy(QComboBox.NoInsert)
@@ -432,20 +468,64 @@ class AIPane(QFrame):
         self.busy_row.setVisible(False)
         root.addWidget(self.busy_row)
 
-        # Input row
-        input_row = QHBoxLayout()
+        # 2x2 quick-action chip grid above the composer.
+        self.quick_buttons: dict[str, QPushButton] = {}
+        self.quick_grid_widget = QWidget()
+        quick_grid = QGridLayout(self.quick_grid_widget)
+        quick_grid.setContentsMargins(0, 0, 0, 0)
+        quick_grid.setHorizontalSpacing(6)
+        quick_grid.setVerticalSpacing(6)
+        desk_buttons: list[QPushButton] = []
+        for idx, (label, question) in enumerate(DESK_QUICK_ACTIONS):
+            btn = QPushButton(label)
+            btn.setProperty("role", "chip")
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setToolTip(question)
+            btn.setAccessibleName(label)
+            btn.setMinimumWidth(0)
+            btn.clicked.connect(lambda _=False, q=question: self.submit_question(q))
+            quick_grid.addWidget(btn, idx // 2, idx % 2)
+            desk_buttons.append(btn)
+        # Canonical action keys (and legacy aliases used by earlier tests).
+        self.quick_buttons = {
+            "Morning Brief": desk_buttons[0],
+            "Generate Morning Brief": desk_buttons[0],
+            "Storm Threat Check": desk_buttons[1],
+            "Best Dry Window Today": desk_buttons[2],
+            "Run Dry-Window Presets": desk_buttons[2],
+            "Compare Saved Cities": desk_buttons[3],
+            "Radar Cross-Section": desk_buttons[3],
+        }
+        root.addWidget(self.quick_grid_widget)
+
+        # Recessed composer with bright teal Send / crimson Stop.
+        composer = QFrame()
+        composer.setObjectName("composerBar")
+        composer.setStyleSheet(
+            f"QFrame#composerBar {{ background: #0b131f; border: 1px solid {BORDER_HAIRLINE}; "
+            f"border-radius: 10px; }}"
+        )
+        input_row = QHBoxLayout(composer)
+        input_row.setContentsMargins(6, 5, 6, 5)
         input_row.setSpacing(6)
         self.input_edit = QLineEdit()
-        self.input_edit.setPlaceholderText("Ask about this forecast or the storm…")
+        self.input_edit.setPlaceholderText("Ask Mist AI about current weather or radar cell…")
         self.input_edit.setAccessibleName("Question for the MIST Weather Desk")
+        self.input_edit.setStyleSheet(
+            "QLineEdit { background: transparent; border: none; padding: 5px 4px; "
+            "font-size: 12px; color: #e6eff8; }"
+        )
         self.input_edit.returnPressed.connect(self._submit_current)
         input_row.addWidget(self.input_edit, 1)
-        self.send_btn = QPushButton("Ask")
+        self.send_btn = QPushButton("Send")
         self.send_btn.setProperty("role", "primary")
         self.send_btn.setAccessibleName("Send question")
-        self.send_btn.clicked.connect(self._submit_current)
+        self.send_btn.setFixedHeight(30)
+        self.send_btn.setMinimumWidth(64)
+        self.send_btn.setToolTip("Send the question to the AI Weather Desk")
+        self.send_btn.clicked.connect(self._on_send_clicked)
         input_row.addWidget(self.send_btn)
-        root.addLayout(input_row)
+        root.addWidget(composer)
 
         foot = QLabel(
             "Read-only: no shell, browsing, private files or alert changes. "
@@ -737,7 +817,7 @@ class AIPane(QFrame):
             color = AMBER
         else:
             color = MUTED
-        self.connection_dot.setStyleSheet(f"color: {color}; font-size: 11px;")
+        self.connection_dot.setStyleSheet(f"color: {color}; font-size: 10px;")
         self.connection_label.setText(text)
         self.connection_label.setToolTip(text)
 
@@ -784,17 +864,50 @@ class AIPane(QFrame):
         if enabled:
             self.model_pill.set_state(f"{prov} · {short or 'NO MODEL'}", "live")
             self.model_pill.setToolTip(f"Local model explanation on: {provider} / {model}")
-            self._set_connection(True, f"{prov} · {short or 'select a model'}")
+            self._set_connection(True, f"ONLINE · {short or 'SELECT MODEL'}")
         else:
             self.model_pill.set_state("NO MODEL · DATA ANSWERS", "muted")
             self.model_pill.setToolTip("Local model is off. Every answer is calculated deterministically with sources.")
-            self._set_connection(None, "Model off · deterministic answers")
+            self._set_connection(None, "OFFLINE · DETERMINISTIC DATA")
         if model and self.quick_model_combo.currentText().strip() != model:
             self.quick_model_combo.blockSignals(True)
             self.quick_model_combo.setEditText(model)
             self.quick_model_combo.blockSignals(False)
 
     # ---- asking -------------------------------------------------------
+    def _show_model_menu(self) -> None:
+        menu = QMenu(self)
+        models = [self.quick_model_combo.itemText(i) for i in range(self.quick_model_combo.count())]
+        models = [m for m in models if m.strip()]
+        if models:
+            for name in models[:12]:
+                action = menu.addAction(name)
+                action.triggered.connect(lambda _=False, n=name: self._choose_model_from_menu(n))
+        else:
+            action = menu.addAction("No local models loaded")
+            action.setEnabled(False)
+        menu.addSeparator()
+        settings_action = menu.addAction("Model settings…")
+        settings_action.triggered.connect(self._open_settings_from_bar)
+        self._model_menu = menu
+        try:
+            menu.popup(self.model_btn.mapToGlobal(QPoint(0, self.model_btn.height())))
+        except RuntimeError:
+            pass
+
+    def _choose_model_from_menu(self, name: str) -> None:
+        if not name:
+            return
+        self.quick_model_combo.setEditText(name)
+        self._on_quick_model_chosen()
+        self._refresh_config_labels()
+
+    def _on_send_clicked(self) -> None:
+        if self._busy:
+            self._on_cancel_clicked()
+            return
+        self._submit_current()
+
     def _submit_current(self) -> None:
         text = self.input_edit.text().strip()
         if not text:
@@ -823,22 +936,33 @@ class AIPane(QFrame):
         self._clear_stream_card()
         self._stream_note = "Stopped — deterministic data remains available."
         self.busy_label.setText("Stopped — showing deterministic answer/sources…")
+        self.send_btn.setText("Send")
+        role(self.send_btn, "primary")
         cancel = getattr(self.state, "cancel_ai", None)
         if callable(cancel):
             cancel()
 
     def _add_question(self, question: str) -> None:
+        wrapper = QFrame()
+        wrapper.setStyleSheet("background: transparent; border: none;")
+        outer = QHBoxLayout(wrapper)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addStretch(1)
         bubble = QFrame()
-        bubble.setObjectName("card")
-        bubble.setStyleSheet("QFrame#card { background: #122235; border: 1px solid #243a53; border-radius: 12px; }")
+        bubble.setObjectName("userBubble")
+        bubble.setStyleSheet(
+            f"QFrame#userBubble {{ background: #14263b; border: 1px solid {BORDER_HAIRLINE}; "
+            "border-radius: 12px; }"
+        )
         lay = QHBoxLayout(bubble)
-        lay.setContentsMargins(12, 9, 12, 9)
+        lay.setContentsMargins(12, 8, 12, 8)
         lbl = QLabel(question)
         lbl.setWordWrap(True)
         lbl.setTextFormat(Qt.PlainText)
-        lbl.setStyleSheet("font-size: 12px; font-weight: 600; color: #eaf2fa;")
+        lbl.setStyleSheet(f"font-size: 12px; font-weight: 600; color: {TEXT_PRIMARY};")
         lay.addWidget(lbl)
-        self._insert_content(bubble)
+        outer.addWidget(bubble)
+        self._insert_content(wrapper)
 
     def _insert_content(self, widget: QWidget) -> None:
         # Insert before the trailing stretch.
@@ -854,8 +978,10 @@ class AIPane(QFrame):
             widget.deleteLater()
         self._conversation_widgets.clear()
         self._answer_cards.clear()
+        self._dot_timer.stop()
         self._stream_card = None
         self._stream_label = None
+        self._stream_dots_label = None
         self._stream_text = ""
         self._stream_note = ""
         self._stream_closed = self._busy
@@ -868,9 +994,13 @@ class AIPane(QFrame):
     def _on_busy(self, busy: bool) -> None:
         self._busy = bool(busy)
         self.busy_row.setVisible(busy)
-        self.send_btn.setEnabled(not busy)
+        self.send_btn.setEnabled(True)
         if not busy:
             self._cancel_requested = False
+            self.send_btn.setText("Send")
+            role(self.send_btn, "primary")
+            self.send_btn.setToolTip("Send the question to the AI Weather Desk")
+            self._dot_timer.stop()
         if busy:
             self._cancel_requested = False
             self._stream_closed = False
@@ -878,6 +1008,9 @@ class AIPane(QFrame):
             self._clear_stream_card()
             self.empty.setVisible(False)
             self.cancel_btn.setText("Stop")
+            self.send_btn.setText("Stop")
+            role(self.send_btn, "danger")
+            self.send_btn.setToolTip("Stop the local model request")
 
     def _on_answer(self, answer) -> None:
         self._clear_stream_card()
@@ -900,13 +1033,27 @@ class AIPane(QFrame):
         if self._stream_card is not None:
             return
         card = QFrame()
-        card.setObjectName("cardAlt")
+        card.setObjectName("cardGlass")
+        card.setStyleSheet(
+            f"QFrame#cardGlass {{ background: #101a28; border: 1px solid {BORDER_HAIRLINE}; "
+            f"border-left: 2px solid {ACCENT}; border-radius: 10px; }}"
+        )
         lay = QVBoxLayout(card)
-        lay.setContentsMargins(13, 12, 13, 12)
+        lay.setContentsMargins(13, 11, 13, 12)
         lay.setSpacing(6)
-        cap = QLabel("AI WEATHER DESK · STREAMING")
+        cap_row = QHBoxLayout()
+        cap_row.setContentsMargins(0, 0, 0, 0)
+        cap_row.setSpacing(6)
+        cap = QLabel("MIST AI DESK · STREAMING")
         cap.setObjectName("sectionTitle")
-        lay.addWidget(cap)
+        cap_row.addWidget(cap)
+        cap_row.addStretch(1)
+        self._stream_dots_label = QLabel("●")
+        self._stream_dots_label.setStyleSheet(f"color: {ACCENT}; font-size: 10px;")
+        cap_row.addWidget(self._stream_dots_label)
+        lay.addLayout(cap_row)
+        self._dots_step = 0
+        self._dot_timer.start()
         self._stream_label = QLabel()
         self._stream_label.setWordWrap(True)
         self._stream_label.setTextFormat(Qt.RichText)
@@ -920,7 +1067,18 @@ class AIPane(QFrame):
         self._stream_text = ""
         self._insert_content(card)
 
+    def _animate_stream_dots(self) -> None:
+        if self._stream_dots_label is None:
+            self._dot_timer.stop()
+            return
+        self._dots_step = (self._dots_step + 1) % 3
+        try:
+            self._stream_dots_label.setText("●" * (self._dots_step + 1))
+        except RuntimeError:
+            self._dot_timer.stop()
+
     def _clear_stream_card(self) -> None:
+        self._dot_timer.stop()
         if self._stream_card is not None:
             try:
                 self._conversation_widgets.remove(self._stream_card)
@@ -930,6 +1088,7 @@ class AIPane(QFrame):
             self._stream_card.deleteLater()
         self._stream_card = None
         self._stream_label = None
+        self._stream_dots_label = None
         self._stream_text = ""
 
     def append_stream_chunk(self, chunk) -> None:

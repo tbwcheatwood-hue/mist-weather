@@ -11,7 +11,8 @@ from __future__ import annotations
 
 import math
 import os
-from datetime import datetime
+import time
+from datetime import datetime, timezone
 from typing import Callable, Iterable
 
 import numpy as np
@@ -26,6 +27,7 @@ from PySide6.QtGui import (
     QPainterPath,
     QPen,
     QPolygonF,
+    QRadialGradient,
 )
 from PySide6.QtWidgets import (
     QComboBox,
@@ -47,28 +49,44 @@ from ..contracts import (
     AlertFeed,
     AppMode,
     DerivedVolume,
+    LightningStrike,
     LiveRadarTileFrame,
     OfficialAlert,
+    SpcLocationRisk,
+    SpcOutlookPolygon,
+    StormCellTrack,
     VolumeSample,
 )
 from ..radar.colormap import dbz_to_rgb, legend_entries
 from ..radar.pack import sample_composite
 from ..util import format_utc
 from .theme import (
+    ACCENT,
+    ACCENT_HOVER,
+    ACCENT_WASH,
+    ACTIVE_BORDER,
     AMBER,
     AMBER_BG,
     AMBER_DIM,
     BLUE,
     BORDER,
+    BORDER_HAIRLINE,
+    CANVAS,
     DEEP_NAVY,
     DIM,
     GRAPHITE,
     INK_NAVY,
+    LIVE_RED,
     MUTED,
     PANEL,
     PANEL_ALT,
-    RED,
+    SEVERE_AMBER,
+    SPC_COLORS,
+    SPC_RISK_RANK,
     TEXT,
+    TEXT_MUTED,
+    TEXT_PRIMARY,
+    TEXT_SECONDARY,
     role,
     tone,
 )
@@ -126,6 +144,92 @@ def _fmt_coord(lat: float, lon: float) -> str:
     ns = "N" if lat >= 0 else "S"
     ew = "E" if lon >= 0 else "W"
     return f"{abs(lat):.4f}°{ns}, {abs(lon):.4f}°{ew}"
+
+
+def _env_truthy(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _compass8(deg: float) -> str:
+    names = ("N", "NE", "E", "SE", "S", "SW", "W", "NW")
+    try:
+        idx = int(round((float(deg) % 360.0) / 45.0)) % 8
+    except (TypeError, ValueError):
+        idx = 0
+    return names[idx]
+
+
+def _strike_age_seconds(strike: LightningStrike, now: datetime | None = None) -> float:
+    age = getattr(strike, "age_seconds", 0.0) or 0.0
+    if age > 0:
+        return float(age)
+    stamp = getattr(strike, "timestamp_utc", None)
+    if stamp is not None:
+        try:
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=timezone.utc)
+            ref = now or datetime.now(timezone.utc)
+            return max(0.0, (ref - stamp).total_seconds())
+        except Exception:
+            return 0.0
+    return 0.0
+
+
+def _cell_stroke_hex(peak_dbz: float) -> str:
+    try:
+        peak = float(peak_dbz)
+    except (TypeError, ValueError):
+        peak = 0.0
+    if peak >= 65:
+        return "#e879f9"
+    if peak >= 60:
+        return "#ef4444"
+    if peak >= 55:
+        return "#fb923c"
+    if peak >= 50:
+        return "#f59e0b"
+    if peak >= 45:
+        return "#facc15"
+    return "#2dd4bf"
+
+
+def _rings_to_path(rings: Iterable[Iterable[tuple[float, float]]], project: Callable[[float, float], QPointF]) -> QPainterPath:
+    """Build a screen-space path from (lat, lon) rings."""
+    path = QPainterPath()
+    path.setFillRule(Qt.OddEvenFill)
+    for ring in rings or []:
+        pts = list(ring or [])
+        if len(pts) < 3:
+            continue
+        try:
+            first = pts[0]
+            path.moveTo(project(float(first[0]), float(first[1])))
+            for lat, lon in pts[1:]:
+                path.lineTo(project(float(lat), float(lon)))
+            path.closeSubpath()
+        except (TypeError, ValueError, IndexError):
+            continue
+    return path
+
+
+def _spc_risk_tone(rank: int) -> str:
+    if rank >= 5:
+        return "red"
+    if rank >= 3:
+        return "amber"
+    if rank >= 1:
+        return "live"
+    return "muted"
+
+
+def _dbz_qcolor(dbz: float, accessible: bool = False) -> QColor:
+    try:
+        rgb = np.asarray(dbz_to_rgb(float(dbz), accessible=accessible), dtype=float).reshape(-1)[:3]
+        if rgb.size >= 3:
+            return QColor(int(rgb[0]), int(rgb[1]), int(rgb[2]))
+    except Exception:
+        pass
+    return QColor("#38bdf8")
 
 
 def _geometry_points(geometry: dict | None) -> list[tuple[float, float]]:
@@ -280,11 +384,40 @@ class _LiveFramesRunnable(QRunnable):
                 pass
 
 
+class _SpcSignals(QObject):
+    done = Signal(int, str, list)
+
+
+class _SpcRunnable(QRunnable):
+    """Background loader for one keyless SPC outlook layer."""
+
+    def __init__(self, day: int, product: str, *, cache=None, offline: bool = False):
+        super().__init__()
+        self.day = int(day)
+        self.product = str(product or "cat")
+        self.cache = cache
+        self.offline = bool(offline)
+        self.signals = _SpcSignals()
+
+    def run(self) -> None:
+        from ..providers.spc import SpcProvider
+
+        try:
+            polygons = SpcProvider(cache=self.cache, offline=self.offline).fetch_layer(self.day, self.product)
+        except Exception:
+            polygons = []
+        try:
+            self.signals.done.emit(self.day, self.product, list(polygons or []))
+        except RuntimeError:
+            pass
+
+
 class RadarMapView(QWidget):
     """Pan/zoom 2D map with live tiles, replay reflectivity, comparison and picking."""
 
     sampleChanged = Signal(object)   # VolumeSample | None
     liveLocationPicked = Signal(float, float, object)   # lat, lon, alert | None
+    cellSelected = Signal(object)   # StormCellTrack | None
     liveTilesUpdated = Signal()
 
     def __init__(self, state, parent=None):
@@ -328,6 +461,21 @@ class RadarMapView(QWidget):
         self.show_range_rings = True
         self.current_alert: OfficialAlert | None = None
         self.last_live_pick: tuple[float, float, OfficialAlert | None] | None = None
+        # Tactical overlays: SPC outlook polygons, tracked storm cells, lightning.
+        self.show_spc = False
+        self.show_cells = True
+        self.show_lightning = True
+        self.spc_day = 1
+        self.spc_product = "cat"
+        self.spc_polygons: list[SpcOutlookPolygon] = []
+        self.spc_risk: SpcLocationRisk | None = None
+        self.storm_cells: list[StormCellTrack] = []
+        self.lightning_strikes: list[LightningStrike] = []
+        self.selected_cell: StormCellTrack | None = None
+        self._cell_hit_rects: list[tuple[QRectF, StormCellTrack]] = []
+        self._cell_anchors: list[tuple[QPointF, StormCellTrack]] = []
+        self._alert_card_rect: QRectF | None = None
+        self._cursor_latlon: tuple[float, float] | None = None
         self._tile_images: dict[tuple, QImage] = {}
         self._tile_jobs: set[tuple] = set()
         self._tile_workers: dict[str, _TileFetchWorker] = {}
@@ -411,6 +559,50 @@ class RadarMapView(QWidget):
         if hasattr(self, name):
             setattr(self, name, bool(visible))
             self.update()
+
+    # ---- tactical overlay data ---------------------------------------
+    def set_spc_polygons(self, polygons: list[SpcOutlookPolygon] | None) -> None:
+        self.spc_polygons = list(polygons or [])
+        self.update()
+
+    def set_spc_risk(self, risk: SpcLocationRisk | None) -> None:
+        self.spc_risk = risk
+        self.update()
+
+    def set_spc_selection(self, day: int, product: str) -> None:
+        self.spc_day = int(day)
+        self.spc_product = str(product or "cat")
+        self.update()
+
+    def set_storm_cells(self, cells: list[StormCellTrack] | None) -> None:
+        self.storm_cells = list(cells or [])
+        if self.selected_cell is not None and self.selected_cell not in self.storm_cells:
+            self.selected_cell = None
+        self.update()
+
+    def set_lightning_strikes(self, strikes: list[LightningStrike] | None) -> None:
+        self.lightning_strikes = list(strikes or [])
+        self.update()
+
+    def select_cell(self, cell: StormCellTrack | None) -> None:
+        self.selected_cell = cell
+        self.update()
+
+    def cell_at_screen(self, x: float, y: float) -> StormCellTrack | None:
+        """Return the tracked cell whose card or marker contains screen x/y."""
+        pt = QPointF(float(x), float(y))
+        for rect, cell in reversed(self._cell_hit_rects):
+            if rect.adjusted(-5, -5, 5, 5).contains(pt):
+                return cell
+        for anchor, cell in self._cell_anchors:
+            if (anchor.x() - pt.x()) ** 2 + (anchor.y() - pt.y()) ** 2 <= 20.0 ** 2:
+                return cell
+        return None
+
+    def alert_card_at_screen(self, x: float, y: float) -> bool:
+        """True when the floating alert inspection card covers screen x/y."""
+        rect = self._alert_card_rect
+        return bool(rect is not None and rect.contains(QPointF(float(x), float(y))))
 
     def _show_title_text(self) -> bool:
         title = os.environ.get("MIST_MAP_TILE_HOST", "")
@@ -749,6 +941,15 @@ class RadarMapView(QWidget):
 
     def mouseMoveEvent(self, event) -> None:
         pos = event.position()
+        if self.layer_mode in {"live", "live_radar"} and self._press_pos is None:
+            self._cursor_latlon = self.screen_to_latlon(pos.x(), pos.y())
+            hover_cell = self.cell_at_screen(pos.x(), pos.y()) if self.layer_mode == "live_radar" else None
+            if self.layer_mode == "live_radar":
+                if hover_cell is not None:
+                    self.setCursor(Qt.PointingHandCursor)
+                elif not self._split_drag:
+                    self.setCursor(Qt.OpenHandCursor)
+                self.update()
         if self.layer_mode == "replay" and self.compare and not self.is_blank() and self._press_pos is None:
             near = abs(pos.x() - self.split_fraction * self.width()) <= 9.0
             self.setCursor(Qt.SizeHorCursor if near else Qt.OpenHandCursor)
@@ -780,20 +981,28 @@ class RadarMapView(QWidget):
             if not self._dragged:
                 if self.layer_mode == "live_radar":
                     lat, lon = self.screen_to_latlon(pos.x(), pos.y())
-                    alert = None
-                    feed = self.state.alerts
-                    if self.show_alerts and feed is not None:
-                        try:
-                            from ..radar.live_tiles import find_alert_at
+                    cell = self.cell_at_screen(pos.x(), pos.y())
+                    if cell is not None:
+                        self.selected_cell = cell
+                        self.cellSelected.emit(cell)
+                        self.update()
+                    elif self.alert_card_at_screen(pos.x(), pos.y()):
+                        pass
+                    else:
+                        alert = None
+                        feed = self.state.alerts
+                        if self.show_alerts and feed is not None:
+                            try:
+                                from ..radar.live_tiles import find_alert_at
 
-                            alert = find_alert_at(feed, lat, lon)
-                        except Exception:
-                            alert = None
-                    self.selected = (float(lat), float(lon))
-                    self.current_alert = alert
-                    self.last_live_pick = (float(lat), float(lon), alert)
-                    self.liveLocationPicked.emit(float(lat), float(lon), alert)
-                    self.update()
+                                alert = find_alert_at(feed, lat, lon)
+                            except Exception:
+                                alert = None
+                        self.selected = (float(lat), float(lon))
+                        self.current_alert = alert
+                        self.last_live_pick = (float(lat), float(lon), alert)
+                        self.liveLocationPicked.emit(float(lat), float(lon), alert)
+                        self.update()
                 else:
                     sample = self.sample_at_screen(pos.x(), pos.y())
                     if sample is None and self.layer_mode == "replay":
@@ -1215,6 +1424,9 @@ class RadarMapView(QWidget):
                         p.setFont(f)
                         p.drawText(QPointF(c.x() + 4, c.y() - radius - 3), f"{ring_km} km")
 
+        # NOAA SPC convective outlook polygons sit below official alerts.
+        self._draw_spc_polygons(p)
+
         # Official NWS alert polygons, colour-coded by severity.
         feed = self.state.alerts
         if self.show_alerts and feed is not None:
@@ -1231,6 +1443,10 @@ class RadarMapView(QWidget):
                 pen = QPen(color, 2.6 if alert is self.current_alert else 1.7)
                 p.setPen(pen)
                 p.drawPath(path)
+
+        # Tracked storm cell cones/vectors and live lightning strikes.
+        self._draw_storm_cells(p)
+        self._draw_lightning(p)
 
         # Saved locations and nearest radar sites.
         if self.show_locations:
@@ -1292,10 +1508,373 @@ class RadarMapView(QWidget):
         if self.selected is not None:
             self._draw_selected(p)
 
+        # Floating glass HUD: SPC legend, cell/alert inspection, crosshair readout.
+        self._draw_spc_legend(p)
+        self._draw_cell_inspection(p)
+        self._draw_alert_inspection(p)
+        self._draw_crosshair_readout(p)
+
         # Explicit status when no frames or the feed is unavailable.
         if self.show_reflectivity and not self.live_frames:
             msg = self.live_error or self.live_status or "Live radar frames are not loaded."
             self._draw_live_warning(p, f"LIVE RADAR UNAVAILABLE — {msg}")
+
+    # ---- painting: tactical overlays ---------------------------------
+    def _draw_arrow_head(self, p: QPainter, start: QPointF, end: QPointF, color: QColor, size: float = 7.0) -> None:
+        dx, dy = end.x() - start.x(), end.y() - start.y()
+        length = math.hypot(dx, dy)
+        if length < 1e-3:
+            return
+        ux, uy = dx / length, dy / length
+        px, py = -uy, ux
+        tip = end
+        left = QPointF(end.x() - ux * size + px * size * 0.45, end.y() - uy * size + py * size * 0.45)
+        right = QPointF(end.x() - ux * size - px * size * 0.45, end.y() - uy * size - py * size * 0.45)
+        p.save()
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(color.red(), color.green(), color.blue(), 235))
+        p.drawPolygon(QPolygonF([tip, left, right]))
+        p.restore()
+
+    def _draw_spc_polygons(self, p: QPainter) -> None:
+        if not self.show_spc or not self.spc_polygons:
+            return
+        op = max(0.0, min(1.0, self.opacity))
+        p.save()
+        for poly in self.spc_polygons:
+            path = _rings_to_path(poly.rings, self.latlon_to_screen)
+            if path.isEmpty():
+                continue
+            stroke = QColor(poly.stroke_hex or poly.fill_hex or ACCENT)
+            fill = QColor(poly.fill_hex or poly.stroke_hex or ACCENT)
+            fill.setAlpha(int(30 + 32 * op))
+            stroke.setAlpha(int(170 + 70 * op))
+            p.setBrush(fill)
+            p.setPen(QPen(stroke, 1.9))
+            p.drawPath(path)
+        p.restore()
+
+    def _draw_spc_legend(self, p: QPainter) -> None:
+        if not self.show_spc or not self.spc_polygons:
+            return
+        seen: dict[str, str] = {}
+        for poly in self.spc_polygons:
+            if poly.label and poly.label not in seen:
+                seen[poly.label] = SPC_COLORS.get(poly.label, poly.stroke_hex or ACCENT)
+        if not seen:
+            return
+        ordered = sorted(seen.items(), key=lambda kv: SPC_RISK_RANK.get(kv[0], 0), reverse=True)
+        title = f"SPC DAY {int(self.spc_day)} · {str(self.spc_product).upper()}"
+        f_title = QFont("DejaVu Sans", 7)
+        f_title.setBold(True)
+        f_title.setLetterSpacing(QFont.AbsoluteSpacing, 0.6)
+        f_item = QFont("DejaVu Sans Mono", 7)
+        item_w = 0.0
+        p.setFont(f_item)
+        fm = p.fontMetrics()
+        for label, _col in ordered:
+            item_w = max(item_w, fm.horizontalAdvance(label) + 18.0)
+        p.setFont(f_title)
+        title_w = p.fontMetrics().horizontalAdvance(title) + 8.0
+        box_w = max(118.0, title_w, item_w + 18.0)
+        box_h = 24.0 + len(ordered) * 15.0
+        x, y = 15.0, 52.0
+        rect = QRectF(x, y, box_w, box_h)
+        p.setPen(QPen(QColor(ACTIVE_BORDER), 1.0))
+        p.setBrush(QColor(9, 17, 28, 212))
+        p.drawRoundedRect(rect, 8, 8)
+        p.setFont(f_title)
+        p.setPen(QColor(TEXT_SECONDARY))
+        p.drawText(QRectF(x + 9, y + 4, box_w - 18, 14), Qt.AlignLeft | Qt.AlignVCenter, title)
+        row_y = y + 21.0
+        for label, color in ordered:
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(color))
+            p.drawEllipse(QPointF(x + 14, row_y + 7), 3.6, 3.6)
+            p.setFont(f_item)
+            p.setPen(QColor(TEXT_PRIMARY))
+            p.drawText(QRectF(x + 23, row_y, box_w - 28, 14), Qt.AlignLeft | Qt.AlignVCenter, label)
+            row_y += 15.0
+
+    def _draw_storm_cells(self, p: QPainter) -> None:
+        self._cell_hit_rects = []
+        self._cell_anchors = []
+        if not self.show_cells or not self.storm_cells:
+            return
+        w, h = self.width(), self.height()
+        op = max(0.15, min(1.0, self.opacity))
+        p.save()
+        for cell in self.storm_cells:
+            try:
+                lat = float(cell.centroid_lat)
+                lon = float(cell.centroid_lon)
+            except (TypeError, ValueError, AttributeError):
+                continue
+            q = self.latlon_to_screen(lat, lon)
+            if q.x() < -280 or q.x() > w + 280 or q.y() < -170 or q.y() > h + 170:
+                continue
+            stroke = QColor(_cell_stroke_hex(cell.peak_dbz))
+            # Translucent swept forecast cone.
+            cone_path = _rings_to_path([cell.cone_polygon] if cell.cone_polygon else [], self.latlon_to_screen)
+            if not cone_path.isEmpty():
+                fill = QColor(stroke)
+                fill.setAlpha(int(24 + 20 * op))
+                pen = QPen(QColor(45, 212, 191, 150), 1.3, Qt.DashLine)
+                p.setBrush(fill)
+                p.setPen(pen)
+                p.drawPath(cone_path)
+            # Track line and 15/30/45/60-minute markers.
+            pts: list[tuple[float, float, float]] = []
+            for point in (cell.track_points or []):
+                try:
+                    pts.append((float(point[2]), float(point[0]), float(point[1])))
+                except (TypeError, ValueError, IndexError):
+                    continue
+            pts.sort(key=lambda item: item[0])
+            track = QPainterPath()
+            track.moveTo(q)
+            screen_pts: list[tuple[float, QPointF]] = []
+            for mins, tlat, tlon in pts:
+                tp = self.latlon_to_screen(tlat, tlon)
+                track.lineTo(tp)
+                screen_pts.append((mins, tp))
+            if screen_pts:
+                track_pen = QPen(QColor(stroke.red(), stroke.green(), stroke.blue(), 225), 1.8)
+                p.setBrush(Qt.NoBrush)
+                p.setPen(track_pen)
+                p.drawPath(track)
+                last = screen_pts[-1][1]
+                prev = screen_pts[-2][1] if len(screen_pts) > 1 else q
+                self._draw_arrow_head(p, prev, last, stroke, 8.0)
+                for mins, tp in screen_pts:
+                    p.setPen(QPen(QColor(6, 13, 22, 230), 2.0))
+                    p.setBrush(QColor(stroke))
+                    p.drawEllipse(tp, 2.8, 2.8)
+                    if self.show_labels:
+                        p.setFont(QFont("DejaVu Sans", 6))
+                        p.setPen(QColor(TEXT_MUTED))
+                        p.drawText(QRectF(tp.x() - 15, tp.y() + 4, 30, 11), Qt.AlignHCenter, f"{int(round(mins))}m")
+            # Glow + centroid marker.
+            glow = QRadialGradient(q, 16.0)
+            inner = QColor(stroke)
+            inner.setAlpha(125)
+            outer = QColor(stroke)
+            outer.setAlpha(0)
+            glow.setColorAt(0.0, inner)
+            glow.setColorAt(1.0, outer)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QBrush(glow))
+            p.drawEllipse(q, 16.0, 16.0)
+            p.setBrush(QColor(stroke))
+            p.setPen(QPen(QColor("#07101a"), 2.0))
+            p.drawEllipse(q, 5.2, 5.2)
+            self._cell_anchors.append((q, cell))
+            # Clickable floating cell card.
+            line1 = (f"{cell.cell_id or 'CELL'} · {float(cell.peak_dbz):.0f} dBZ · "
+                     f"{_compass8(cell.heading_deg)} {float(cell.speed_mph):.0f} mph")
+            line2 = f"ET {float(cell.echo_top_km):.1f} km"
+            if cell.eta_minutes is not None:
+                line2 += f" · ETA {float(cell.eta_minutes):.0f}m"
+            if cell.closest_approach_nm is not None:
+                line2 += f" · {float(cell.closest_approach_nm):.0f} nm"
+            f1 = QFont("DejaVu Sans Mono", 7)
+            f1.setBold(True)
+            p.setFont(f1)
+            w1 = p.fontMetrics().horizontalAdvance(line1)
+            f2 = QFont("DejaVu Sans Mono", 6)
+            p.setFont(f2)
+            w2 = p.fontMetrics().horizontalAdvance(line2)
+            bw = max(w1, w2) + 18.0
+            bh = 32.0
+            bx = min(max(8.0, q.x() + 14.0), max(8.0, w - bw - 8.0))
+            by = min(max(8.0, q.y() - bh - 10.0), max(8.0, h - bh - 8.0))
+            rect = QRectF(bx, by, bw, bh)
+            selected = self.selected_cell is cell
+            border = QColor(ACCENT) if selected else QColor(stroke.red(), stroke.green(), stroke.blue(), 170)
+            p.setPen(QPen(border, 2.0 if selected else 1.0))
+            p.setBrush(QColor(9, 17, 28, 228))
+            p.drawRoundedRect(rect, 7, 7)
+            p.setFont(f1)
+            p.setPen(QColor(TEXT_PRIMARY))
+            p.drawText(rect.adjusted(9, 3, -8, -16), Qt.AlignLeft | Qt.AlignVCenter, line1)
+            p.setFont(f2)
+            p.setPen(QColor(TEXT_SECONDARY))
+            p.drawText(rect.adjusted(9, 16, -8, -3), Qt.AlignLeft | Qt.AlignVCenter, line2)
+            self._cell_hit_rects.append((rect, cell))
+        p.restore()
+
+    def _draw_cell_inspection(self, p: QPainter) -> None:
+        cell = self.selected_cell
+        if cell is None:
+            return
+        w, h = self.width(), self.height()
+        box_w = min(262.0, max(210.0, w - 36.0))
+        box_h = 136.0
+        x = max(10.0, w - box_w - 14.0)
+        y = 54.0 if (self.current_alert is None or not self.show_alerts) else min(h - box_h - 10.0, 202.0)
+        rect = QRectF(x, y, box_w, box_h)
+        stroke = QColor(_cell_stroke_hex(cell.peak_dbz))
+        p.setPen(QPen(stroke, 1.2))
+        p.setBrush(QColor(9, 17, 28, 232))
+        p.drawRoundedRect(rect, 9, 9)
+        f_cap = QFont("DejaVu Sans", 7)
+        f_cap.setBold(True)
+        f_cap.setLetterSpacing(QFont.AbsoluteSpacing, 0.8)
+        p.setFont(f_cap)
+        p.setPen(QColor(ACCENT))
+        p.drawText(QRectF(x + 11, y + 7, box_w - 22, 13), Qt.AlignLeft | Qt.AlignVCenter, "TRACKED STORM CELL")
+        f_title = QFont("DejaVu Sans", 11)
+        f_title.setBold(True)
+        p.setFont(f_title)
+        p.setPen(QColor(TEXT_PRIMARY))
+        p.drawText(QRectF(x + 11, y + 22, box_w - 22, 20), Qt.AlignLeft | Qt.AlignVCenter,
+                   f"{cell.cell_id or 'CELL'} · {float(cell.peak_dbz):.0f} dBZ")
+        eta = "—" if cell.eta_minutes is None else f"{float(cell.eta_minutes):.0f} min"
+        approach = "—" if cell.closest_approach_nm is None else f"{float(cell.closest_approach_nm):.1f} nm"
+        lines = [
+            f"Echo top: {float(cell.echo_top_km):.1f} km MSL",
+            f"Motion: {_compass8(cell.heading_deg)} ({float(cell.heading_deg) % 360:.0f}°) at {float(cell.speed_mph):.0f} mph",
+            f"ETA to location: {eta} · Closest approach: {approach}",
+            f"Centroid: {_fmt_coord(float(cell.centroid_lat), float(cell.centroid_lon))}",
+            "Cone is automated guidance, not an official warning.",
+        ]
+        f_body = QFont("DejaVu Sans", 8)
+        p.setFont(f_body)
+        p.setPen(QColor(TEXT_SECONDARY))
+        p.drawText(QRectF(x + 11, y + 45, box_w - 22, box_h - 52), Qt.AlignLeft | Qt.AlignTop | Qt.TextWordWrap,
+                   "\n".join(lines))
+
+    def _draw_lightning(self, p: QPainter) -> None:
+        if not self.show_lightning or not self.lightning_strikes:
+            return
+        w, h = self.width(), self.height()
+        p.save()
+        for strike in self.lightning_strikes[:500]:
+            try:
+                lat = float(strike.lat)
+                lon = float(strike.lon)
+            except (TypeError, ValueError, AttributeError):
+                continue
+            age = _strike_age_seconds(strike)
+            if age > 900.0:
+                continue
+            q = self.latlon_to_screen(lat, lon)
+            if q.x() < -20 or q.x() > w + 20 or q.y() < -20 or q.y() > h + 20:
+                continue
+            if age < 120.0:
+                color = QColor("#e0f2fe")
+                glow_color = QColor("#38bdf8")
+            elif age < 300.0:
+                color = QColor(SEVERE_AMBER)
+                glow_color = QColor(SEVERE_AMBER)
+            else:
+                color = QColor(TEXT_MUTED)
+                glow_color = QColor("#647992")
+            glow = QRadialGradient(q, 12.0)
+            c0 = QColor(glow_color)
+            c0.setAlpha(140 if age < 120.0 else (90 if age < 300.0 else 45))
+            c1 = QColor(glow_color)
+            c1.setAlpha(0)
+            glow.setColorAt(0.0, c0)
+            glow.setColorAt(1.0, c1)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QBrush(glow))
+            p.drawEllipse(q, 12.0, 12.0)
+            if age < 120.0:
+                frac = max(0.0, min(1.0, age / 120.0))
+                if frac < 0.75:
+                    ring = QColor("#38bdf8")
+                    ring.setAlpha(int(190 * (1.0 - frac / 0.75)))
+                    p.setBrush(Qt.NoBrush)
+                    p.setPen(QPen(ring, 1.4))
+                    p.drawEllipse(q, 5.0 + 15.0 * frac, 5.0 + 15.0 * frac)
+            bolt = QPainterPath()
+            bolt.moveTo(q.x() + 0.5, q.y() - 9.0)
+            bolt.lineTo(q.x() - 3.0, q.y() - 2.0)
+            bolt.lineTo(q.x() + 1.0, q.y() - 1.0)
+            bolt.lineTo(q.x() - 2.5, q.y() + 5.0)
+            bolt.lineTo(q.x() + 3.0, q.y() + 5.0)
+            bolt.lineTo(q.x() - 0.5, q.y() + 11.0)
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(color, 2.2 if age < 120.0 else 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            p.drawPath(bolt)
+        p.restore()
+
+    def _draw_alert_inspection(self, p: QPainter) -> None:
+        alert = self.current_alert
+        if alert is None or not self.show_alerts or self.layer_mode != "live_radar":
+            self._alert_card_rect = None
+            return
+        w, h = self.width(), self.height()
+        box_w = min(274.0, max(210.0, w - 36.0))
+        box_h = 142.0
+        x = max(10.0, w - box_w - 14.0)
+        y = 54.0
+        rect = QRectF(x, y, box_w, box_h)
+        self._alert_card_rect = rect
+        p.setPen(QPen(QColor(SEVERE_AMBER), 1.2))
+        p.setBrush(QColor(9, 17, 28, 236))
+        p.drawRoundedRect(rect, 9, 9)
+        cap = QFont("DejaVu Sans", 7)
+        cap.setBold(True)
+        cap.setLetterSpacing(QFont.AbsoluteSpacing, 0.8)
+        p.setFont(cap)
+        p.setPen(QColor(SEVERE_AMBER))
+        p.drawText(QRectF(x + 11, y + 7, box_w - 22, 13), Qt.AlignLeft | Qt.AlignVCenter, "OFFICIAL NWS ALERT")
+        title_f = QFont("DejaVu Sans", 11)
+        title_f.setBold(True)
+        p.setFont(title_f)
+        p.setPen(QColor(TEXT_PRIMARY))
+        p.drawText(QRectF(x + 11, y + 22, box_w - 22, 20), Qt.AlignLeft | Qt.AlignVCenter, alert.event or "Alert")
+        meta_f = QFont("DejaVu Sans", 8)
+        p.setFont(meta_f)
+        p.setPen(QColor(TEXT_SECONDARY))
+        expiry = format_utc(alert.expires or alert.ends, "%a %b %d, %H:%M UTC")
+        meta = f"{alert.sender_name or 'issuing authority'} · Expires {expiry}"
+        p.drawText(QRectF(x + 11, y + 43, box_w - 22, 14), Qt.AlignLeft | Qt.AlignVCenter, meta)
+        detail = (alert.headline or alert.instruction or alert.description or "Follow official guidance.").strip()
+        if len(detail) > 210:
+            detail = detail[:207].rstrip() + "…"
+        p.setPen(QColor("#d5e1ef"))
+        p.drawText(QRectF(x + 11, y + 60, box_w - 22, box_h - 82), Qt.AlignLeft | Qt.AlignTop | Qt.TextWordWrap, detail)
+        p.setFont(QFont("DejaVu Sans", 7))
+        p.setPen(QColor(TEXT_MUTED))
+        p.drawText(QRectF(x + 11, y + box_h - 19, box_w - 22, 12), Qt.AlignLeft | Qt.AlignVCenter,
+                   "Click the map elsewhere to dismiss")
+
+    def _draw_crosshair_readout(self, p: QPainter) -> None:
+        if self.layer_mode not in {"live", "live_radar"}:
+            return
+        if self._cursor_latlon is not None:
+            lat, lon = self._cursor_latlon
+        else:
+            lat, lon = self._center_lat_lon()
+        place = getattr(self.state, "place", None)
+        where = ""
+        if place is not None:
+            try:
+                plabel = getattr(place, "label", "location")
+                try:
+                    from ..radar.live_tiles import bearing_deg, haversine_km
+
+                    dist = haversine_km(float(place.lat), float(place.lon), lat, lon)
+                    bearing = bearing_deg(float(place.lat), float(place.lon), lat, lon)
+                except Exception:
+                    dist, bearing = 0.0, 0.0
+                where = f" · {dist:.1f} km @ {bearing:03.0f}° from {plabel}"
+            except Exception:
+                where = ""
+        text = f"{_fmt_coord(lat, lon)}{where}"
+        w, h = self.width(), self.height()
+        f = QFont("DejaVu Sans Mono", 7)
+        p.setFont(f)
+        tw = min(w - 28.0, p.fontMetrics().horizontalAdvance(text) + 18.0)
+        rect = QRectF(14.0, h - 54.0, max(120.0, tw), 20.0)
+        p.setPen(QPen(QColor(BORDER_HAIRLINE), 1.0))
+        p.setBrush(QColor(9, 17, 28, 212))
+        p.drawRoundedRect(rect, 6, 6)
+        p.setPen(QColor(TEXT_SECONDARY))
+        p.drawText(rect.adjusted(8, 0, -8, 0), Qt.AlignLeft | Qt.AlignVCenter, text)
 
     def _draw_chrome(self, p: QPainter) -> None:
         w, h = self.width(), self.height()
@@ -1419,9 +1998,15 @@ class RadarMapView(QWidget):
                 # Missing or unavailable slot: blank out every radar pixel, marker and split.
                 self._draw_missing(p, ref)
         else:
+            self._draw_spc_polygons(p)
             self._draw_alerts(p)
+            self._draw_storm_cells(p)
+            self._draw_lightning(p)
             lat, lon, label = self._place()
             self._draw_pin(p, lat, lon, label)
+            self._draw_spc_legend(p)
+            self._draw_cell_inspection(p)
+            self._draw_crosshair_readout(p)
             feed = self.state.alerts
             msg = ""
             if feed is None:
@@ -1499,6 +2084,57 @@ class DbzLegend(QWidget):
                    "Reflectivity, not rainfall rate")
         p.drawText(QRectF(0, top + height + 20, self.width(), 14), Qt.AlignLeft | Qt.AlignVCenter,
                    "≥ 70 is the top colour band")
+        p.end()
+
+
+class DbzColorBar(QWidget):
+    """Full-width 10-75 dBZ reflectivity gradient colorbar with text ticks."""
+
+    def __init__(self, state, parent=None):
+        super().__init__(parent)
+        self.state = state
+        self.setFixedHeight(34)
+        self.setMinimumWidth(240)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setAccessibleName("Reflectivity colorbar from 10 to 75 dBZ")
+        self.setToolTip("Reflectivity in dBZ — the instrument's returned power, not a rainfall rate.")
+        if hasattr(state, "settingsChanged"):
+            state.settingsChanged.connect(self.update)
+
+    def value_range(self) -> tuple[int, int]:
+        return (10, 75)
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        w, h = self.width(), self.height()
+        left, right, top = 8.0, w - 8.0, 3.0
+        bar_h = 10.0
+        width = max(10.0, right - left)
+        accessible = bool(getattr(self.state, "accessible_palette", False))
+        p.setPen(Qt.NoPen)
+        steps = 66
+        for i in range(steps):
+            dbz = 10.0 + 65.0 * i / (steps - 1)
+            color = _dbz_qcolor(dbz, accessible)
+            x0 = left + width * i / steps
+            x1 = left + width * (i + 1) / steps + 0.5
+            p.fillRect(QRectF(x0, top, max(1.0, x1 - x0), bar_h), color)
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor(BORDER_HAIRLINE), 1.0))
+        p.drawRoundedRect(QRectF(left, top, width, bar_h), 3, 3)
+        f = QFont("DejaVu Sans Mono", 7)
+        p.setFont(f)
+        fm = p.fontMetrics()
+        for tick in (10, 20, 30, 40, 50, 60, 75):
+            x = left + width * ((tick - 10.0) / 65.0)
+            p.setPen(QPen(QColor(BORDER_HAIRLINE), 1.0))
+            p.drawLine(QPointF(x, top + bar_h), QPointF(x, top + bar_h + 3.0))
+            label = f"{tick} dBZ"
+            tw = fm.horizontalAdvance(label)
+            tx = min(max(left, x - tw / 2.0), right - tw)
+            p.setPen(QColor(TEXT_MUTED))
+            p.drawText(QRectF(tx, top + bar_h + 4.0, tw + 2.0, 11.0), Qt.AlignLeft | Qt.AlignVCenter, label)
         p.end()
 
 
@@ -1645,6 +2281,37 @@ class InspectorPanel(QFrame):
         self.source_label.setText(f"Source: {feed.url or 'api.weather.gov/alerts/active'}")
 
 
+    def set_storm_cell(self, cell: StormCellTrack, place_label: str = "") -> None:
+        """Inspector content for a selected tracked storm cell."""
+        peak = float(getattr(cell, "peak_dbz", 0.0) or 0.0)
+        tone_name = "red" if peak >= 55 else ("amber" if peak >= 45 else "teal")
+        self.quality_pill.set_state("TRACKED CELL", tone_name)
+        self.title_label.setText(f"{cell.cell_id or 'Cell'} · tracked storm cell")
+        self.value_label.setText(f"{peak:.0f} dBZ")
+        self.value_label.setStyleSheet("font-size: 26px; font-weight: 700; color: #f3f7fb;")
+        eta = "—" if cell.eta_minutes is None else f"{float(cell.eta_minutes):.0f} min"
+        approach = "—" if cell.closest_approach_nm is None else f"{float(cell.closest_approach_nm):.1f} nm"
+        where = f" relative to {place_label}" if place_label else ""
+        self.meta_label.setText(
+            f"{_fmt_coord(float(cell.centroid_lat), float(cell.centroid_lon))}\n"
+            f"Echo top {float(cell.echo_top_km):.1f} km MSL · Motion {_compass8(cell.heading_deg)} "
+            f"({float(cell.heading_deg) % 360:.0f}°) at {float(cell.speed_mph):.0f} mph\n"
+            f"ETA {eta}{where} · Closest approach {approach}"
+        )
+        lines: list[str] = []
+        for point in (cell.track_points or []):
+            try:
+                mins, tlat, tlon = float(point[2]), float(point[0]), float(point[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            lines.append(f"+{mins:.0f} min · {_fmt_coord(tlat, tlon)}")
+        body = "Forecast track:\n" + ("\n".join(lines) if lines else "No forecast track points available.")
+        self.body_label.setText(body)
+        self.source_label.setText(
+            "Source: MIST automated storm-cell tracker (reflectivity cores ≥ 45 dBZ). "
+            "Track cones are guidance, not official warnings."
+        )
+
     def set_live_pick(self, place_label: str, lat: float, lon: float, dist_km: float, bearing_deg: float,
                       alert: OfficialAlert | None, feed: AlertFeed | None) -> None:
         """Inspector content for a live radar map click or alert-popup selection."""
@@ -1726,6 +2393,11 @@ class RadarRoomWorkspace(QWidget):
         self._live_runnable: _LiveFramesRunnable | None = None
         self._closed = False
         self._current_place_id = getattr(getattr(state, "place", None), "id", None)
+        self._speed = 1
+        self._spc_request = 0
+        self._spc_loading = False
+        self._spc_runnable: _SpcRunnable | None = None
+        self._spc_status: dict = {}
         self._live_timer = QTimer(self)
         self._live_timer.setInterval(750)
         self._live_timer.timeout.connect(self._advance_live)
@@ -1761,8 +2433,12 @@ class RadarRoomWorkspace(QWidget):
         head.addWidget(self.location_combo)
         self.observed_pill = Pill("OBSERVED", "blue")
         self.mode_pill = Pill("HISTORICAL REPLAY", "amber")
+        self.spc_risk_pill = Pill("SPC", "muted")
+        self.spc_risk_pill.setVisible(False)
+        self.spc_risk_pill.setToolTip("Active NOAA SPC convective outlook risk for the selected location (from parsed SPC polygons).")
         head.addWidget(self.observed_pill, 0, Qt.AlignVCenter)
         head.addWidget(self.mode_pill, 0, Qt.AlignVCenter)
+        head.addWidget(self.spc_risk_pill, 0, Qt.AlignVCenter)
         root.addLayout(head)
 
         # ---- map + side panel ----------------------------------------
@@ -1851,6 +2527,42 @@ class RadarRoomWorkspace(QWidget):
             btn.setAccessibleName(tip)
             btn.toggled.connect(self._apply_layer_toggles)
             lc.addWidget(btn)
+        self.toggle_spc = QPushButton("SPC Outlook")
+        self.toggle_cells = QPushButton("Storm Cells & Cones")
+        self.toggle_lightning = QPushButton("Lightning")
+        for btn, checked, tip in (
+            (self.toggle_spc, False, "Show or hide official NOAA SPC convective outlook polygons (live radar map)."),
+            (self.toggle_cells, True, "Show or hide tracked storm-cell centroids, motion vectors and forecast cones (live radar map)."),
+            (self.toggle_lightning, True, "Show or hide recent lightning strikes, age-coded by recency (live radar map)."),
+        ):
+            btn.setCheckable(True)
+            btn.setChecked(checked)
+            btn.setProperty("role", "toggle")
+            btn.setMinimumHeight(30)
+            btn.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+            btn.setToolTip(tip)
+            btn.setAccessibleName(tip)
+            btn.toggled.connect(self._apply_layer_toggles)
+            lc.addWidget(btn)
+        spc_row = QHBoxLayout()
+        spc_row.setSpacing(5)
+        self.spc_day_combo = QComboBox()
+        for day in (1, 2, 3):
+            self.spc_day_combo.addItem(f"Day {day}", day)
+        self.spc_day_combo.setToolTip("SPC convective outlook day (Day 1, Day 2 or Day 3 categorical).")
+        self.spc_day_combo.setAccessibleName("SPC outlook day")
+        self.spc_day_combo.setMinimumHeight(26)
+        self.spc_day_combo.currentIndexChanged.connect(self._on_spc_selection_changed)
+        spc_row.addWidget(self.spc_day_combo, 1)
+        self.spc_product_combo = QComboBox()
+        for label, product in (("Cat", "cat"), ("Torn", "torn"), ("Hail", "hail"), ("Wind", "wind")):
+            self.spc_product_combo.addItem(label, product)
+        self.spc_product_combo.setToolTip("SPC outlook product: categorical risk, or Day 1 torn/hail/wind probabilities.")
+        self.spc_product_combo.setAccessibleName("SPC outlook product")
+        self.spc_product_combo.setMinimumHeight(26)
+        self.spc_product_combo.currentIndexChanged.connect(self._on_spc_selection_changed)
+        spc_row.addWidget(self.spc_product_combo, 1)
+        lc.addLayout(spc_row)
         lc.addWidget(HLine())
         legend_title = QLabel("REFLECTIVITY")
         legend_title.setObjectName("sectionTitle")
@@ -1858,6 +2570,22 @@ class RadarRoomWorkspace(QWidget):
         self.legend = DbzLegend(state)
         lc.addWidget(self.legend)
         side.addWidget(layer_card, 0)
+
+        # Tracked storm-cell list card (hidden until cells are available).
+        self.cell_card = QFrame()
+        self.cell_card.setObjectName("card")
+        cell_lay = QVBoxLayout(self.cell_card)
+        cell_lay.setContentsMargins(11, 10, 11, 11)
+        cell_lay.setSpacing(6)
+        cell_title = QLabel("TRACKED CELLS")
+        cell_title.setObjectName("sectionTitle")
+        cell_lay.addWidget(cell_title)
+        self.cell_list_layout = QVBoxLayout()
+        self.cell_list_layout.setContentsMargins(0, 0, 0, 0)
+        self.cell_list_layout.setSpacing(4)
+        cell_lay.addLayout(self.cell_list_layout)
+        self.cell_card.setVisible(False)
+        side.addWidget(self.cell_card, 0)
 
         self.inspector = InspectorPanel()
         side.addWidget(self.inspector, 0)
@@ -1881,6 +2609,8 @@ class RadarRoomWorkspace(QWidget):
         cl = QVBoxLayout(controls)
         cl.setContentsMargins(12, 9, 12, 10)
         cl.setSpacing(8)
+        self.colorbar = DbzColorBar(state)
+        cl.addWidget(self.colorbar)
         row1 = QHBoxLayout()
         row1.setSpacing(7)
         self.btn_prev = QPushButton("‹ Prev")
@@ -1902,6 +2632,18 @@ class RadarRoomWorkspace(QWidget):
         self.btn_next.clicked.connect(lambda: self._on_transport("next"))
         self.btn_play.clicked.connect(lambda: self._on_transport("play"))
         self.btn_latest.clicked.connect(lambda: self._on_transport("latest"))
+        self.speed_buttons: dict[int, QPushButton] = {}
+        for label, factor in (("1x", 1), ("2x", 2), ("5x", 5)):
+            sp = QPushButton(label)
+            sp.setProperty("role", "seg")
+            sp.setCheckable(True)
+            sp.setChecked(factor == 1)
+            sp.setProperty("active", factor == 1)
+            sp.setFixedHeight(24)
+            sp.setToolTip("Playback speed multiplier for the radar loop")
+            sp.clicked.connect(lambda _=False, f=factor: self._set_speed(f))
+            row1.addWidget(sp)
+            self.speed_buttons[factor] = sp
         row1.addSpacing(6)
         self.frame_label = QLabel("")
         self.frame_label.setStyleSheet(f"color: {AMBER}; font-size: 12px; font-weight: 700;")
@@ -2010,10 +2752,20 @@ class RadarRoomWorkspace(QWidget):
                 except Exception:
                     pass
 
+        self.map_view.cellSelected.connect(self._on_cell_selected)
+        for sig_name in ("stormCellsChanged", "lightningChanged", "spcChanged"):
+            sig = getattr(state, sig_name, None)
+            if sig is not None and hasattr(sig, "connect"):
+                try:
+                    sig.connect(self._on_state_tactical_changed)
+                except Exception:
+                    pass
+
         populate_location_combo(self.location_combo, self.state)
         self._populate_compare_combo()
         self._on_cursor_changed()
         self._on_playing_changed(bool(getattr(state, "playing", False)))
+        self._load_state_tactical()
         # Live app mode starts on live radar tiles; replay/sample/offline keeps the archive.
         if self._is_live_app():
             self.set_layer("live_radar")
@@ -2026,6 +2778,193 @@ class RadarRoomWorkspace(QWidget):
             self._enable_layer_toggles("replay")
 
     # ---- public helpers used by the shell and tests ------------------
+    def set_spc_polygons(self, polygons: list[SpcOutlookPolygon] | None) -> None:
+        """Feed parsed NOAA SPC outlook polygons into the map overlay."""
+        self.map_view.set_spc_polygons(polygons)
+        self.map_view.update()
+
+    def set_spc_risk(self, risk: SpcLocationRisk | None) -> None:
+        """Show the active SPC outlook risk for the selected location in the header."""
+        self.map_view.set_spc_risk(risk)
+        if risk is None or not getattr(risk, "day1_label", None):
+            self.spc_risk_pill.setVisible(False)
+            return
+        label = str(risk.day1_label)
+        rank = int(getattr(risk, "day1_rank", 0) or SPC_RISK_RANK.get(label, 0))
+        prob = " · ".join(getattr(risk, "active_prob_tags", None) or [])
+        text = f"SPC DAY 1 · {label}" + (f" · {prob}" if prob else "")
+        self.spc_risk_pill.set_state(text, _spc_risk_tone(rank))
+        self.spc_risk_pill.setToolTip(
+            f"Active NOAA SPC Day 1 risk at this location: {label}" + (f" ({prob})" if prob else "")
+        )
+        self.spc_risk_pill.setVisible(True)
+
+    def set_spc_selection(self, day: int, product: str) -> None:
+        """Select the SPC outlook day and product without triggering a fetch."""
+        day = int(day)
+        product = str(product or "cat")
+        self.spc_day_combo.blockSignals(True)
+        self.spc_product_combo.blockSignals(True)
+        d_idx = self.spc_day_combo.findData(day)
+        if d_idx >= 0:
+            self.spc_day_combo.setCurrentIndex(d_idx)
+        p_idx = self.spc_product_combo.findData(product)
+        if p_idx >= 0:
+            self.spc_product_combo.setCurrentIndex(p_idx)
+        self.spc_day_combo.blockSignals(False)
+        self.spc_product_combo.blockSignals(False)
+        self.map_view.set_spc_selection(day, product)
+
+    def set_storm_cells(self, cells: list[StormCellTrack] | None) -> None:
+        """Feed tracked storm cells (cones, motion vectors, cards) into the map."""
+        cells = list(cells or [])
+        self.map_view.set_storm_cells(cells)
+        self._rebuild_cell_list(cells)
+
+    def set_lightning_strikes(self, strikes: list[LightningStrike] | None, *, replay: bool = False) -> None:
+        """Feed recent lightning strikes into the map overlay."""
+        self.map_view.set_lightning_strikes(strikes)
+
+    def _load_state_tactical(self) -> None:
+        state = self.state
+        cells = getattr(state, "storm_cells", None)
+        if cells is not None:
+            self.set_storm_cells(list(cells or []))
+        strikes = getattr(state, "lightning_strikes", None)
+        if strikes is not None:
+            self.set_lightning_strikes(list(strikes or []))
+        risk = getattr(state, "spc_risk", None)
+        if risk is not None:
+            self.set_spc_risk(risk)
+        polys = getattr(state, "spc_polygons", None)
+        if polys is not None:
+            self.set_spc_polygons(list(polys or []))
+
+    def _on_state_tactical_changed(self, *_args) -> None:
+        if self._closed:
+            return
+        self._load_state_tactical()
+
+    def _rebuild_cell_list(self, cells: list[StormCellTrack]) -> None:
+        while self.cell_list_layout.count():
+            item = self.cell_list_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.setParent(None)
+                widget.deleteLater()
+        if not cells:
+            self.cell_card.setVisible(False)
+            return
+        for cell in cells[:6]:
+            eta = f" · ETA {float(cell.eta_minutes):.0f}m" if cell.eta_minutes is not None else ""
+            text = f"{cell.cell_id or 'CELL'} · {float(cell.peak_dbz):.0f} dBZ{eta}"
+            btn = QPushButton(text)
+            btn.setProperty("role", "row")
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setToolTip(
+                f"{cell.cell_id} · echo top {float(cell.echo_top_km):.1f} km · "
+                f"{_compass8(cell.heading_deg)} {float(cell.speed_mph):.0f} mph · click to inspect"
+            )
+            btn.clicked.connect(lambda _=False, c=cell: self._on_cell_selected(c))
+            self.cell_list_layout.addWidget(btn)
+        self.cell_card.setVisible(True)
+
+    def _on_cell_selected(self, cell) -> None:
+        if cell is None:
+            return
+        self.map_view.select_cell(cell)
+        place = getattr(self.state, "place", None)
+        label = getattr(place, "label", "") if place is not None else ""
+        self.inspector.set_storm_cell(cell, label)
+
+    # ---- SPC outlook fetching --------------------------------------
+    def _sync_spc_selectors(self) -> None:
+        live = self.layer_mode == "live_radar"
+        for widget in (self.spc_day_combo, self.spc_product_combo, self.toggle_spc,
+                       self.toggle_cells, self.toggle_lightning):
+            widget.setEnabled(live)
+        if not live:
+            self.toggle_spc.setToolTip(
+                "Official SPC outlook polygons are available on the live radar layer; "
+                "the archived replay has a fixed KTLX region."
+            )
+        else:
+            self.toggle_spc.setToolTip("Show or hide official NOAA SPC convective outlook polygons (live radar map).")
+
+    def _on_spc_selection_changed(self, *_args) -> None:
+        day = self.spc_day_combo.currentData()
+        product = self.spc_product_combo.currentData()
+        if day is None or product is None:
+            return
+        self.map_view.set_spc_selection(int(day), str(product))
+        if self.toggle_spc.isChecked() and self.layer_mode == "live_radar":
+            self.map_view.set_spc_polygons([])
+            self.refresh_spc()
+
+    def refresh_spc(self) -> None:
+        """Load the selected SPC outlook layer in a background worker."""
+        if self._closed or self._spc_loading:
+            return
+        if _env_truthy("MIST_DISABLE_SPC"):
+            return
+        day = self.spc_day_combo.currentData()
+        product = self.spc_product_combo.currentData()
+        if day is None or product is None:
+            return
+        day, product = int(day), str(product)
+        self._spc_request += 1
+        request = self._spc_request
+        self._spc_loading = True
+        offline = bool(getattr(self.state, "offline", False))
+        cache = getattr(self.state, "cache", None)
+        runnable = _SpcRunnable(day, product, cache=cache, offline=offline)
+        self._spc_runnable = runnable
+
+        def done(rday: int, rproduct: str, polygons: list, req: int = request) -> None:
+            try:
+                self._on_spc_loaded(req, rday, rproduct, polygons)
+            except RuntimeError:
+                pass
+
+        runnable.signals.done.connect(done)
+        QThreadPool.globalInstance().start(runnable)
+
+    def _on_spc_loaded(self, request: int, day: int, product: str, polygons: list) -> None:
+        if self._closed or request != self._spc_request:
+            return
+        self._spc_loading = False
+        self._spc_runnable = None
+        cur_day = self.spc_day_combo.currentData()
+        cur_product = self.spc_product_combo.currentData()
+        if cur_day is None or cur_product is None:
+            return
+        if int(cur_day) != int(day) or str(cur_product) != str(product):
+            return
+        parsed = [poly for poly in (polygons or []) if isinstance(poly, SpcOutlookPolygon)]
+        self._spc_status = {"state": "ok" if parsed else "empty", "day": day, "product": product,
+                            "count": len(parsed)}
+        self.set_spc_polygons(parsed)
+
+    def _set_speed(self, factor: int) -> None:
+        self._speed = max(1, int(factor))
+        for mult, btn in self.speed_buttons.items():
+            btn.setChecked(mult == self._speed)
+            _set_active(btn, mult == self._speed)
+        self._apply_play_timer_speed()
+
+    def _apply_play_timer_speed(self) -> None:
+        timer = getattr(self.state, "_play_timer", None)
+        base = int(getattr(self.state, "PLAY_INTERVAL_MS", 700) or 700)
+        if timer is not None:
+            try:
+                timer.setInterval(max(80, int(base / max(1, self._speed))))
+            except Exception:
+                pass
+        try:
+            self._live_timer.setInterval(max(120, int(750 / max(1, self._speed))))
+        except Exception:
+            pass
+
     def _refresh_location_combo(self) -> None:
         if getattr(self, "_closed", False):
             return
@@ -2086,6 +3025,8 @@ class RadarRoomWorkspace(QWidget):
         self._stop_live_playback()
         self.live_controls.setVisible(mode == "live_radar")
         self._enable_layer_toggles(mode)
+        if mode == "live_radar" and self.toggle_spc.isChecked() and not self.map_view.spc_polygons:
+            self.refresh_spc()
         if mode == "replay":
             self.observed_pill.set_state("OBSERVED", "blue")
             self.mode_pill.set_state("HISTORICAL REPLAY", "amber")
@@ -2144,17 +3085,31 @@ class RadarRoomWorkspace(QWidget):
         self.map_view.show_locations = bool(self.toggle_locations.isChecked()) if in_live else False
         self.map_view.show_radar_sites = bool(self.toggle_radar_sites.isChecked()) if in_live else False
         self.map_view.show_labels = bool(self.toggle_labels.isChecked()) if in_live else True
+        self.map_view.show_spc = bool(self.toggle_spc.isChecked()) if in_live else False
+        self.map_view.show_cells = bool(self.toggle_cells.isChecked()) if in_live else False
+        self.map_view.show_lightning = bool(self.toggle_lightning.isChecked()) if in_live else False
+        self._sync_spc_selectors()
 
     def _apply_layer_toggles(self, *_args) -> None:
+        self._sync_spc_selectors()
         if self.layer_mode != "live_radar":
+            self.map_view.show_spc = False
+            self.map_view.show_cells = False
+            self.map_view.show_lightning = False
+            self.map_view.update()
             return
         self.map_view.show_reflectivity = bool(self.toggle_reflectivity.isChecked())
         self.map_view.show_alerts = bool(self.toggle_alerts.isChecked())
         self.map_view.show_locations = bool(self.toggle_locations.isChecked())
         self.map_view.show_radar_sites = bool(self.toggle_radar_sites.isChecked())
         self.map_view.show_labels = bool(self.toggle_labels.isChecked())
+        self.map_view.show_spc = bool(self.toggle_spc.isChecked())
+        self.map_view.show_cells = bool(self.toggle_cells.isChecked())
+        self.map_view.show_lightning = bool(self.toggle_lightning.isChecked())
         if not self.map_view.show_reflectivity:
             self.map_view._tile_images = {k: v for k, v in self.map_view._tile_images.items() if k[0] == "base"}
+        if self.map_view.show_spc and not self.map_view.spc_polygons and not self._spc_loading:
+            self.refresh_spc()
         self.map_view.update()
 
     # ---- live radar layer --------------------------------------------
@@ -2265,6 +3220,7 @@ class RadarRoomWorkspace(QWidget):
             self.state.step_cursor(1, include_missing=True)
         elif action == "play":
             self.state.toggle_play()
+            self._apply_play_timer_speed()
         elif action == "latest":
             self._jump_latest()
 
@@ -2495,6 +3451,8 @@ class RadarRoomWorkspace(QWidget):
         self.map_view.update()
 
     def _on_playing_changed(self, playing: bool) -> None:
+        if playing:
+            self._apply_play_timer_speed()
         if self.layer_mode == "live_radar":
             self.btn_play.setText("Pause" if self._live_playing else "Play")
             self.btn_play.setEnabled(bool(self._live_frames))
@@ -2584,6 +3542,9 @@ class RadarRoomWorkspace(QWidget):
         self._closed = True
         self._live_loading = False
         self._live_runnable = None
+        self._spc_request += 1
+        self._spc_loading = False
+        self._spc_runnable = None
         self._stop_live_playback()
         try:
             self._live_timer.stop()
@@ -2599,6 +3560,7 @@ class RadarRoomWorkspace(QWidget):
 
 
 __all__ = [
+    "DbzColorBar",
     "DbzLegend",
     "InspectorPanel",
     "RadarMapView",

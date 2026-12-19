@@ -613,6 +613,67 @@ class AppConfig:
         )
 
 
+# ---------------------------------------------------------------------------
+# Phase 0 frozen contracts for the atmospheric/tactical upgrade (v0.2.0).
+# Shared by Storm Lab, Radar Room, Today, providers and AI tools. All fields
+# have defaults so older tests and callers remain backward compatible.
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class LightningStrike:
+    """One recent lightning strike inside the active radar range."""
+
+    strike_id: str = ""
+    lat: float = 0.0
+    lon: float = 0.0
+    timestamp_utc: datetime | None = None
+    age_seconds: float = 0.0
+    is_replay: bool = False
+
+
+@dataclass
+class StormCellTrack:
+    """One tracked convective cell with motion vector and forecast cone."""
+
+    cell_id: str = ""
+    centroid_lat: float = 0.0
+    centroid_lon: float = 0.0
+    peak_dbz: float = 0.0
+    echo_top_km: float = 0.0
+    speed_mph: float = 0.0
+    heading_deg: float = 0.0
+    track_points: list[tuple[float, float, float]] = field(default_factory=list)
+    cone_polygon: list[tuple[float, float]] = field(default_factory=list)
+    eta_minutes: float | None = None
+    closest_approach_nm: float | None = None
+
+
+@dataclass
+class SpcOutlookPolygon:
+    """One official NOAA SPC convective outlook risk polygon."""
+
+    day: int = 1
+    product: str = "cat"          # cat | torn | hail | wind
+    label: str = ""               # TSTM, MRGL, SLGT, ENH, MDT, HIGH or probability %
+    risk_rank: int = 0
+    stroke_hex: str = "#6ee7b7"
+    fill_hex: str = "#6ee7b7"
+    rings: list[list[tuple[float, float]]] = field(default_factory=list)
+    valid_utc: str = ""
+    expire_utc: str = ""
+
+
+@dataclass
+class SpcLocationRisk:
+    """SPC outlook risk summary for the active user location."""
+
+    day1_label: str | None = None
+    day1_rank: int = 0
+    day2_label: str | None = None
+    active_prob_tags: list[str] = field(default_factory=list)
+
+
 # Frozen AppState surface for the live upgrade (implemented in state.py):
 #   attributes: config, app_mode, saved_locations, radar_sites, supplemental,
 #               live_radar_frames, live_radar_status, live_volume, live_volume_status

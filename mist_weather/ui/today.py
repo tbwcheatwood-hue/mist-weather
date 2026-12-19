@@ -60,6 +60,8 @@ from .widgets import (
     SunProgressBar,
     WindBarChartWidget,
     parse_wind_direction,
+    populate_location_combo,
+    select_state_location,
 )
 
 ROW_FONT_FAMILY = "DejaVu Sans Mono"
@@ -482,52 +484,11 @@ class TodayWorkspace(QWidget):
     # ---- header -------------------------------------------------------
     def _place_entries(self) -> list:
         """Union of saved locations (if state exposes them) and built-in places."""
-        entries = []
-        seen: set[str] = set()
-        saved = list(getattr(self.state, "saved_locations", []) or [])
-        for loc in saved:
-            lid = getattr(loc, "id", "")
-            if lid and lid not in seen:
-                entries.append(loc)
-                seen.add(lid)
-        for place in list(getattr(self.state, "places", []) or []):
-            pid = getattr(place, "id", "")
-            if pid and pid not in seen:
-                entries.append(place)
-                seen.add(pid)
-        current = getattr(self.state, "place", None)
-        if current is not None and getattr(current, "id", "") not in seen:
-            entries.append(current)
-        return entries
+        from .widgets import location_entries
+        return location_entries(self.state)
 
     def _populate_places(self) -> None:
-        combo = self.place_combo
-        combo.blockSignals(True)
-        combo.clear()
-        wanted_index = -1
-        current_place = getattr(self.state, "place", None)
-        current_id = getattr(current_place, "id", "")
-        for i, place in enumerate(self._place_entries()):
-            is_sample = bool(getattr(place, "sample", False) or getattr(place, "kind", "") == "sample"
-                             or getattr(place, "is_sample", False))
-            name = getattr(place, "name", "") or getattr(place, "label", "")
-            if is_sample:
-                text = f"Sample: {name} (fixture data)"
-                tip = "Fictional sample city. Fixture data only (replay/demo); not live weather and not an official alert check."
-            else:
-                text = getattr(place, "label", None) or name
-                tip = f"{text} — live forecast, station observation, official alerts and nearest NEXRAD sites"
-            pid = getattr(place, "id", "")
-            combo.addItem(text, pid)
-            combo.setItemData(i, tip, Qt.ToolTipRole)
-            if pid == current_id:
-                wanted_index = i
-        if wanted_index < 0 and current_place is not None:
-            combo.addItem(getattr(current_place, "label", current_id), current_id)
-            wanted_index = combo.count() - 1
-        if wanted_index >= 0:
-            combo.setCurrentIndex(wanted_index)
-        combo.blockSignals(False)
+        populate_location_combo(self.place_combo, self.state)
 
     def _find_place(self, place_id: str):
         for place in self._place_entries():
@@ -555,28 +516,9 @@ class TodayWorkspace(QWidget):
         if index < 0:
             return
         place_id = self.place_combo.itemData(index)
-        place = self._find_place(place_id)
-        if place is None or place_id == getattr(getattr(self.state, "place", None), "id", None):
+        if not place_id or place_id == getattr(getattr(self.state, "place", None), "id", None):
             return
-        is_sample = bool(getattr(place, "sample", False) or getattr(place, "kind", "") == "sample"
-                         or getattr(place, "is_sample", False))
-        to_place = getattr(place, "to_place", None)
-        if is_sample:
-            self._load_sample_place(place)
-            return
-        saved_ids = {getattr(x, "id", "") for x in getattr(self.state, "saved_locations", []) or []}
-        switch = getattr(self.state, "switch_location", None)
-        # switch_location only knows saved locations; built-in places must still load.
-        if callable(switch) and place_id in saved_ids:
-            try:
-                switch(place_id)
-                return
-            except Exception:
-                pass
-        base_place = to_place() if callable(to_place) else place
-        load = getattr(self.state, "load_place", None)
-        if callable(load):
-            load(base_place)
+        select_state_location(self.state, place_id)
 
     def _on_refresh(self) -> None:
         if not self.state.weather_loading:

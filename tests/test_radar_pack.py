@@ -321,11 +321,12 @@ def test_live_tile_fetch_cache_and_basemap_fallback(tmp_path):
     # Second call served from disk even when the network is down.
     assert fetch_radar_tile_bytes(frame, 3, 4, 5, session=_S(fail=True), cache=cache) == b"radar-bytes"
 
-    # Basemap tries CartoDB Dark Matter first and falls back to OSM.
-    base_session = _MapSession([("basemaps.cartocdn.com", _Resp(500)), ("tile.openstreetmap.org", _Resp(200, b"osm-bytes"))])
+    # Basemap tries keyless Esri World Dark Gray first and falls back to OSM.
+    base_session = _MapSession([("arcgisonline.com", _Resp(500)), ("tile.openstreetmap.org", _Resp(200, b"osm-bytes"))])
     assert fetch_basemap_tile_bytes(1, 2, 3, session=base_session, cache=cache) == b"osm-bytes"
-    assert any("dark_all" in u for u in base_session.urls)
+    assert any("World_Dark_Gray_Base" in u for u in base_session.urls)
     assert any("openstreetmap" in u for u in base_session.urls)
+    assert not any("cartocdn" in u for u in base_session.urls)
     # Failed requests return b"" explicitly.
     assert fetch_basemap_tile_bytes(2, 2, 3, session=_S(fail=True), cache=_CacheStub(tmp_path / "empty")) == b""
 

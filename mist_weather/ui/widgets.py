@@ -8,8 +8,9 @@ from pathlib import Path
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import QFrame, QLabel, QSizePolicy, QWidget
+from PySide6.QtWidgets import QComboBox, QFrame, QLabel, QSizePolicy, QWidget
 
+from ..contracts import AppMode
 from ..util import get_zone, to_local, to_utc, utcnow
 
 from .theme import AMBER, AMBER_DIM, BORDER, DIM, GRAPHITE, INK_NAVY, MUTED, PANEL_ALT, RED, TEXT, tone
@@ -685,3 +686,110 @@ class WindBarChartWidget(QWidget):
         p.setPen(QColor(AMBER))
         p.drawText(QRectF(left + 60, 0, 110, 12), Qt.AlignLeft | Qt.AlignVCenter, "▮ Gust")
         p.end()
+
+
+# ---------------------------------------------------------------------------
+# Shared location selector helpers
+# ---------------------------------------------------------------------------
+def _is_sample_location(loc) -> bool:
+    return bool(
+        getattr(loc, "sample", False)
+        or getattr(loc, "is_sample", False)
+        or getattr(loc, "kind", "") == "sample"
+    )
+
+
+def location_entries(state) -> list:
+    """Saved locations, built-in places and the active place, in one order."""
+    entries: list = []
+    seen: set[str] = set()
+    for loc in list(getattr(state, "saved_locations", []) or []):
+        lid = getattr(loc, "id", "")
+        if lid and lid not in seen:
+            entries.append(loc)
+            seen.add(lid)
+    for place in list(getattr(state, "places", []) or []):
+        pid = getattr(place, "id", "")
+        if pid and pid not in seen:
+            entries.append(place)
+            seen.add(pid)
+    current = getattr(state, "place", None)
+    if current is not None and getattr(current, "id", "") not in seen:
+        entries.append(current)
+    return entries
+
+
+def location_display(loc) -> tuple[str, str]:
+    """Return the combo label and tooltip for a place or saved location."""
+    name = getattr(loc, "name", "") or getattr(loc, "label", "") or "Location"
+    if _is_sample_location(loc):
+        text = f"Sample: {name} (fixture data)"
+        tip = "Fictional sample city. Fixture data only (replay/demo); not live weather and not an official alert check."
+        return text, tip
+    text = getattr(loc, "label", None) or name
+    tip = f"{text} — live forecast, station observation, official alerts and nearest NEXRAD sites"
+    return str(text), tip
+
+
+def populate_location_combo(combo: QComboBox, state) -> None:
+    """Fill a location switcher from state without emitting change signals."""
+    if combo is None:
+        return
+    combo.blockSignals(True)
+    try:
+        combo.clear()
+        current = getattr(state, "place", None)
+        current_id = getattr(current, "id", "")
+        wanted = -1
+        for i, loc in enumerate(location_entries(state)):
+            lid = getattr(loc, "id", "")
+            text, tip = location_display(loc)
+            combo.addItem(text, lid)
+            combo.setItemData(i, tip, Qt.ToolTipRole)
+            if lid == current_id:
+                wanted = i
+        if wanted < 0 and current is not None:
+            text, tip = location_display(current)
+            combo.addItem(text, current_id)
+            combo.setItemData(combo.count() - 1, tip, Qt.ToolTipRole)
+            wanted = combo.count() - 1
+        if wanted >= 0:
+            combo.setCurrentIndex(wanted)
+    finally:
+        combo.blockSignals(False)
+
+
+def select_state_location(state, place_id: str) -> None:
+    """Switch the shared active location from any workspace or header combo."""
+    if not place_id or place_id == getattr(getattr(state, "place", None), "id", None):
+        return
+    place = next((loc for loc in location_entries(state)
+                  if getattr(loc, "id", "") == place_id), None)
+    if place is None:
+        return
+    to_place = getattr(place, "to_place", None)
+    base_place = to_place() if callable(to_place) else place
+    if _is_sample_location(place):
+        set_mode = getattr(state, "set_app_mode", None)
+        if callable(set_mode):
+            try:
+                set_mode(AppMode.REPLAY)
+            except Exception:
+                pass
+        # set_app_mode(REPLAY) loads the sample itself; avoid a duplicate fetch.
+        if getattr(getattr(state, "place", None), "id", None) != getattr(base_place, "id", None):
+            load = getattr(state, "load_place", None)
+            if callable(load):
+                load(base_place)
+        return
+    saved_ids = {getattr(x, "id", "") for x in getattr(state, "saved_locations", []) or []}
+    switch = getattr(state, "switch_location", None)
+    if callable(switch) and place_id in saved_ids:
+        try:
+            switch(place_id)
+            return
+        except Exception:
+            pass
+    load = getattr(state, "load_place", None)
+    if callable(load):
+        load(base_place)

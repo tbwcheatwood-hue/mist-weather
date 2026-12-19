@@ -72,7 +72,7 @@ from .theme import (
     role,
     tone,
 )
-from .widgets import HLine, Pill
+from .widgets import HLine, Pill, populate_location_combo, select_state_location
 
 # Moore / south Oklahoma City area. Coordinates are approximate town centres,
 # used only for the MIST-drawn vector basemap.
@@ -1725,6 +1725,7 @@ class RadarRoomWorkspace(QWidget):
         self._live_worker_code = ""
         self._live_runnable: _LiveFramesRunnable | None = None
         self._closed = False
+        self._current_place_id = getattr(getattr(state, "place", None), "id", None)
         self._live_timer = QTimer(self)
         self._live_timer.setInterval(750)
         self._live_timer.timeout.connect(self._advance_live)
@@ -1748,6 +1749,16 @@ class RadarRoomWorkspace(QWidget):
         titles.addWidget(subtitle)
         head.addLayout(titles)
         head.addStretch(1)
+        loc_label = QLabel("LOCATION")
+        loc_label.setObjectName("small")
+        head.addWidget(loc_label)
+        self.location_combo = QComboBox()
+        self.location_combo.setObjectName("radarLocationSwitcher")
+        self.location_combo.setMinimumWidth(190)
+        self.location_combo.setAccessibleName("Choose location for Radar Room")
+        self.location_combo.setToolTip("Switch the active location. Today, Radar Room and Storm Lab stay in sync.")
+        self.location_combo.currentIndexChanged.connect(self._on_location_combo_changed)
+        head.addWidget(self.location_combo)
         self.observed_pill = Pill("OBSERVED", "blue")
         self.mode_pill = Pill("HISTORICAL REPLAY", "amber")
         head.addWidget(self.observed_pill, 0, Qt.AlignVCenter)
@@ -1777,10 +1788,14 @@ class RadarRoomWorkspace(QWidget):
         map_lay.addWidget(attr_row)
         body.addWidget(map_card, 1)
 
-        side = QVBoxLayout()
+        side_content = QWidget()
+        side_content.setObjectName("radarSideContent")
+        side = QVBoxLayout(side_content)
+        side.setContentsMargins(0, 0, 6, 0)
         side.setSpacing(10)
         layer_card = QFrame()
         layer_card.setObjectName("card")
+        layer_card.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         lc = QVBoxLayout(layer_card)
         lc.setContentsMargins(11, 10, 11, 11)
         lc.setSpacing(7)
@@ -1805,6 +1820,9 @@ class RadarRoomWorkspace(QWidget):
         self.btn_layer_live_radar.setToolTip("Keyless live animated radar composites from RainViewer (past 2 h + nowcast), with IEM composite fallback.")
         self.btn_layer_live_radar.setAccessibleName("Live radar tiles, observed and forecast")
         self.btn_layer_live_radar.clicked.connect(lambda: self.set_layer("live_radar"))
+        for b in (self.btn_layer_replay, self.btn_layer_live_radar, self.btn_layer_live):
+            b.setMinimumHeight(30)
+            b.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         lc.addWidget(self.btn_layer_replay)
         lc.addWidget(self.btn_layer_live_radar)
         lc.addWidget(self.btn_layer_live)
@@ -1827,6 +1845,8 @@ class RadarRoomWorkspace(QWidget):
             btn.setCheckable(True)
             btn.setChecked(True)
             btn.setProperty("role", "toggle")
+            btn.setMinimumHeight(30)
+            btn.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
             btn.setToolTip(tip)
             btn.setAccessibleName(tip)
             btn.toggled.connect(self._apply_layer_toggles)
@@ -1837,22 +1857,22 @@ class RadarRoomWorkspace(QWidget):
         lc.addWidget(legend_title)
         self.legend = DbzLegend(state)
         lc.addWidget(self.legend)
-        side.addWidget(layer_card)
+        side.addWidget(layer_card, 0)
 
         self.inspector = InspectorPanel()
-        inspector_scroll = QScrollArea()
-        inspector_scroll.setWidgetResizable(True)
-        inspector_scroll.setFrameShape(QFrame.NoFrame)
-        inspector_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        inspector_scroll.setWidget(self.inspector)
-        inspector_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
-        inspector_scroll.setMinimumHeight(220)
-        side.addWidget(inspector_scroll, 1)
-        side_host = QWidget()
-        side_host.setFixedWidth(228)
-        side_host.setLayout(side)
-        side.setContentsMargins(0, 0, 0, 0)
-        body.addWidget(side_host, 0)
+        side.addWidget(self.inspector, 0)
+        side.addStretch(1)
+        # Scroll the whole side column so layer buttons keep their height instead
+        # of being squeezed into thin bars on shorter windows.
+        self.side_scroll = QScrollArea()
+        self.side_scroll.setObjectName("radarSideScroll")
+        self.side_scroll.setWidgetResizable(True)
+        self.side_scroll.setFrameShape(QFrame.NoFrame)
+        self.side_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.side_scroll.setWidget(side_content)
+        self.side_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        self.side_scroll.setFixedWidth(234)
+        body.addWidget(self.side_scroll, 0)
         root.addLayout(body, 1)
 
         # ---- controls -------------------------------------------------
@@ -1977,7 +1997,20 @@ class RadarRoomWorkspace(QWidget):
                 state.appModeChanged.connect(self._on_app_mode_changed)
             except Exception:
                 pass
+        if hasattr(state, "offlineChanged"):
+            try:
+                state.offlineChanged.connect(self._on_offline_changed)
+            except Exception:
+                pass
+        for sig_name in ("locationsChanged", "configChanged"):
+            sig = getattr(state, sig_name, None)
+            if sig is not None and hasattr(sig, "connect"):
+                try:
+                    sig.connect(self._refresh_location_combo)
+                except Exception:
+                    pass
 
+        populate_location_combo(self.location_combo, self.state)
         self._populate_compare_combo()
         self._on_cursor_changed()
         self._on_playing_changed(bool(getattr(state, "playing", False)))
@@ -1993,6 +2026,30 @@ class RadarRoomWorkspace(QWidget):
             self._enable_layer_toggles("replay")
 
     # ---- public helpers used by the shell and tests ------------------
+    def _refresh_location_combo(self) -> None:
+        if getattr(self, "_closed", False):
+            return
+        populate_location_combo(self.location_combo, self.state)
+
+    def _on_location_combo_changed(self, index: int) -> None:
+        if index < 0:
+            return
+        place_id = self.location_combo.itemData(index)
+        if not place_id or place_id == getattr(getattr(self.state, "place", None), "id", None):
+            return
+        select_state_location(self.state, place_id)
+
+    def _on_offline_changed(self, offline: bool) -> None:
+        if self._closed:
+            return
+        self._refresh_location_combo()
+        if offline:
+            if self.layer_mode == "live_radar":
+                self.set_layer("replay")
+        elif self._is_live_app() and self.layer_mode == "replay":
+            # Returning online in LIVE mode restores the live radar layer.
+            self.set_layer("live_radar")
+
     def _is_live_app(self) -> bool:
         mode = getattr(self.state, "app_mode", None)
         is_live = mode == AppMode.LIVE or getattr(mode, "value", None) == "live"
@@ -2049,14 +2106,22 @@ class RadarRoomWorkspace(QWidget):
             self.observed_pill.set_state("OBSERVED · LIVE", "blue")
             self.mode_pill.set_state("LIVE RADAR", "live")
             self.attribution_label.setText(
-                "Radar: RainViewer live + nowcast composite (IEM NEXRAD fallback) · Basemap: CARTO Dark Matter / OpenStreetMap · Alerts: NOAA NWS · dBZ, not rainfall rate."
+                "Radar: RainViewer live + nowcast composite (IEM NEXRAD fallback) · Basemap: Esri World Dark Gray / OpenStreetMap · Alerts: NOAA NWS · dBZ, not rainfall rate."
             )
             self.gap_pill.setVisible(False)
-            frames = list(getattr(self.state, "live_radar_frames", None) or [])
-            if frames and not self._live_frames:
-                self.set_live_frames(frames)
-            elif self._live_frames:
-                self.set_live_frames(self._live_frames)
+            if not self._is_live_app():
+                self._live_frames = []
+                self.map_view.set_live_frames([])
+                self.map_view.set_live_status(
+                    "Live radar needs online LIVE mode. Turn Offline off or choose a real location.", error=True)
+            else:
+                frames = list(getattr(self.state, "live_radar_frames", None) or [])
+                if frames and not self._live_frames:
+                    self.set_live_frames(frames)
+                elif self._live_frames:
+                    self.set_live_frames(self._live_frames)
+                elif not self._live_loading:
+                    self._auto_refresh_live()
             self._update_live_controls()
             if not self._live_frames:
                 self.inspector.set_hint("Live radar: click the map to inspect a location, or an alert polygon to open its official details.")
@@ -2219,7 +2284,8 @@ class RadarRoomWorkspace(QWidget):
             # Explicit retry/live action from another layer switches to live radar.
             self.set_layer("live_radar")
         if not self._is_live_app():
-            self.map_view.set_live_status("Live radar needs online LIVE mode with a real location.", error=True)
+            self.map_view.set_live_status(
+                "Live radar needs online LIVE mode. Turn Offline off or choose a real location.", error=True)
             self._live_loading = False
             self._update_live_controls()
             return
@@ -2297,12 +2363,15 @@ class RadarRoomWorkspace(QWidget):
         if frames:
             self.map_view.set_live_status(status or "", error=False)
             self.set_live_frames(frames)
-        elif status:
+        elif status and status != "Not fetched":
             self._on_live_frames_failed(status.replace("Live radar unavailable: ", ""))
+        elif self._is_live_app():
+            self._auto_refresh_live()
 
     def _on_app_mode_changed(self, _mode=None) -> None:
         if self._closed:
             return
+        self._refresh_location_combo()
         if self._is_live_app() and self.layer_mode == "replay":
             self.set_layer("live_radar")
             frames = list(getattr(self.state, "live_radar_frames", None) or [])
@@ -2464,14 +2533,33 @@ class RadarRoomWorkspace(QWidget):
     def _on_snapshot_changed(self) -> None:
         if self._closed:
             return
+        self._refresh_location_combo()
+        place_id = getattr(getattr(self.state, "place", None), "id", None)
+        place_changed = place_id != self._current_place_id
+        if place_changed:
+            self._current_place_id = place_id
+            self.map_view.reset_view()
+            self.map_view.last_live_pick = None
+            self.map_view.selected = None
+            self.map_view.current_alert = None
         if self.layer_mode == "live":
             self.inspector.set_alerts(self.state.alerts)
             self.map_view.update()
         elif self.layer_mode == "live_radar":
+            if place_changed:
+                self.inspector.set_hint(
+                    "Live radar: click the map to inspect a location, or an alert polygon to open its official details."
+                )
             if self._is_live_app():
                 frames = list(getattr(self.state, "live_radar_frames", None) or [])
                 if frames and not self._live_frames:
                     self.set_live_frames(frames)
+                elif not self._live_frames and not self._live_loading:
+                    self._auto_refresh_live()
+                if place_changed:
+                    self.map_view._invalidate_tile_fetch()
+                    self.map_view.update()
+                    self.map_view._tile_timer.start()
                 self.map_view.update()
 
     def hideEvent(self, event) -> None:

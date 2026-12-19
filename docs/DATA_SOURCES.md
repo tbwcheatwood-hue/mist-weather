@@ -119,10 +119,10 @@ Attribution is also shown in the Radar Room footer, Storm Lab offline-pack card,
 
 ### 3.2 Basemap tiles
 
-- **Primary:** CARTO Dark Matter tiles (`https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png`).
+- **Primary:** Esri World Dark Gray Base tiles (`https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}`), no API key.
 - **Fallback:** OpenStreetMap standard tiles (`https://tile.openstreetmap.org/{z}/{x}/{y}.png`).
 - If live tiles are unavailable, Radar Room falls back to its original schematic vector sketch (no network).
-- **Attribution/terms:** © OpenStreetMap contributors (ODbL); CARTO basemap attribution as required by CARTO/OpenStreetMap. Tile use is subject to each provider's acceptable-use policy; MIST caches tiles locally only and does not redistribute them.
+- **Attribution/terms:** Esri, HERE, Garmin, © OpenStreetMap contributors, and the GIS user community; OpenStreetMap data © OpenStreetMap contributors (ODbL). Tile use is subject to each provider's acceptable-use policy; MIST caches tiles locally only and does not redistribute them.
 
 ### 3.3 Live NEXRAD Level II (Storm Lab)
 
@@ -145,4 +145,4 @@ Attribution is also shown in the Radar Room footer, Storm Lab offline-pack card,
 
 ## 6. Basemap and original assets
 
-The Radar Room includes an original schematic vector basemap (region outline, river, town dots, interstate shields, radar ring and graticule) used as fallback or when tiles are unavailable. Live tile basemaps are fetched at runtime from CARTO/OpenStreetMap as described above and cached locally; no third-party tile images are bundled in the repository. The MIST icon (`assets/mist-icon.svg`, copied to `mist_weather/assets/mist-icon.svg`) is original. No branding, imagery or assets from the earlier concept images are included; those mockups were visual references only.
+The Radar Room includes an original schematic vector basemap (region outline, river, town dots, interstate shields, radar ring and graticule) used as fallback or when tiles are unavailable. Live tile basemaps are fetched at runtime from Esri/OpenStreetMap as described above and cached locally; no third-party tile images are bundled in the repository. The MIST icon (`assets/mist-icon.svg`, copied to `mist_weather/assets/mist-icon.svg`) is original. No branding, imagery or assets from the earlier concept images are included; those mockups were visual references only.

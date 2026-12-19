@@ -459,6 +459,43 @@ def test_live_radar_mode_layers_scrubber_and_alert_popup(qapp, tmp_path, monkeyp
         qapp.processEvents()
 
 
+def test_radar_room_offline_toggle_switches_layers_and_keeps_frames(qapp, tmp_path, monkeypatch):
+    monkeypatch.setenv("MIST_DISABLE_LIVE_RADAR", "1")
+    monkeypatch.setenv("MIST_DISABLE_LIVE_TILES", "1")
+    state, _alert, now = _make_live_state(tmp_path, qapp)
+    room = RadarRoomWorkspace(state)
+    room.resize(1100, 760)
+    room.show()
+    qapp.processEvents()
+    try:
+        frames = _live_frames(now)
+        room.set_live_frames(frames)
+        assert room.layer_mode == "live_radar"
+        state.offline = True
+        state.offlineChanged.emit(True)
+        qapp.processEvents()
+        assert room.layer_mode == "replay"
+        state.offline = False
+        state.offlineChanged.emit(False)
+        qapp.processEvents()
+        assert room.layer_mode == "live_radar"
+        assert [f.frame_id for f in room._live_frames] == ["rv-1", "rv-2", "rv-3"]
+        # A manual live-radar press while offline explains the requirement.
+        state.offline = True
+        state.offlineChanged.emit(True)
+        room.set_layer("live_radar")
+        qapp.processEvents()
+        assert "online LIVE mode" in room.live_status_label.text()
+        assert room.live_retry_btn.isVisible()
+    finally:
+        room.close()
+        room.deleteLater()
+        state._play_timer.stop()
+        state._weather_token += 1
+        state._ai_token += 1
+        qapp.processEvents()
+
+
 def test_replay_layer_disables_live_only_toggles_with_explanation(room):
     assert room.layer_mode == "replay"
     assert room.live_controls.isHidden()
@@ -466,6 +503,12 @@ def test_replay_layer_disables_live_only_toggles_with_explanation(room):
                 room.toggle_radar_sites, room.toggle_labels):
         assert not btn.isEnabled()
         assert "live radar" in btn.toolTip().lower() or "archived replay" in btn.toolTip().lower()
+    # Layer controls stay full-size inside a scrollable side column, never squeezed flat.
+    assert room.side_scroll.widgetResizable()
+    for btn in (room.btn_layer_replay, room.btn_layer_live_radar, room.btn_layer_live,
+                room.toggle_reflectivity, room.toggle_alerts, room.toggle_locations,
+                room.toggle_radar_sites, room.toggle_labels):
+        assert btn.height() >= 28
 
 
 # ---- live / historical Storm Lab -------------------------------------------

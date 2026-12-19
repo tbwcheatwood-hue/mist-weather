@@ -813,6 +813,68 @@ def test_offline_and_tray_restore_control_polling_timers(qapp, tmp_path, monkeyp
     assert not window._alert_timer.isActive()
 
 
+def test_launch_offline_flag_does_not_persist_to_config(tmp_path):
+    state = AppState(home=tmp_path, offline=True, place_id="denver-co")
+    try:
+        assert state.offline is True
+        assert state.config.offline is False
+        # A normal launch (no flag) starts online when nothing was saved.
+        again = AppState(home=tmp_path, offline=None, place_id="denver-co")
+        try:
+            assert again.offline is False
+        finally:
+            again._weather_token += 1
+            again._play_timer.stop()
+    finally:
+        state._weather_token += 1
+        state._play_timer.stop()
+
+
+def test_location_switchers_stay_in_sync_across_tabs(qapp, tmp_path, monkeypatch):
+    from mist_weather.providers.places import nearest_radar_sites
+
+    monkeypatch.setenv("MIST_DISABLE_POLLING", "1")
+    monkeypatch.setenv("MIST_DISABLE_TRAY", "1")
+    monkeypatch.setenv("MIST_DISABLE_LIVE_RADAR", "1")
+    monkeypatch.setenv("MIST_DISABLE_LIVE_TILES", "1")
+    state = AppState(home=tmp_path, offline=True, place_id="denver-co")
+    dallas = SavedLocation("dallas-ga", "Dallas", "GA", 33.9237, -84.8408, "America/New_York")
+    dallas.nearest_radars = nearest_radar_sites(dallas.lat, dallas.lon, limit=3)
+    state.add_saved_location(dallas)
+    window = MainWindow(state)
+    window.show()
+    try:
+        pump(60)
+        combos = (
+            window.location_combo,
+            window.today.place_combo,
+            window.radar.location_combo,
+            window.storm.location_combo,
+        )
+        assert all(combo.currentData() == "denver-co" for combo in combos)
+        # Change from Radar Room: every tab and the header follow at once.
+        idx = window.radar.location_combo.findData("dallas-ga")
+        assert idx >= 0
+        window.radar.location_combo.setCurrentIndex(idx)
+        pump(80)
+        assert state.place.id == "dallas-ga"
+        assert all(combo.currentData() == "dallas-ga" for combo in combos)
+        assert window.radar.map_view._place()[2] == "Dallas, GA"
+        site_texts = [window.storm.site_combo.itemText(i) for i in range(window.storm.site_combo.count())]
+        assert any("KFFC" in text for text in site_texts)
+        # Change from Storm Lab: all other views follow back.
+        idx = window.storm.location_combo.findData("denver-co")
+        assert idx >= 0
+        window.storm.location_combo.setCurrentIndex(idx)
+        pump(80)
+        assert state.place.id == "denver-co"
+        assert all(combo.currentData() == "denver-co" for combo in combos)
+        site_texts = [window.storm.site_combo.itemText(i) for i in range(window.storm.site_combo.count())]
+        assert any("KFTG" in text for text in site_texts)
+    finally:
+        close_window(window, state)
+
+
 def test_cli_home_override_is_applied_before_check(tmp_path, monkeypatch):
     import mist_weather.cli as cli
 

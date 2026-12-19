@@ -24,7 +24,7 @@ The source is published to the public GitHub repository [tbwcheatwood-hue/mist-w
 ```bash
 cd mist-weather
 QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -rs
-# 211 passed, 2 skipped in 13.23s
+# 214 passed, 2 skipped in 14.18s
 # skipped: tests/test_ai_trust.py:777 (real Ollama check is opt-in)
 #          tests/test_render.py:226 (real GL check needs MIST_GL_TEST=1 + display)
 ```
@@ -34,7 +34,7 @@ QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -rs
 - `ruff` is not installed in `.venv`, so no Ruff run was made. No bare `except:` blocks remain in the package.
 - Real GL: `QT_QPA_PLATFORM=xcb DISPLAY=:0 MIST_GL_TEST=1 .venv/bin/python -m pytest tests/test_render.py -q` → **12 passed**.
 
-Test file coverage (210 top-level test functions; one parametrized test adds one case):
+Test file coverage (213 top-level test functions; one parametrized test adds one case):
 
 - `tests/test_providers.py` (50) — NWS parsing, freshness, caching, partial/outage, timezone/DST, Open-Meteo enrichment and forecast fallback, NWS alert preservation, geocoding/retry paths, config atomic writes/corrupt backup/string booleans, cache corruption recovery, HTTP cache eviction, state LIVE boot, location CRUD/search, alert notification policy, stale-result cancellation.
 - `tests/test_alerts.py` (18) — alert lifecycle normalization, no-geometry alerts, replay never current, cached stale feeds, lifecycle diffing for new/updated/upgraded/cancelled alerts.
@@ -144,7 +144,7 @@ The xcb screenshot capture exited 0 after all eight captures. Qt printed `QOpenG
 | Gate | Result | Evidence / limits |
 | --- | --- | --- |
 | Live basics: clean Linux launch | Pass | Offscreen and xcb launches; smoke; refreshed screenshots; live Denver; installed launch smoke. |
-| Location switching clears previous data | Pass | State tests: snapshot/alerts/highlights/answer/live radar cleared before worker runs; sample forces REPLAY. |
+| Location switching clears previous data and stays in sync | Pass | State tests: snapshot/alerts/highlights/answer/live volume cleared before worker runs; sample forces REPLAY. UI test: header and Today/Radar Room/Storm Lab switchers all follow one change, and nearest radar sites update while offline. |
 | Saved locations and geocoding | Pass | Provider/state/UI tests with mocked geocoding; live ZIP 30132 smoke; stale search response suppression. |
 | Refresh, partial data, stale cache, outage | Pass (tests) | Provider/state tests cover freshness, stale, unavailable, partial feeds, Open-Meteo fallback with NWS alerts preserved; live refresh exercised in captures/smoke. No destructive live outage simulation against `api.weather.gov`. |
 | Timezone / DST | Pass (tests) | Provider and dry-window tests use `America/Denver` and UTC conversions. |
@@ -152,7 +152,7 @@ The xcb screenshot capture exited 0 after all eight captures. Qt printed `QOpenG
 | Real GL rendering and cleanup | Pass | Opt-in GL test 12 passed on RTX 3050; GL cleanup tests; screenshot 04. |
 | Alerts: active/updated/upgraded/cancelled/expired/no-alert/feed-unavailable/no-geometry | Pass (fixtures) | `tests/test_alerts.py` and notification tests; sample card shows “not checked”; live Denver/30132 returned no active alerts and displayed “none” without claiming all-clear. Real live alert polygons were not active during testing; geometry drawing is covered by fixture/UI tests. |
 | Alerts work with AI disabled; replay never current | Pass | AI off by default; replay alerts excluded from current; Radar Room live layer only for current alerts. |
-| Live radar tiles and basemap | Pass (live smoke/fixtures) | RainViewer 4 frames live; IEM fallback, tile cache bounds, Web Mercator, compare/layers/timers covered by mocked tests. |
+| Live radar tiles and basemap | Pass (live smoke/fixtures) | RainViewer frames live; Esri World Dark Gray basemap tiles return map images (no key or watermark) with OSM fallback; IEM fallback, tile cache bounds, Web Mercator, compare/layers/timers, offline layer switch and location recenter covered by tests. |
 | Live NEXRAD volume decode | Pass | ZIP 30132 smoke fetched/decoded KFFC VCP 35; decoder/XML/radial safety covered by tests. |
 | Historical archive replay, known values, missing frame | Pass | Pack checksums/manifest, independent reference samples, measured/gridded/outside inspections, missing-slot cursor tests and screenshots. |
 | AI trust: dry-window, presets, highlight, source, missing hours/ties | Pass | `test_dry_window.py`, `test_ai_trust.py`, UI tests; deterministic answer printed in capture. |

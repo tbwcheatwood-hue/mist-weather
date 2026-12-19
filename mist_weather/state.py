@@ -135,12 +135,16 @@ class AppState(QObject):
         self.places: list[Place] = list_places(self.cache)
         self._merge_saved_into_places()
 
+        saved_offline = bool(self.config.offline) or bool(self.cache.get_setting("offline", False))
         if offline is None:
             env_off = os.environ.get("MIST_OFFLINE", "").strip().lower() in {"1", "true", "yes", "on"}
-            saved = bool(self.config.offline) or bool(self.cache.get_setting("offline", False))
-            offline = bool(env_off or saved)
-        self.offline = bool(offline)
-        self.config.offline = self.offline
+            runtime_offline = bool(env_off or saved_offline)
+        else:
+            # A launch flag (for example --offline) applies to this run only.
+            runtime_offline = bool(offline)
+        self.offline = runtime_offline
+        # Keep the saved setting unless the user toggles Offline in the UI.
+        self.config.offline = saved_offline
         self.provider = NWSProvider(self.cache, offline=self.offline)
         self.pack = StormPack(max_cached=6)
         self.cursor: TimelineCursor = self.pack.make_cursor()
@@ -351,12 +355,12 @@ class AppState(QObject):
         self.cache.set_setting("last_place_id", location_id)
 
     def _invalidate_live_radar(self) -> None:
-        """Drop in-flight live radar results and clear stale frames/volumes."""
-        self._radar_token += 1
-        if self.live_radar_frames or self.live_radar_status != "Not fetched":
-            self.live_radar_frames = []
-            self.live_radar_status = "Not fetched"
-            self.liveRadarChanged.emit()
+        """Clear the place-specific live volume; global radar frames stay valid.
+
+        RainViewer frames are not tied to a location, so keeping them avoids a
+        live radar outage on every location switch. The in-flight volume result
+        is rejected by its place-id check.
+        """
         if self.live_volume is not None or self.live_volume_status != "Not fetched":
             self.live_volume = None
             self.live_volume_status = "Not fetched"

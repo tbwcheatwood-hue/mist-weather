@@ -64,7 +64,7 @@ Conventions:
 ### Radar (`mist_weather/radar/`, `tools/build_storm_pack.py`)
 
 - `pack.py` — `StormPack` reads manifest and SHA256SUMS, exposes frames, cursor factory, bounded LRU frame loading, `sample_volume()` and `sample_composite()`. Sampling returns measured/estimated/outside quality, gate metadata and derivation. `grid_latlon()` maps grid indices to lat/lon.
-- `live_tiles.py` — keyless live 2D radar: RainViewer index parsing for past + nowcast frames with IEM single-frame fallback; tile and basemap (CARTO Dark / OSM fallback) fetching with disk cache and pruning; Web Mercator helpers; haversine/bearing; alert geometry polygon/point helpers and category colors. No network on import or widget construction.
+- `live_tiles.py` — keyless live 2D radar: RainViewer index parsing for past + nowcast frames with IEM single-frame fallback; tile and basemap (Esri World Dark Gray / OSM fallback) fetching with disk cache and pruning; Web Mercator helpers; haversine/bearing; alert geometry polygon/point helpers and category colors. No network on import or widget construction.
 - `live_nexrad.py` — live NOAA NEXRAD Level II: S3 XML listing with yesterday rollover and safe DTD/entity rejection; latest V06 object lookup; download with 3-recent-volume disk bound; pure-Python Archive II/bzip2/gzip/message splitting and Message 31/1 reflectivity decoding into `DerivedVolume`/`LiveVolumeScan`, malformed-radial guards, VCP/sweep metadata and next-nearest-site helper.
 - `colormap.py` — fixed dBZ → RGBA map used by 2D and 3D views. Missing data is transparent.
 - `tools/build_storm_pack.py` — reproducible historical pack builder (MetPy only at build time). See `DATA_SOURCES.md`.

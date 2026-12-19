@@ -1,9 +1,9 @@
 """Keyless live 2D radar tiles, dark basemap tiles and alert geometry helpers.
 
 No API key is needed. RainViewer supplies past + short-range nowcast composite
-frames; IEM's public NEXRAD tile cache is a single-frame fallback. CartoDB Dark
-Matter (with OSM fallback) supplies the basemap. Every response is cached on
-disk under the MIST cache directory. Tests inject fake HTTP sessions; nothing
+frames; IEM's public NEXRAD tile cache is a single-frame fallback. Esri World
+Dark Gray Base (with OSM fallback) supplies the basemap. Every response is cached
+on disk under the MIST cache directory. Tests inject fake HTTP sessions; nothing
 here is called during import or widget construction.
 """
 from __future__ import annotations
@@ -27,7 +27,9 @@ RAINVIEWER_DEFAULT_HOST = "https://tilecache.rainviewer.com"
 IEM_RADAR_TILE_URL = (
     "https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/nexrad-n0q-900913/{z}/{x}/{y}.png"
 )
-CARTO_DARK_URL = "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png"
+ESRI_DARK_URL = (
+    "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}"
+)
 OSM_TILE_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
 USER_AGENT = "MIST-weather/0.2 (Linux desktop weather workstation; live radar tiles)"
 TILE_CACHE_MAX_FILES = 500
@@ -321,16 +323,16 @@ def fetch_basemap_tile_bytes(
     cache: Any = None,
     timeout: float = 10.0,
 ) -> bytes:
-    """Fetch one dark CartoDB tile, falling back to OSM; return b"" on failure."""
-    root = cache_root(cache) / "basemap_tiles" / ("dark" if style == "dark" else "osm") / f"{int(z)}" / str(int(x))
+    """Fetch one Esri dark-gray basemap tile, falling back to OSM; return b"" on failure."""
+    # A new folder name keeps old cached Carto watermark tiles out of this path.
+    root = cache_root(cache) / "basemap_tiles" / ("esri_dark" if style == "dark" else "osm") / f"{int(z)}" / str(int(x))
     path = root / f"{int(y)}.png"
     cached = _read_cache(path, max_age_s=7 * 24 * 3600)
     if cached:
         return cached
     urls: list[str] = []
     if style == "dark":
-        for sub in ("a", "b", "c", "d"):
-            urls.append(_format_tile_url(CARTO_DARK_URL, x, y, z, subdomain=sub))
+        urls.append(_format_tile_url(ESRI_DARK_URL, x, y, z))
     urls.append(_format_tile_url(OSM_TILE_URL, x, y, z))
     for url in urls:
         try:
@@ -511,6 +513,7 @@ def find_alert_at(feed: AlertFeed | None, lat: float, lon: float) -> OfficialAle
 
 __all__ = [
     "ALERT_COLORS",
+    "ESRI_DARK_URL",
     "IEM_RADAR_TILE_URL",
     "LiveTileError",
     "alert_category",

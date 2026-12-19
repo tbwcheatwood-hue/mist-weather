@@ -47,7 +47,7 @@ MIST makes keyless HTTP requests to the services below only when needed (live re
 
 - RainViewer public weather-maps API (`https://api.rainviewer.com/public/weather-maps.json`) and tile host (`https://tilecache.rainviewer.com`); keyless observed and nowcast composite frames. Attribution shown in Radar Room.
 - Iowa Environmental Mesonet (IEM) NEXRAD tile cache (`https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/nexrad-n0q-900913/{z}/{x}/{y}.png`) as single-frame fallback; attribution: Iowa Environmental Mesonet / NOAA NEXRAD.
-- CARTO Dark Matter basemap tiles (`https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png`) with OpenStreetMap standard tiles (`https://tile.openstreetmap.org/{z}/{x}/{y}.png`) fallback. Basemap data © OpenStreetMap contributors (ODbL); CARTO attribution as required by CARTO/OpenStreetMap.
+- Esri World Dark Gray Base tiles (`https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}`) with OpenStreetMap standard tiles (`https://tile.openstreetmap.org/{z}/{x}/{y}.png`) fallback. Attribution: Esri, HERE, Garmin, © OpenStreetMap contributors, and the GIS user community; OpenStreetMap data © OpenStreetMap contributors (ODbL).
 - MIST fetches tiles at runtime and caches them locally under its cache directory; it does not bundle or redistribute tile images. Use of public tile services is subject to each provider's terms and acceptable-use policy.
 
 ### NOAA NEXRAD Level II archive — historical KTLX, 20 May 2013

@@ -49,7 +49,15 @@ from .radar_room import RadarRoomWorkspace
 from .storm_lab import StormLabWorkspace
 from .theme import AMBER, MUTED, role
 from .today import TodayWorkspace
-from .widgets import BrandMark, Pill, TimelineBar, logo_pixmap
+from .widgets import (
+    BrandMark,
+    Pill,
+    TimelineBar,
+    location_entries,
+    logo_pixmap,
+    populate_location_combo,
+    select_state_location,
+)
 
 AI_PROVIDER_LABELS = [
     ("ollama", "Ollama"),
@@ -1038,6 +1046,7 @@ class MainWindow(QMainWindow):
             ("alertsChanged", self._update_freshness),
             ("alertsChanged", self._update_tray_tooltip),
             ("locationsChanged", self._populate_header_locations),
+            ("configChanged", self._populate_header_locations),
             ("configChanged", self._on_config_changed),
             ("appModeChanged", self._on_app_mode_changed),
             ("alertNotification", self._on_alert_notification),
@@ -1157,15 +1166,7 @@ class MainWindow(QMainWindow):
 
     # ---- header saved-location switcher --------------------------------
     def _header_locations(self) -> list:
-        saved = list(getattr(self.state, "saved_locations", []) or [])
-        if saved:
-            entries = list(saved)
-            for place in getattr(self.state, "places", []) or []:
-                if getattr(place, "sample", False) or getattr(place, "kind", "") == "sample":
-                    if all(getattr(x, "id", "") != getattr(place, "id", "") for x in entries):
-                        entries.append(place)
-            return entries
-        return list(getattr(self.state, "places", []) or [])
+        return location_entries(self.state)
 
     def _populate_header_locations(self) -> None:
         combo = getattr(self, "location_combo", None)
@@ -1173,27 +1174,8 @@ class MainWindow(QMainWindow):
             return
         self._syncing_location = True
         try:
-            combo.blockSignals(True)
-            combo.clear()
-            place = getattr(self.state, "place", None)
-            current_id = getattr(place, "id", "")
-            wanted = -1
-            for i, loc in enumerate(self._header_locations()):
-                lid = getattr(loc, "id", "")
-                is_sample = bool(getattr(loc, "sample", False) or getattr(loc, "kind", "") == "sample"
-                                 or getattr(loc, "is_sample", False))
-                name = getattr(loc, "name", "") or getattr(loc, "label", "")
-                text = f"Replay: {name} (sample)" if is_sample else (getattr(loc, "label", None) or name)
-                combo.addItem(text, lid)
-                if lid == current_id:
-                    wanted = i
-            if wanted < 0 and place is not None:
-                combo.addItem(getattr(place, "label", current_id), current_id)
-                wanted = combo.count() - 1
-            if wanted >= 0:
-                combo.setCurrentIndex(wanted)
+            populate_location_combo(combo, self.state)
         finally:
-            combo.blockSignals(False)
             self._syncing_location = False
 
     def _locate_entry(self, location_id: str):
@@ -1208,34 +1190,7 @@ class MainWindow(QMainWindow):
         lid = self.location_combo.itemData(index)
         if not lid or lid == getattr(getattr(self.state, "place", None), "id", ""):
             return
-        loc = self._locate_entry(lid)
-        if loc is None:
-            return
-        is_sample = bool(getattr(loc, "sample", False) or getattr(loc, "kind", "") == "sample"
-                         or getattr(loc, "is_sample", False))
-        if is_sample:
-            set_mode = getattr(self.state, "set_app_mode", None)
-            if callable(set_mode):
-                try:
-                    set_mode(AppMode.REPLAY)
-                except Exception:
-                    pass
-            load = getattr(self.state, "load_place", None)
-            to_place = getattr(loc, "to_place", None)
-            if callable(load):
-                load(to_place() if callable(to_place) else loc)
-            return
-        switch = getattr(self.state, "switch_location", None)
-        if callable(switch):
-            try:
-                switch(lid)
-                return
-            except Exception:
-                pass
-        load = getattr(self.state, "load_place", None)
-        to_place = getattr(loc, "to_place", None)
-        if callable(load):
-            load(to_place() if callable(to_place) else loc)
+        select_state_location(self.state, lid)
 
     # ---- dialogs --------------------------------------------------------
     def open_locations(self) -> LocationDialog:

@@ -32,7 +32,7 @@ from ..contracts import (
 from ..radar.pack import StormPack, sample_volume
 from ..util import format_utc
 from .theme import AMBER, MUTED, role, tone
-from .widgets import Card, Pill
+from .widgets import Card, Pill, populate_location_combo, select_state_location
 
 try:  # PySide6 is a hard dependency, but keep a clear error if OpenGL modules are absent.
     from ..render.gl_volume import VolumeRenderWidget
@@ -213,6 +213,7 @@ class StormLabWorkspace(QWidget):
         self._select_initial_view()
         self._apply_renderer_settings()
         self._init_sources()
+        populate_location_combo(self.location_combo, self.state)
         self._sync_slice()
         self._sync_play_state()
 
@@ -242,6 +243,16 @@ class StormLabWorkspace(QWidget):
         sub.setObjectName("muted")
         titles.addWidget(sub)
         head.addLayout(titles, 1)
+        loc_label = QLabel("LOCATION")
+        loc_label.setObjectName("small")
+        head.addWidget(loc_label)
+        self.location_combo = QComboBox()
+        self.location_combo.setObjectName("stormLocationSwitcher")
+        self.location_combo.setMinimumWidth(190)
+        self.location_combo.setAccessibleName("Choose location for Storm Lab")
+        self.location_combo.setToolTip("Switch the active location. Today, Radar Room and Storm Lab stay in sync.")
+        self.location_combo.currentIndexChanged.connect(self._on_location_combo_changed)
+        head.addWidget(self.location_combo)
         self.mode_pill = Pill("HISTORICAL REPLAY", "amber")
         head.addWidget(self.mode_pill)
         self.view_pill = Pill("DATA VIEW", "muted")
@@ -531,6 +542,13 @@ class StormLabWorkspace(QWidget):
         self.state.playingChanged.connect(lambda _p: self._sync_play_state())
         if hasattr(self.state, "snapshotChanged"):
             self.state.snapshotChanged.connect(self._on_place_changed)
+        for sig_name in ("locationsChanged", "configChanged", "appModeChanged"):
+            sig = getattr(self.state, sig_name, None)
+            if sig is not None and hasattr(sig, "connect"):
+                try:
+                    sig.connect(self._refresh_location_combo)
+                except Exception:
+                    pass
         if hasattr(self.state, "liveVolumeChanged"):
             try:
                 self.state.liveVolumeChanged.connect(self._on_state_live_volume)
@@ -602,10 +620,24 @@ class StormLabWorkspace(QWidget):
             if w is not None and hasattr(w, "set_mode_label"):
                 w.set_mode_label(label)
 
-    def _on_place_changed(self) -> None:
-        if self._closed or not self._is_live_state():
+    def _refresh_location_combo(self) -> None:
+        if getattr(self, "_closed", False):
             return
-        # A new place has new nearest radars. Do not show the previous site's live volume.
+        populate_location_combo(self.location_combo, self.state)
+
+    def _on_location_combo_changed(self, index: int) -> None:
+        if index < 0:
+            return
+        place_id = self.location_combo.itemData(index)
+        if not place_id or place_id == getattr(getattr(self.state, "place", None), "id", None):
+            return
+        select_state_location(self.state, place_id)
+
+    def _on_place_changed(self) -> None:
+        if self._closed:
+            return
+        self._refresh_location_combo()
+        # A new place has new nearest radars, even while offline or in replay.
         self._live_sites = self._load_sites()
         self.site_combo.blockSignals(True)
         self.site_combo.clear()
@@ -617,6 +649,9 @@ class StormLabWorkspace(QWidget):
         self.site_combo.blockSignals(False)
         changed = new_site != self.live_station
         self.live_station = new_site
+        if not self._is_live_state():
+            # Keep offline/replay content as-is; only the nearest-site list moves.
+            return
         if not self._historical_mode and (changed or self.live_volume is not None):
             self.live_volume = None
             self._live_selection = None

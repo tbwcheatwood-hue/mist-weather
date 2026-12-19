@@ -11,8 +11,8 @@ GRAPHITE = "#182535"
 BORDER = "#1d2d40"
 BORDER_SOFT = "#172536"
 TEXT = "#f3f7fb"
-MUTED = "#8fa4ba"
-DIM = "#62768c"
+MUTED = "#a9bccf"
+DIM = "#7d91a6"
 AMBER = "#ffc65a"
 AMBER_DIM = "#7d5e2b"
 AMBER_BG = "#2a2418"
@@ -62,7 +62,9 @@ QLabel#pageTitle {{ font-size: 24px; font-weight: 750; color: {TEXT}; }}
 QLabel#sectionTitle {{ font-size: 11px; font-weight: 700; color: {MUTED}; letter-spacing: 1.3px; }}
 QLabel#cardTitle {{ font-size: 13px; font-weight: 700; color: {TEXT}; }}
 QLabel#muted {{ color: {MUTED}; font-size: 12px; }}
-QLabel#small {{ color: {MUTED}; font-size: 10px; }}
+QLabel#emptyStateTitle {{ color: {TEXT}; font-size: 20px; font-weight: 700; }}
+QLabel#pageTitle {{ font-size: 25px; font-weight: 750; color: {TEXT}; }}
+QLabel#small {{ color: {MUTED}; font-size: 11px; }}
 QLabel#body {{ color: #d8e3ee; font-size: 13px; }}
 QLabel#heroTemp {{ font-size: 72px; font-weight: 300; color: {TEXT}; }}
 QLabel#heroCondition {{ font-size: 16px; font-weight: 600; color: #dce8f4; }}
@@ -174,11 +176,14 @@ QComboBox QAbstractItemView {{
     background: #101e2e; color: {TEXT}; border: 1px solid {BORDER};
     selection-background-color: #24384f; outline: none; padding: 4px;
 }}
-QLineEdit {{
+QLineEdit, QDoubleSpinBox, QSpinBox {{
     background: #0c1826; color: {TEXT}; border: 1px solid {BORDER};
-    border-radius: 9px; padding: 9px 11px; font-size: 12px;
+    border-radius: 9px; padding: 7px 9px; font-size: 12px;
+    min-height: 20px;
 }}
-QLineEdit:focus {{ border-color: {AMBER}; }}
+QLineEdit:focus, QDoubleSpinBox:focus, QSpinBox:focus {{ border-color: {AMBER}; }}
+QDoubleSpinBox::up-button, QDoubleSpinBox::down-button,
+QSpinBox::up-button, QSpinBox::down-button {{ width: 14px; border: none; background: transparent; }}
 QCheckBox {{ color: #c4d4e4; font-size: 12px; spacing: 7px; }}
 QCheckBox::indicator {{
     width: 15px; height: 15px; border-radius: 4px; border: 1px solid #3a526b; background: #0c1826;
@@ -236,7 +241,7 @@ def apply_theme(app) -> None:
     palette.setColor(QPalette.ToolTipText, QColor(TEXT))
     palette.setColor(QPalette.PlaceholderText, QColor(DIM))
     app.setPalette(palette)
-    font = QFont("Inter" if _font_available("Inter") else "DejaVu Sans", 10)
+    font = QFont("Inter" if _font_available("Inter") else "DejaVu Sans", 11)
     app.setFont(font)
     app.setStyleSheet(QSS)
 

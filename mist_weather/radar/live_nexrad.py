@@ -74,6 +74,12 @@ def _scan_time_from_key(key: str, station_id: str) -> datetime | None:
 
 
 def _parse_s3_listing(xml_bytes: bytes) -> list[str]:
+    # S3 ListObjectsV2 responses never need a DTD or entity declarations. Reject
+    # them before parsing so a hostile/compromised response cannot trigger
+    # entity-expansion memory or CPU exhaustion in ElementTree.
+    upper = xml_bytes.upper()
+    if b"<!DOCTYPE" in upper or b"<!ENTITY" in upper:
+        raise ET.ParseError("DTD and entity declarations are not allowed in S3 listings")
     root = ET.fromstring(xml_bytes)
     keys: list[str] = []
     for elem in root.iter():
@@ -173,9 +179,16 @@ def fetch_latest_level2_file(
     if code != 200 or not content:
         raise LiveNexradError(f"Could not download {url}: HTTP {code}")
     fd, tmp = tempfile.mkstemp(prefix=name + ".", dir=str(root))
-    with os.fdopen(fd, "wb") as fh:
-        fh.write(content)
-    os.replace(tmp, path)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(content)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     # Keep at most three recent volumes per station.
     try:
         files = sorted(root.glob("*_V06*"), key=lambda p: p.stat().st_mtime, reverse=True)
@@ -198,7 +211,7 @@ def _decompress_archive(data: bytes) -> list[bytes]:
             data = gzip.decompress(data)
         except Exception as exc:  # noqa: BLE001
             raise LiveNexradDecodeError(f"gzip decompression failed: {exc}") from exc
-    if data[:4] == b"BZh":
+    if data[:3] == b"BZh":
         try:
             return [bz2.decompress(data)]
         except Exception as exc:  # noqa: BLE001
@@ -318,6 +331,10 @@ def _decode_msg31(msg: bytes) -> dict | None:
         azimuth = struct.unpack(">f", msg[offset0 + 12:offset0 + 16])[0]
         radial_status = msg[offset0 + 21]
         elevation = struct.unpack(">f", msg[offset0 + 24:offset0 + 28])[0]
+        if not (math.isfinite(azimuth) and math.isfinite(elevation)):
+            return None
+        if not (-5.0 <= elevation <= 90.0):
+            return None
         radial_spacing = msg[offset0 + 20]
         radial_length = int.from_bytes(msg[offset0 + 18:offset0 + 20], "big")
         block_count = int.from_bytes(msg[offset0 + 30:offset0 + 32], "big")
@@ -382,6 +399,8 @@ def _decode_msg31(msg: bytes) -> dict | None:
                 first_gate_km = first_gate_m / 1000.0
             if gate_width_m > 0:
                 gate_width_km = gate_width_m / 1000.0
+            if not (math.isfinite(first_gate_km) and math.isfinite(gate_width_km)) or gate_width_km <= 0.0:
+                return None
             break
         if refl is None or not np.any(np.isfinite(refl)):
             return None
@@ -490,6 +509,29 @@ def _radials_to_volume(
     gate_rng = np.full((nz, ny, nx), np.nan, dtype=np.float32)
     gate_sw = np.full((nz, ny, nx), -1, dtype=np.int16)
 
+    # Ignore malformed radials before sweep grouping so NaN/missing metadata
+    # cannot create an empty group or poison the height/range math.
+    valid_radials: list[dict] = []
+    for radial in radials:
+        try:
+            elev_val = float(radial["elevation"])
+            az_val = float(radial["azimuth"])
+            gw_val = float(radial["gate_spacing_km"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (math.isfinite(elev_val) and math.isfinite(az_val) and math.isfinite(gw_val)):
+            continue
+        if not (-5.0 <= elev_val <= 90.0) or gw_val <= 0.0:
+            continue
+        valid_radials.append(radial)
+    radials = valid_radials
+    if not radials:
+        raise LiveNexradDecodeError(
+            f"{station_id} volume has no usable reflectivity radials in coverage (clear air, maintenance or malformed data).",
+            kind="clear_air",
+            station_id=station_id,
+        )
+
     # Group radials into sweeps by rounded tilt (real elevation angles vary by
     # a few hundredths of a degree within one sweep).
     elev_keys = sorted({round(float(r["elevation"]), 1) for r in radials})
@@ -514,14 +556,23 @@ def _radials_to_volume(
 
     # Keep the strongest gate per voxel while splatting all radials.
     for radial in radials:
-        az_deg = float(radial["azimuth"]) % 360.0
+        az_deg = float(radial["azimuth"])
         elev = float(radial["elevation"])
         gw = float(radial["gate_spacing_km"])
-        vals = radial["reflectivity"]
+        if not (math.isfinite(az_deg) and math.isfinite(elev) and math.isfinite(gw)) or gw <= 0.0:
+            continue
+        if not (-5.0 <= elev <= 90.0):
+            continue
+        az_deg %= 360.0
+        vals = np.asarray(radial["reflectivity"], dtype=np.float32)
+        if vals.ndim != 1 or vals.size == 0:
+            continue
         si = sweep_index.get(round(elev, 1), 0)
         az_rad = math.radians(az_deg)
         # Vectorise over gates; gate 0 starts at the block's first_gate value.
         first_km = float(radial.get("first_gate_km", 2.125))
+        if not math.isfinite(first_km) or first_km < 0.0:
+            first_km = 2.125
         ranges = first_km + np.arange(len(vals), dtype=np.float32) * gw
         valid = np.isfinite(vals) & (ranges <= max_range_km + gw)
         if not np.any(valid):

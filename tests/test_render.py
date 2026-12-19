@@ -184,6 +184,44 @@ def test_fallback_slice_fraction_clamped(volume):
     w.deleteLater()
 
 
+def test_gl_resource_cleanup_releases_program_vao_and_textures():
+    _qapp()
+
+    class _FakeGL:
+        def __init__(self):
+            self.released = 0
+            self.destroyed = 0
+            self.deleted = 0
+
+        def release(self):
+            self.released += 1
+
+        def destroy(self):
+            self.destroyed += 1
+
+        def deleteLater(self):
+            self.deleted += 1
+
+    w = VolumeRenderWidget()
+    program, vao, vol_tex, slice_tex = _FakeGL(), _FakeGL(), _FakeGL(), _FakeGL()
+    w._program = program
+    w._vao = vao
+    w._vol_tex = vol_tex
+    w._slice_tex = slice_tex
+    w._uniform_locs = {"uVolume": 0}
+    w._gl_ready = True
+    w._destroy_gl_resources()
+    assert program.released == 1 and program.deleted == 1
+    assert vao.released == 1 and vao.deleted == 1
+    assert vol_tex.destroyed == 1 and slice_tex.destroyed == 1
+    assert w._program is None and w._vao is None
+    assert w._vol_tex is None and w._slice_tex is None
+    assert w._uniform_locs == {} and w._gl_ready is False
+    # Calling cleanup twice is safe (closeEvent after an explicit release).
+    w._destroy_gl_resources()
+    w.deleteLater()
+
+
 # ---- real OpenGL widget (opt-in) ------------------------------------------
 @pytest.mark.skipif(os.environ.get("MIST_GL_TEST") != "1", reason="set MIST_GL_TEST=1 with a display to run the real GL check")
 def test_real_gl_widget_renders_volume_and_picks(volume, tmp_path):

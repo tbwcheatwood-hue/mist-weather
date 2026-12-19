@@ -331,6 +331,8 @@ class RadarMapView(QWidget):
         self._tile_images: dict[tuple, QImage] = {}
         self._tile_jobs: set[tuple] = set()
         self._tile_workers: dict[str, _TileFetchWorker] = {}
+        self._tile_generation = 0
+        self._tile_image_limit = 96
         self._auto_fetch_tiles = os.environ.get("MIST_DISABLE_LIVE_TILES", "").strip().lower() not in {"1", "true", "yes"}
         self._tile_timer = QTimer(self)
         self._tile_timer.setSingleShot(True)
@@ -353,6 +355,8 @@ class RadarMapView(QWidget):
     def set_layer_mode(self, mode: str) -> None:
         if mode not in {"replay", "live", "live_radar"}:
             return
+        if mode != self.layer_mode:
+            self._invalidate_tile_fetch(clear_images=True)
         self.layer_mode = mode
         self.compare = False if mode != "replay" else self.compare
         self.selected = None
@@ -376,8 +380,7 @@ class RadarMapView(QWidget):
             index = past[-1] if past else (len(self.live_frames) - 1 if self.live_frames else 0)
         self.live_frame_index = max(0, min(len(self.live_frames) - 1, int(index))) if self.live_frames else 0
         self.live_error = ""
-        self._tile_images.clear()
-        self._tile_jobs.clear()
+        self._invalidate_tile_fetch(clear_images=True)
         if self.layer_mode == "live_radar" and self._auto_fetch_tiles:
             self._tile_timer.start()
         self.update()
@@ -451,11 +454,32 @@ class RadarMapView(QWidget):
                 tiles.append((tx, ty))
         return z, factor, cxw, cyw, tiles
 
+    def _invalidate_tile_fetch(self, *, clear_images: bool = False) -> None:
+        """Discard in-flight tile work so stale results can never paint."""
+        self._tile_generation += 1
+        self._tile_jobs.clear()
+        self._tile_workers.clear()
+        if clear_images:
+            self._tile_images.clear()
+        try:
+            if self._tile_timer.isActive():
+                self._tile_timer.stop()
+        except Exception:
+            pass
+
+    def _remember_tile(self, key: tuple, img: QImage) -> None:
+        self._tile_images[key] = img
+        limit = max(1, int(getattr(self, "_tile_image_limit", 96)))
+        while len(self._tile_images) > limit:
+            oldest = next(iter(self._tile_images))
+            self._tile_images.pop(oldest, None)
+
     def _start_tile_fetch(self) -> None:
         if self.layer_mode != "live_radar" or not self._auto_fetch_tiles:
             return
         if self._tile_workers or self.width() < 10 or self.height() < 10:
             return
+        gen = self._tile_generation
         z, factor, cxw, cyw, corner_tiles = self._visible_live_tiles()
         if not corner_tiles:
             return
@@ -482,36 +506,48 @@ class RadarMapView(QWidget):
 
         code = uuid.uuid4().hex[:8]
         cache = getattr(self.state, "cache", None)
+        sent_keys = [
+            ("base", z, int(job["x"]), int(job["y"])) if job["kind"] == "base"
+            else ("radar", job.get("frame_id", ""), z, int(job["x"]), int(job["y"]))
+            for job in jobs
+        ]
         worker = _TileFetchWorker(code, jobs, cache)
         self._tile_workers[code] = worker
 
-        def done(c: str, results: list, w=worker):
+        def done(c: str, results: list, w=worker, g=gen, keys=sent_keys):
             try:
-                self._on_tiles_done(c, results)
+                self._on_tiles_done(c, results, g, keys)
             except RuntimeError:
                 pass
 
         worker.signals.done.connect(done)
         QThreadPool.globalInstance().start(worker)
 
-    def _on_tiles_done(self, code: str, results: list) -> None:
+    def _on_tiles_done(self, code: str, results: list, gen: int | None = None,
+                       sent_keys: list[tuple] | None = None) -> None:
         self._tile_workers.pop(code, None)
+        if gen is not None and gen != self._tile_generation:
+            return
+        if self.layer_mode != "live_radar":
+            return
+        if sent_keys is None:
+            sent_keys = []
+            for kind, frame_id, z, x, y, _data in results:
+                sent_keys.append(("base", z, x, y) if kind == "base" else (kind, frame_id, z, x, y))
+        allowed = set(sent_keys)
         loaded = False
         for kind, frame_id, z, x, y, data in results:
+            key = ("base", int(z), int(x), int(y)) if kind == "base" else (kind, frame_id, int(z), int(x), int(y))
+            if key not in allowed:
+                continue
             img = QImage()
             if img.loadFromData(data):
-                key = (kind, z, x, y) if kind == "base" else (kind, frame_id, z, x, y)
-                self._tile_images[key] = img
-                self._tile_jobs.discard(key)
+                self._remember_tile(key, img)
                 loaded = True
-        # Clear any jobs that produced no bytes so a later view can retry.
-        for key in list(self._tile_jobs):
-            if isinstance(key, tuple) and len(key) < 5 and key[0] == "base":
-                if all(not (r[0] == "base" and (r[2], r[3], r[4]) == (key[1], key[2], key[3])) for r in results):
-                    self._tile_jobs.discard(key)
-            elif isinstance(key, tuple) and len(key) >= 5 and key[0] == "radar":
-                if all(not (r[0] == "radar" and r[1] == key[1] and (r[2], r[3], r[4]) == (key[2], key[3], key[4])) for r in results):
-                    self._tile_jobs.discard(key)
+        # Clear only this worker's requested jobs. Failed/missing tiles become
+        # retryable; keys from a newer request are never touched.
+        for key in sent_keys:
+            self._tile_jobs.discard(key)
         if loaded:
             self.update()
             self.liveTilesUpdated.emit()
@@ -1335,6 +1371,19 @@ class RadarMapView(QWidget):
         if self.layer_mode == "live_radar" and self._auto_fetch_tiles:
             self._tile_timer.start()
 
+    def hideEvent(self, event) -> None:
+        self._invalidate_tile_fetch()
+        super().hideEvent(event)
+
+    def closeEvent(self, event) -> None:
+        self._invalidate_tile_fetch(clear_images=True)
+        super().closeEvent(event)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self.layer_mode == "live_radar" and self._auto_fetch_tiles:
+            self._tile_timer.start()
+
     def paintEvent(self, event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
@@ -1675,6 +1724,7 @@ class RadarRoomWorkspace(QWidget):
         self._live_loading = False
         self._live_worker_code = ""
         self._live_runnable: _LiveFramesRunnable | None = None
+        self._closed = False
         self._live_timer = QTimer(self)
         self._live_timer.setInterval(750)
         self._live_timer.timeout.connect(self._advance_live)
@@ -2163,6 +2213,8 @@ class RadarRoomWorkspace(QWidget):
 
     def refresh_live(self) -> None:
         """Load live radar frames in a background worker (never on the UI thread)."""
+        if self._closed:
+            return
         if self.layer_mode != "live_radar":
             # Explicit retry/live action from another layer switches to live radar.
             self.set_layer("live_radar")
@@ -2208,6 +2260,8 @@ class RadarRoomWorkspace(QWidget):
         QThreadPool.globalInstance().start(runnable)
 
     def _on_live_frames_ok(self, frames) -> None:
+        if self._closed:
+            return
         self._live_loading = False
         self._live_runnable = None
         if not frames:
@@ -2223,6 +2277,8 @@ class RadarRoomWorkspace(QWidget):
             pass
 
     def _on_live_frames_failed(self, message: str) -> None:
+        if self._closed:
+            return
         self._live_loading = False
         self._live_runnable = None
         self._live_frames = []
@@ -2231,11 +2287,13 @@ class RadarRoomWorkspace(QWidget):
         self._update_live_controls()
 
     def _on_live_radar_changed(self) -> None:
-        if self.layer_mode != "live_radar":
+        if self._closed:
             return
         frames = list(getattr(self.state, "live_radar_frames", None) or [])
         status = str(getattr(self.state, "live_radar_status", "") or "")
         self._live_loading = False
+        if self.layer_mode != "live_radar":
+            return
         if frames:
             self.map_view.set_live_status(status or "", error=False)
             self.set_live_frames(frames)
@@ -2243,6 +2301,8 @@ class RadarRoomWorkspace(QWidget):
             self._on_live_frames_failed(status.replace("Live radar unavailable: ", ""))
 
     def _on_app_mode_changed(self, _mode=None) -> None:
+        if self._closed:
+            return
         if self._is_live_app() and self.layer_mode == "replay":
             self.set_layer("live_radar")
             frames = list(getattr(self.state, "live_radar_frames", None) or [])
@@ -2402,6 +2462,8 @@ class RadarRoomWorkspace(QWidget):
         self.map_view.update()
 
     def _on_snapshot_changed(self) -> None:
+        if self._closed:
+            return
         if self.layer_mode == "live":
             self.inspector.set_alerts(self.state.alerts)
             self.map_view.update()
@@ -2411,6 +2473,37 @@ class RadarRoomWorkspace(QWidget):
                 if frames and not self._live_frames:
                     self.set_live_frames(frames)
                 self.map_view.update()
+
+    def hideEvent(self, event) -> None:
+        self._stop_live_playback()
+        try:
+            self._live_timer.stop()
+        except Exception:
+            pass
+        self.map_view._invalidate_tile_fetch()
+        super().hideEvent(event)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._closed:
+            return
+        if self.layer_mode == "live_radar" and self._is_live_app():
+            self.map_view._tile_timer.start()
+            if not self._live_frames and not self._live_loading:
+                self._auto_refresh_live()
+
+    def closeEvent(self, event) -> None:
+        self._closed = True
+        self._live_loading = False
+        self._live_runnable = None
+        self._stop_live_playback()
+        try:
+            self._live_timer.stop()
+        except Exception:
+            pass
+        if hasattr(self, "map_view"):
+            self.map_view._invalidate_tile_fetch(clear_images=True)
+        super().closeEvent(event)
 
     def _on_settings_changed(self) -> None:
         self.legend.update()

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 
 import numpy as np
 import pytest
@@ -424,3 +425,55 @@ def test_live_decode_failure_and_synthetic_grid_contract():
     s = sample_composite(vol, vol.scan.lat + 0.05, vol.scan.lon + 0.02)
     assert s.quality in {"measured_gate", "outside_coverage"}
     assert scan.frame_id.startswith("live-KTLX-")
+
+
+def test_live_s3_rejects_dtd_entity_and_corrupt_compression(tmp_path):
+    from mist_weather.radar.live_nexrad import LiveNexradError
+    from mist_weather.radar.live_tiles import prune_tile_cache
+
+    now = datetime(2026, 6, 19, 12, 30, tzinfo=timezone.utc)
+    bomb = (b'<?xml version="1.0"?><!DOCTYPE x [<!ENTITY a "boom">]>'
+            b'<ListBucketResult><Contents><Key>2026/06/19/KTLX/KTLX20260619_121500_V06</Key></Contents></ListBucketResult>')
+    session = _MapSession([("", _Resp(200, bomb))])
+    with pytest.raises(LiveNexradError) as exc:
+        find_latest_level2_key("KTLX", now=now, session=session)
+    assert "bad XML" in str(exc.value) or "DTD" in str(exc.value)
+
+    # Truncated compressed archives raise the typed decode error, never crash.
+    for blob in (b"\x1f\x8b\x08truncated", b"BZh9truncated"):
+        with pytest.raises(LiveNexradDecodeError):
+            decode_level2_bytes(blob, "KTLX")
+
+    # Malformed radial metadata is ignored before sweep grouping.
+    from mist_weather.radar.live_nexrad import _radials_to_volume
+    site = RadarSite("KTLX", "KTLX", 35.333, -97.278, 369.0, "OK")
+    good = {
+        "azimuth": 90.0, "elevation": 0.5, "gate_spacing_km": 1.0, "gate_count": 4,
+        "first_gate_km": 2.0, "reflectivity": np.full(4, 25.0, dtype=np.float32),
+        "radial_status": 0, "message_time": now, "vcp": 212,
+    }
+    bad = dict(good, azimuth=float("nan"), elevation=float("nan"))
+    scan = _radials_to_volume(
+        [bad, good], station_id="KTLX", site=site, scan_time=now, is_live=True,
+        station_name="KTLX", source_key="k", source_url="", max_range_km=10.0,
+        nx=8, ny=8, nz=4, z_min_km=0.5, z_max_km=5.0,
+    )
+    assert np.any(scan.volume.composite_quality == QUALITY_GATE)
+
+    # Tile disk cache pruning drops oldest files and enforces the byte budget.
+    root = tmp_path / "tiles"
+    root.mkdir(parents=True)
+    for i in range(5):
+        path = root / f"{i}.png"
+        path.write_bytes(b"x" * (i + 1))
+        os.utime(path, (1000 + i, 1000 + i))
+    assert prune_tile_cache(root, max_files=2, max_bytes=10**6) == 3
+    assert sorted(x.name for x in root.glob("*.png")) == ["3.png", "4.png"]
+    assert prune_tile_cache(root, max_files=10, max_bytes=5) == 1
+    assert sorted(x.name for x in root.glob("*.png")) == ["4.png"]
+
+
+def test_live_nexrad_truncated_bzip2_raises_decode_error():
+    with pytest.raises(LiveNexradDecodeError) as exc:
+        decode_level2_bytes(b"BZh91AY&SYtruncated", "KTLX")
+    assert "decompress" in str(exc.value).lower() or "bzip2" in str(exc.value).lower()

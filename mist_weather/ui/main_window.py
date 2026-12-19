@@ -315,6 +315,8 @@ class _GeocodeJob(QRunnable):
 class LocationDialog(QDialog):
     """Search keyless geocoding, add a location, and manage saved locations."""
 
+    searchFinished = Signal(int, object, str)
+
     def __init__(self, state, parent=None):
         super().__init__(parent)
         self.state = state
@@ -323,6 +325,8 @@ class LocationDialog(QDialog):
         self.setMinimumHeight(520)
         self._search_results: list = []
         self._geocode_jobs: set = set()
+        self._search_seq = 0
+        self.searchFinished.connect(self._on_search_finished)
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 16, 18, 14)
         root.setSpacing(10)
@@ -475,8 +479,22 @@ class LocationDialog(QDialog):
         for b in (self.home_btn, self.pin_btn, self.up_btn, self.down_btn, self.delete_btn):
             b.setEnabled(has_saved)
 
+    def _on_search_finished(self, seq: int, results, error: str = "") -> None:
+        if seq != self._search_seq:
+            return
+        self._set_search_results(results, error)
+
+    def _emit_search_finished(self, seq: int, results, error: str = "") -> None:
+        try:
+            self.searchFinished.emit(seq, results, str(error or ""))
+        except RuntimeError:
+            pass
+
     def _set_search_results(self, results, error: str = "") -> None:
-        self.search_btn.setEnabled(True)
+        try:
+            self.search_btn.setEnabled(True)
+        except RuntimeError:
+            return
         try:
             self._search_results = list(results or [])
             self.results_list.clear()
@@ -503,6 +521,8 @@ class LocationDialog(QDialog):
         if not query:
             self.status_label.setText("Type a ZIP code, city, or coordinates first.")
             return
+        self._search_seq += 1
+        seq = self._search_seq
         self.search_btn.setEnabled(False)
         self.status_label.setText(f"Searching for “{query}”…")
         self.results_list.clear()
@@ -511,7 +531,9 @@ class LocationDialog(QDialog):
         search_fn = getattr(self.state, "search_places", None)
         if callable(search_fn):
             def callback(results, error=""):
-                self._set_search_results(results, str(error or ""))
+                # state.search_places may call this from a worker signal; route
+                # through a dialog signal so widgets only change on the GUI thread.
+                self._emit_search_finished(seq, results, error)
             try:
                 search_fn(query, callback)
                 return
@@ -519,33 +541,41 @@ class LocationDialog(QDialog):
                 try:
                     res = search_fn(query)
                     if isinstance(res, list):
-                        self._set_search_results(res)
+                        self._emit_search_finished(seq, res, "")
                         return
                 except Exception as exc:  # noqa: BLE001
-                    self._set_search_results([], str(exc))
+                    self._emit_search_finished(seq, [], str(exc))
                     return
             except Exception as exc:  # noqa: BLE001
-                self._set_search_results([], str(exc))
+                self._emit_search_finished(seq, [], str(exc))
                 return
         # Fallback: run the provider geocoder off the UI thread when it exists.
         job = _GeocodeJob(query, cache=getattr(self.state, "cache", None))
         self._geocode_jobs.add(job)
         def finish(results, error):
             self._geocode_jobs.discard(job)
-            self._set_search_results(results, error)
+            self._emit_search_finished(seq, results, error)
         job.signals.done.connect(finish)
         QThreadPool.globalInstance().start(job)
         # If the provider build has no live geocoder, report it instead of hanging forever.
-        QTimer.singleShot(100, self._check_search_support)
+        QTimer.singleShot(100, lambda s=seq: self._check_search_support(s))
 
-    def _check_search_support(self) -> None:
+    def _check_search_support(self, seq: int | None = None) -> None:
+        if seq is not None and seq != self._search_seq:
+            return
         if not self.search_btn.isEnabled():
             try:
                 from ..providers import places as places_mod
                 if not hasattr(places_mod, "search_places") and not hasattr(places_mod, "geocode_place"):
-                    self._set_search_results([], "Live location search is not available in this build.")
+                    self._emit_search_finished(seq if seq is not None else self._search_seq,
+                                               [], "Live location search is not available in this build.")
             except Exception as exc:  # noqa: BLE001
-                self._set_search_results([], str(exc))
+                self._emit_search_finished(seq if seq is not None else self._search_seq, [], str(exc))
+
+    def closeEvent(self, event) -> None:
+        # Invalidate any late geocoder callback after the dialog closes.
+        self._search_seq += 1
+        super().closeEvent(event)
 
     # ---- add / manage ----
     def _add_selected(self) -> None:
@@ -596,7 +626,9 @@ class LocationDialog(QDialog):
         cfg = getattr(self.state, "config", None)
         if cfg is not None:
             try:
-                cfg.saved_locations = list(getattr(self.state, "saved_locations", cfg.saved_locations) or cfg.saved_locations)
+                saved = getattr(self.state, "saved_locations", None)
+                if saved is not None:
+                    cfg.saved_locations = list(saved)
             except Exception:
                 pass
             _safe_save_config(cfg)
@@ -662,8 +694,14 @@ class LocationDialog(QDialog):
             else:
                 cfg = getattr(self.state, "config", None)
                 if cfg is not None:
-                    cfg.saved_locations = [x for x in cfg.saved_locations if getattr(x, "id", "") != lid]
+                    cfg.saved_locations = [x for x in getattr(cfg, "saved_locations", [])
+                                            if getattr(x, "id", "") != lid]
                     _safe_save_config(cfg)
+                try:
+                    self.state.saved_locations = [x for x in self._saved_locations()
+                                                  if getattr(x, "id", "") != lid]
+                except Exception:
+                    pass
             self._populate_saved()
             self._update_buttons()
             cfg_sig = getattr(self.state, "locationsChanged", None)
@@ -717,6 +755,7 @@ class MainWindow(QMainWindow):
         self._syncing_location = False
         self._force_quit = False
         self._closed = False
+        self._ai_place_id = getattr(getattr(self.state, "place", None), "id", "")
         self.tray_icon: QSystemTrayIcon | None = None
         self.tray_menu: QMenu | None = None
         self.last_notification: tuple[str, str] | None = None
@@ -1016,7 +1055,10 @@ class MainWindow(QMainWindow):
 
     def _on_weather_busy(self, busy: bool) -> None:
         # A new location starts a fresh desk conversation; old answers name the old place.
-        if busy:
+        # Routine refreshes/polls for the same location keep the conversation.
+        current_id = getattr(getattr(self.state, "place", None), "id", "")
+        if busy and current_id != self._ai_place_id:
+            self._ai_place_id = current_id
             self.ai_pane.clear_conversation()
         self._update_freshness()
         self._update_mode()
@@ -1044,6 +1086,7 @@ class MainWindow(QMainWindow):
         self.offline_btn.blockSignals(False)
         self._update_mode()
         self._update_freshness()
+        self._apply_polling_for_mode()
 
     def _on_offline_toggled(self, checked: bool) -> None:
         self.offline_btn.setText("Offline: ON" if checked else "Offline")
@@ -1058,6 +1101,7 @@ class MainWindow(QMainWindow):
 
     def _on_config_changed(self) -> None:
         self._update_polling_intervals()
+        self._refresh_tray_visibility()
         self._update_freshness()
         self._update_tray_tooltip()
 
@@ -1272,7 +1316,7 @@ class MainWindow(QMainWindow):
                         cache.set_setting(key, values[key])
                     except Exception:
                         pass
-            for attr_name in ("ai_enabled", "ai_provider", "ai_model", "ai_timeout"):
+            for attr_name in ("ai_enabled", "ai_provider", "ai_base_url", "ai_model", "ai_timeout"):
                 try:
                     if attr_name in values:
                         setattr(self.state, attr_name, values[attr_name])
@@ -1392,7 +1436,9 @@ class MainWindow(QMainWindow):
 
     def _apply_polling_for_mode(self) -> None:
         self._ensure_poll_timers()
-        allowed = self._current_mode() != "replay" and not _truthy_env("MIST_DISABLE_POLLING")
+        allowed = (self._current_mode() != "replay"
+                   and not bool(getattr(self.state, "offline", False))
+                   and not _truthy_env("MIST_DISABLE_POLLING"))
         for timer in (self._alert_timer, self._radar_timer, self._forecast_timer):
             if allowed:
                 if not timer.isActive():
@@ -1455,6 +1501,7 @@ class MainWindow(QMainWindow):
 
     def _restore_from_tray(self) -> None:
         self.showNormal()
+        self._apply_polling_for_mode()
         self.raise_()
         self.activateWindow()
 
@@ -1681,6 +1728,11 @@ class MainWindow(QMainWindow):
         self.state.set_playing(False)
         if getattr(self.state, "_desk", None) is not None:
             self.state.cancel_ai()
+        if self._location_dialog is not None:
+            try:
+                self._location_dialog.close()
+            except RuntimeError:
+                pass
         self._stop_polling()
         cfg = getattr(self.state, "config", None)
         if (not self._force_quit and self.tray_icon is not None and self.tray_icon.isVisible()

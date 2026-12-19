@@ -82,12 +82,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.home and not os.environ.get("MIST_HOME"):
+        os.environ["MIST_HOME"] = str(Path(args.home).expanduser())
     if args.check:
         return _check()
     if args.no_3d:
         os.environ["MIST_NO_3D"] = "1"
-    if args.home and not os.environ.get("MIST_HOME"):
-        os.environ["MIST_HOME"] = str(Path(args.home).expanduser())
     from .ui.app import run_gui
 
     return run_gui(

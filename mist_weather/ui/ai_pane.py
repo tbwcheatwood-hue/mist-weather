@@ -229,7 +229,7 @@ class AnswerCard(QFrame):
     def _open_citation(self, citation) -> None:
         if citation.action == "open_url":
             if citation.url:
-                QDesktopServices.openUrl(QUrl(citation.url))
+                _open_safe_link(citation.url)
             return
         if citation.action == "show_periods":
             keys = [k for k in (citation.target or "").split(",") if k]
@@ -266,8 +266,10 @@ class AIPane(QFrame):
         self._stream_label: QLabel | None = None
         self._stream_text = ""
         self._stream_note = ""
+        self._stream_closed = False
         self._cancel_requested = False
         self._busy = False
+        self._models_request = 0
         self._last_default_base = default_ai_base_url("ollama")
         self._build()
         state.aiBusy.connect(self._on_busy)
@@ -670,33 +672,41 @@ class AIPane(QFrame):
             self.test_label.setText(error)
             return
         current_text = self.model_combo.currentText().strip()
+        self._models_request += 1
+        request_id = self._models_request
         self.test_label.setStyleSheet(f"color: {MUTED};")
         self.test_label.setText("Checking local model list…")
 
         def done(*args):
+            if request_id != self._models_request or not self.ai_check.isChecked():
+                return
             models = args[0] if args and isinstance(args[0], list) else []
-            self._models_loaded = True
-            self.model_combo.blockSignals(True)
-            self.model_combo.clear()
-            for name in models:
-                self.model_combo.addItem(name)
-            self.model_combo.setEditText(current_text or (models[0] if models else ""))
-            self.model_combo.blockSignals(False)
-            self.quick_model_combo.blockSignals(True)
-            self.quick_model_combo.clear()
-            for name in models:
-                self.quick_model_combo.addItem(name)
-            self.quick_model_combo.setEditText(current_text or (models[0] if models else ""))
-            self.quick_model_combo.blockSignals(False)
-            if models:
-                self.test_label.setStyleSheet("color: #9fc0de;")
-                self.test_label.setText(f"{len(models)} local model(s) found. Choose one, then Save.")
-                self._set_connection(True, f"Connected · {len(models)} model(s) available")
-            else:
-                msg = args[1] if len(args) > 1 else ""
-                self.test_label.setStyleSheet(f"color: {AMBER};")
-                self.test_label.setText("No model list available" + (f" ({msg})" if msg else "") + ". Start the local server or type a model name.")
-                self._set_connection(False, "No models reported" + (f" · {msg}" if msg else ""))
+            try:
+                self._models_loaded = True
+                self.model_combo.blockSignals(True)
+                self.model_combo.clear()
+                for name in models:
+                    self.model_combo.addItem(name)
+                self.model_combo.setEditText(current_text or (models[0] if models else ""))
+                self.model_combo.blockSignals(False)
+                self.quick_model_combo.blockSignals(True)
+                self.quick_model_combo.clear()
+                for name in models:
+                    self.quick_model_combo.addItem(name)
+                self.quick_model_combo.setEditText(current_text or (models[0] if models else ""))
+                self.quick_model_combo.blockSignals(False)
+                if models:
+                    self.test_label.setStyleSheet("color: #9fc0de;")
+                    self.test_label.setText(f"{len(models)} local model(s) found. Choose one, then Save.")
+                    self._set_connection(True, f"Connected · {len(models)} model(s) available")
+                else:
+                    msg = args[1] if len(args) > 1 else ""
+                    self.test_label.setStyleSheet(f"color: {AMBER};")
+                    self.test_label.setText("No model list available" + (f" ({msg})" if msg else "") + ". Start the local server or type a model name.")
+                    self._set_connection(False, "No models reported" + (f" · {msg}" if msg else ""))
+            except RuntimeError:
+                # The pane or one of its widgets was deleted while the worker ran.
+                return
 
         try:
             self.state.list_ai_models(provider, done, base_url=base_url)
@@ -797,6 +807,8 @@ class AIPane(QFrame):
         if not question or self._busy:
             return
         self._cancel_requested = False
+        self._stream_closed = False
+        self._stream_note = ""
         self._add_question(question)
         self.empty.setVisible(False)
         self.busy_label.setText("Calculating from validated data…" if not self.state.ai_enabled else "Asking the local model; validating every number…")
@@ -807,6 +819,9 @@ class AIPane(QFrame):
 
     def _on_cancel_clicked(self) -> None:
         self._cancel_requested = True
+        self._stream_closed = True
+        self._clear_stream_card()
+        self._stream_note = "Stopped — deterministic data remains available."
         self.busy_label.setText("Stopped — showing deterministic answer/sources…")
         cancel = getattr(self.state, "cancel_ai", None)
         if callable(cancel):
@@ -843,6 +858,7 @@ class AIPane(QFrame):
         self._stream_label = None
         self._stream_text = ""
         self._stream_note = ""
+        self._stream_closed = self._busy
         self.empty.setVisible(True)
 
     def _scroll_bottom(self) -> None:
@@ -857,12 +873,16 @@ class AIPane(QFrame):
             self._cancel_requested = False
         if busy:
             self._cancel_requested = False
+            self._stream_closed = False
+            self._stream_note = ""
+            self._clear_stream_card()
             self.empty.setVisible(False)
             self.cancel_btn.setText("Stop")
 
     def _on_answer(self, answer) -> None:
         self._clear_stream_card()
-        self._busy = False
+        self._stream_closed = True
+        self._on_busy(False)
         card = AnswerCard(answer, self.state)
         self._answer_cards.append(card)
         self._insert_content(card)
@@ -920,7 +940,7 @@ class AIPane(QFrame):
         text = getattr(chunk, "text", "") or ""
         error = getattr(chunk, "error", "") or ""
         if kind == "token":
-            if not text:
+            if not text or self._stream_closed:
                 return
             self.empty.setVisible(False)
             self._ensure_stream_card()
@@ -932,6 +952,9 @@ class AIPane(QFrame):
             QTimer.singleShot(20, self._scroll_bottom)
         elif kind in {"reset", "error"}:
             self._clear_stream_card()
+            if self._stream_closed:
+                return
+            self._stream_closed = True
             self._stream_note = error or text or "Model answer not used; showing deterministic answer with sources."
             self.busy_label.setText("Stopped — showing deterministic answer/sources…" if self._cancel_requested
                                     else "Model answer not used; showing deterministic answer with sources…")
@@ -947,6 +970,9 @@ class AIPane(QFrame):
             pass
 
     def _on_error(self, message: str) -> None:
+        self._clear_stream_card()
+        self._stream_closed = True
+        self._on_busy(False)
         frame = QFrame()
         frame.setObjectName("cardAlt")
         lay = QVBoxLayout(frame)

@@ -41,12 +41,28 @@ def _clean_url(base_url: str) -> tuple[str, Any, str]:
     if not base_url or not isinstance(base_url, str):
         raise ValueError("A model base URL is required.")
     raw = base_url.strip()
-    parsed = urlparse(raw)
+    if not raw or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise ValueError("Model base URL contains whitespace or control characters.")
+    try:
+        parsed = urlparse(raw)
+    except ValueError as exc:
+        raise ValueError(f"Model base URL is malformed: {exc}") from exc
     if parsed.scheme not in {"http", "https"}:
         raise ValueError("Model base URL must use http or https.")
     if parsed.username or parsed.password:
         raise ValueError("Model base URL must not include credentials.")
-    host = (parsed.hostname or "").lower()
+    if parsed.query or parsed.fragment or parsed.params:
+        raise ValueError("Model base URL must not include a query string, fragment or parameters.")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Model base URL has an invalid port: {exc}") from exc
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError("Model base URL port must be between 1 and 65535.")
+    try:
+        host = (parsed.hostname or "").lower()
+    except ValueError as exc:
+        raise ValueError(f"Model base URL has an invalid host: {exc}") from exc
     if not host:
         raise ValueError("Model base URL must include a host.")
     return raw.rstrip("/"), parsed, host
@@ -182,6 +198,8 @@ class AIAdapter:
         self._session = session
         self.api_key = (api_key or "").strip()
         self._cancel_event = threading.Event()
+        self._active_lock = threading.Lock()
+        self._active_response = None
 
     @property
     def session(self):
@@ -192,13 +210,28 @@ class AIAdapter:
         return self._session
 
     def _begin(self, cancel_event: threading.Event | None) -> threading.Event:
-        if cancel_event is not None:
-            return cancel_event
-        self._cancel_event = threading.Event()
+        self._cancel_event = cancel_event if cancel_event is not None else threading.Event()
         return self._cancel_event
+
+    def _set_active_response(self, response) -> None:
+        with self._active_lock:
+            self._active_response = response
+
+    def _clear_active_response(self, response=None) -> None:
+        with self._active_lock:
+            if response is None or self._active_response is response:
+                self._active_response = None
 
     def cancel(self) -> None:
         self._cancel_event.set()
+        with self._active_lock:
+            response = self._active_response
+        close = getattr(response, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:  # noqa: BLE001 - best-effort socket abort
+                pass
 
     def list_models(self, timeout: float | None = None) -> list[str]:
         raise NotImplementedError

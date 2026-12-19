@@ -60,10 +60,22 @@ class LMStudioAdapter(AIAdapter):
             )
         except Exception as exc:  # noqa: BLE001
             raise AdapterError(f"Could not reach {self.display_name}: {exc}") from exc
-        if getattr(resp, "status_code", 200) >= 400:
-            raise AdapterError(f"{self.display_name} returned HTTP {resp.status_code}")
-        data = resp.json()
-        return [str(m.get("id", "")) for m in data.get("data", []) if m.get("id")]
+        try:
+            if getattr(resp, "status_code", 200) >= 400:
+                raise AdapterError(f"{self.display_name} returned HTTP {resp.status_code}")
+            try:
+                data = resp.json()
+            except Exception as exc:  # noqa: BLE001 - malformed JSON from local server
+                raise AdapterError(f"{self.display_name} returned invalid JSON: {exc}") from exc
+            models = data.get("data") if isinstance(data, dict) else None
+            if not isinstance(models, list):
+                raise AdapterError(f"{self.display_name} returned an invalid model list.")
+            return [
+                str(m.get("id", "")) for m in models
+                if isinstance(m, dict) and m.get("id")
+            ]
+        finally:
+            _close(resp)
 
     def stream_chat(
         self,
@@ -101,8 +113,11 @@ class LMStudioAdapter(AIAdapter):
             _emit(callback, AIStreamChunk(kind="error", error=str(err), provider=self.provider, model=self.model))
             raise err from exc
 
+        self._set_active_response(resp)
         content: list[str] = []
         index = 0
+        saw_terminal = False
+        data_lines: list[str] = []
         try:
             if getattr(resp, "status_code", 200) >= 400:
                 body = ""
@@ -113,41 +128,20 @@ class LMStudioAdapter(AIAdapter):
                 raise AdapterError(
                     f"{self.display_name} returned HTTP {resp.status_code}{': ' + body if body else ''}"
                 )
-            try:
-                lines = resp.iter_lines(decode_unicode=True)
-            except TypeError:
-                lines = resp.iter_lines()
-            for raw_line in lines:
-                if event.is_set():
-                    raise AdapterCancelled("Model request cancelled.")
-                if time.monotonic() > deadline:
-                    raise AdapterError(f"{self.display_name} request timed out after {read_timeout:g} s.")
-                if not raw_line:
-                    continue
-                line = raw_line.decode("utf-8", errors="replace") if isinstance(raw_line, bytes) else str(raw_line)
-                line = line.strip()
-                if not line or line.startswith(":"):
-                    continue
-                if line.startswith("event:") or line.startswith("id:") or line.startswith("retry:"):
-                    continue
-                if line.startswith("data:"):
-                    line = line[5:].strip()
-                if not line:
-                    continue
-                if line == "[DONE]":
-                    break
-                try:
-                    chunk = json.loads(line)
-                except json.JSONDecodeError as exc:
-                    raise AdapterError(f"{self.display_name} returned a non-JSON stream chunk.") from exc
+
+            def process_chunk(chunk) -> bool:
+                """Apply one SSE JSON object. Return True when the stream is terminal."""
+                nonlocal index, saw_terminal
+                if not isinstance(chunk, dict):
+                    raise AdapterError(f"{self.display_name} returned a non-object stream chunk.")
                 if chunk.get("error"):
                     err_obj = chunk["error"]
                     msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
                     raise AdapterError(f"{self.display_name} error: {msg}")
-                choices = chunk.get("choices") or []
-                if not choices:
-                    continue
-                choice = choices[0] or {}
+                choices = chunk.get("choices")
+                if not isinstance(choices, list) or not choices:
+                    return False
+                choice = choices[0] if isinstance(choices[0], dict) else {}
                 delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
                 piece = delta.get("content")
                 if piece is None:
@@ -161,8 +155,80 @@ class LMStudioAdapter(AIAdapter):
                         model=self.model, index=index,
                     ))
                     index += 1
-                if choice.get("finish_reason") == "stop":
+                finish_reason = choice.get("finish_reason")
+                if finish_reason == "length":
+                    raise AdapterError(f"{self.display_name} response was truncated (finish_reason=length).")
+                if finish_reason:
+                    saw_terminal = True
+                    if finish_reason == "stop":
+                        return True
+                return False
+
+            def flush_data_lines() -> bool:
+                nonlocal saw_terminal
+                if not data_lines:
+                    return False
+                payload = "\n".join(data_lines)
+                data_lines.clear()
+                if payload.strip() == "[DONE]":
+                    saw_terminal = True
+                    return True
+                try:
+                    chunk = json.loads(payload)
+                except json.JSONDecodeError as exc:
+                    raise AdapterError(f"{self.display_name} returned a non-JSON stream chunk.") from exc
+                return process_chunk(chunk)
+
+            try:
+                lines = resp.iter_lines(decode_unicode=True)
+            except TypeError:
+                lines = resp.iter_lines()
+            for raw_line in lines:
+                if event.is_set():
+                    raise AdapterCancelled("Model request cancelled.")
+                if time.monotonic() > deadline:
+                    raise AdapterError(f"{self.display_name} request timed out after {read_timeout:g} s.")
+                if not raw_line:
+                    if flush_data_lines():
+                        break
+                    continue
+                line = raw_line.decode("utf-8", errors="replace") if isinstance(raw_line, bytes) else str(raw_line)
+                line = line.strip()
+                if not line or line.startswith(":"):
+                    continue
+                if line.startswith("event:") or line.startswith("id:") or line.startswith("retry:"):
+                    continue
+                if line.startswith("data:"):
+                    value = line[5:].strip()
+                    if not value:
+                        continue
+                    if value == "[DONE]":
+                        flush_data_lines()
+                        saw_terminal = True
+                        break
+                    data_lines.append(value)
+                    # Fast path: a complete single-line JSON event is applied now.
+                    try:
+                        chunk = json.loads("\n".join(data_lines))
+                    except json.JSONDecodeError:
+                        continue
+                    data_lines.clear()
+                    if process_chunk(chunk):
+                        break
+                    continue
+                # A bare JSON line is tolerated for simple non-SSE OpenAI servers.
+                try:
+                    chunk = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    raise AdapterError(f"{self.display_name} returned a non-JSON stream chunk.") from exc
+                if process_chunk(chunk):
                     break
+            if data_lines:
+                flush_data_lines()
+            if event.is_set():
+                raise AdapterCancelled("Model request cancelled.")
+            if not saw_terminal:
+                raise AdapterError(f"{self.display_name} stream ended before completion.")
         except AdapterError as exc:
             _emit(callback, AIStreamChunk(kind="error", error=str(exc), provider=self.provider, model=self.model))
             raise
@@ -174,6 +240,7 @@ class LMStudioAdapter(AIAdapter):
             _emit(callback, AIStreamChunk(kind="error", error=str(err), provider=self.provider, model=self.model))
             raise err from exc
         finally:
+            self._clear_active_response(resp)
             _close(resp)
 
         if event.is_set():
@@ -213,29 +280,43 @@ class LMStudioAdapter(AIAdapter):
             if event.is_set():
                 raise AdapterCancelled("Model request cancelled.") from exc
             raise AdapterError(f"{self.display_name} request failed: {exc}") from exc
-        if event.is_set():
-            raise AdapterCancelled("Model request cancelled.")
-        if getattr(resp, "status_code", 200) >= 400:
-            body = ""
-            try:
-                body = resp.text[:200]
-            except Exception:  # noqa: BLE001
-                pass
-            raise AdapterError(
-                f"{self.display_name} returned HTTP {resp.status_code}{': ' + body if body else ''}"
-            )
+        self._set_active_response(resp)
         try:
-            data = resp.json()
-        except Exception as exc:  # noqa: BLE001
-            raise AdapterError(f"{self.display_name} returned invalid JSON.") from exc
-        choices = data.get("choices") or []
-        if not choices:
-            raise AdapterError(f"{self.display_name} returned no choices.")
-        message = choices[0].get("message") or {}
-        text = str(message.get("content") or "").strip()
-        if not text:
-            raise AdapterError(f"{self.display_name} returned an empty answer.")
-        return text
+            if event.is_set():
+                raise AdapterCancelled("Model request cancelled.")
+            if getattr(resp, "status_code", 200) >= 400:
+                body = ""
+                try:
+                    body = resp.text[:200]
+                except Exception:  # noqa: BLE001
+                    pass
+                raise AdapterError(
+                    f"{self.display_name} returned HTTP {resp.status_code}{': ' + body if body else ''}"
+                )
+            try:
+                data = resp.json()
+            except Exception as exc:  # noqa: BLE001
+                if event.is_set():
+                    raise AdapterCancelled("Model request cancelled.") from exc
+                raise AdapterError(f"{self.display_name} returned invalid JSON.") from exc
+            if not isinstance(data, dict):
+                raise AdapterError(f"{self.display_name} returned invalid JSON.")
+            choices = data.get("choices")
+            if not isinstance(choices, list) or not choices:
+                raise AdapterError(f"{self.display_name} returned no choices.")
+            choice = choices[0] if isinstance(choices[0], dict) else {}
+            message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
+            text = str(message.get("content") or "").strip()
+            if not text:
+                raise AdapterError(f"{self.display_name} returned an empty answer.")
+            return text
+        except (HTTPException, OSError) as exc:
+            if event.is_set():
+                raise AdapterCancelled("Model request cancelled.") from exc
+            raise AdapterError(f"{self.display_name} request failed: {exc}") from exc
+        finally:
+            self._clear_active_response(resp)
+            _close(resp)
 
 
 def _close(resp) -> None:

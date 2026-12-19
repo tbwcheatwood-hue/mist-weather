@@ -1,8 +1,10 @@
 """2D QPainter fallback for Storm Lab when OpenGL 3.3 is not available.
 
 It uses the same public API and signals as VolumeRenderWidget, draws the real
-vertical slice from the offline pack with the coverage mask intact, and supports
-click-to-inspect and slice dragging.
+vertical slice from the offline/live volume with the coverage mask intact, and
+adds an obsidian viewport, range-ring baseplate inset, altitude ticks, cell
+motion vectors/cones and lightning flash halos. Click-to-inspect and slice
+dragging work exactly as in the GL view.
 """
 from __future__ import annotations
 
@@ -22,12 +24,21 @@ from PySide6.QtGui import (
     QPainter,
     QPainterPath,
     QPen,
+    QPolygonF,
     QRadialGradient,
 )
 from PySide6.QtWidgets import QWidget
 
-from ..contracts import DerivedVolume, QUALITY_GATE, QUALITY_GRIDDED, QUALITY_NONE
-from ..radar.colormap import legend_entries
+from ..contracts import (
+    DerivedVolume,
+    LightningStrike,
+    QUALITY_GATE,
+    QUALITY_GRIDDED,
+    QUALITY_NONE,
+    StormCellTrack,
+)
+from ..radar.colormap import colorbar_stops_hex, legend_entries
+from ..radar.storm_cells import destination_point, format_cell_badge
 from . import (
     AMBER,
     INK_NAVY,
@@ -42,9 +53,22 @@ from . import (
     world_to_data_fracs,
 )
 
+OBSIDIAN = "#090d14"
+PANEL = "#101722"
+ACCENT = "#2dd4bf"
+LIGHTNING = "#e0f2fe"
+
 
 def _f(v: float) -> QPointF:
     return QPointF(float(v))
+
+
+def _flash_intensity(strike: LightningStrike, decay_seconds: float = 0.45) -> float:
+    try:
+        age = max(0.0, float(strike.age_seconds))
+    except (TypeError, ValueError):
+        age = 999.0
+    return float(math.exp(-age / max(1e-3, decay_seconds)))
 
 
 def slice_rgba_axis(volume: DerivedVolume, fraction: float, *, axis: str = "lat",
@@ -83,7 +107,7 @@ def slice_rgba_axis(volume: DerivedVolume, fraction: float, *, axis: str = "lat"
 
 
 class FallbackSliceWidget(QWidget):
-    """QPainter-only vertical slice. No OpenGL, no GPU assumptions."""
+    """QPainter-only vertical slice with obsidian baseplate/tactical overlays."""
 
     pointPicked = Signal(float, float, float)
     frameRendered = Signal(float)
@@ -122,6 +146,13 @@ class FallbackSliceWidget(QWidget):
         self._press_fraction = 0.5
         self._moved = False
         self.last_frame_ms = 0.0
+        # Severe-tactical overlays (shared API with VolumeRenderWidget).
+        self._storm_cells: list[StormCellTrack] = []
+        self._lightning_strikes: list[LightningStrike] = []
+        self._lightning_flashes: list[tuple[float, float, float]] = []
+        self._show_cells = True
+        self._show_lightning = True
+        self._rhi_clip = False
         self.gl_info = {
             "adapter": "QPainter 2D fallback",
             "renderer": "QPainter 2D fallback",
@@ -204,6 +235,8 @@ class FallbackSliceWidget(QWidget):
             "fps": self._fps,
             "paint_ms_median": statistics.median(self._paint_samples) if self._paint_samples else self.last_frame_ms,
             "last_frame_ms": self.last_frame_ms,
+            "cells": len(self._storm_cells),
+            "lightning": len(self._lightning_strikes),
         }
 
     def set_cinematic(self, enabled: bool) -> None:
@@ -215,19 +248,70 @@ class FallbackSliceWidget(QWidget):
     def cinematic(self) -> bool:
         return self._cinematic
 
+    def set_storm_cells(self, cells: list[StormCellTrack] | None) -> None:
+        self._storm_cells = list(cells or [])
+        self.update()
+
+    def storm_cells(self) -> list[StormCellTrack]:
+        return list(self._storm_cells)
+
+    def set_lightning_strikes(self, strikes: list[LightningStrike] | None) -> None:
+        self._lightning_strikes = list(strikes or [])
+        self.update()
+
+    def set_lightning_flashes(self, flashes: list[tuple[float, float, float]] | None) -> None:
+        clean: list[tuple[float, float, float]] = []
+        for item in flashes or []:
+            try:
+                clean.append((float(item[0]), float(item[1]), float(item[2])))
+            except (TypeError, ValueError, IndexError):
+                continue
+        self._lightning_flashes = clean[:8]
+        self.update()
+
+    def lightning_strikes(self) -> list[LightningStrike]:
+        return list(self._lightning_strikes)
+
+    def set_show_lightning(self, enabled: bool) -> None:
+        self._show_lightning = bool(enabled)
+        self.update()
+
+    def show_lightning(self) -> bool:
+        return self._show_lightning
+
+    def set_show_cell_cones(self, enabled: bool) -> None:
+        self._show_cells = bool(enabled)
+        self.update()
+
+    def show_cell_cones(self) -> bool:
+        return self._show_cells
+
+    def set_rhi_clip(self, enabled: bool) -> None:
+        self._rhi_clip = bool(enabled)
+        self.update()
+
+    def rhi_clip(self) -> bool:
+        return self._rhi_clip
+
     def preset_view(self, name: str) -> None:
-        # The fallback is a fixed 2D cross-section; presets are accepted for API
-        # compatibility and only affect the compass hint.
         presets = {
             "orbit": CameraState(-38.0, 24.0, 1.0),
+            "perspective": CameraState(-38.0, 24.0, 1.0),
             "overhead": CameraState(0.0, 82.0, 1.0),
+            "north": CameraState(0.0, 20.0, 1.0),
+            "west": CameraState(-90.0, 20.0, 1.0),
             "side": CameraState(-80.0, 6.0, 1.0),
+            "vertical": CameraState(0.0, 7.0, 1.0),
+            "vertical_cross_section": CameraState(0.0, 7.0, 1.0),
         }
-        self._camera = presets.get(str(name).lower(), presets["orbit"]).copy()
+        key = str(name).lower()
+        self._camera = presets.get(key, presets["orbit"]).copy()
+        if key in {"vertical", "vertical_cross_section"}:
+            self._rhi_clip = True
         self.update()
 
     def reset_view(self) -> None:
-        self.preset_view("orbit")
+        self.preset_view("perspective")
 
     def set_selected_point(self, lat: float | None, lon: float | None, z_km: float | None) -> None:
         if lat is None or lon is None or z_km is None:
@@ -292,7 +376,6 @@ class FallbackSliceWidget(QWidget):
             self._press_pos = event.position()
             self._press_fraction = self._slice_fraction
             self._moved = False
-            # The bottom edge line of the slice is the drag handle.
             rect = self._slice_rect()
             if abs(event.position().y() - rect.bottom()) <= 14:
                 self._drag_mode = "slice"
@@ -324,18 +407,158 @@ class FallbackSliceWidget(QWidget):
             return
         super().mouseReleaseEvent(event)
 
+    # ---- tactical overlays -------------------------------------------
+    def _geo_to_screen(self, lat: float, lon: float, rect: QRectF, *, z_km: float | None = None) -> QPointF | None:
+        vol = self._volume
+        if vol is None:
+            return None
+        if self._slice_axis == "lon":
+            xf = (float(lat) - vol.lat_min) / max(1e-9, vol.lat_max - vol.lat_min)
+            zf = 0.0
+        else:
+            xf = (float(lon) - vol.lon_min) / max(1e-9, vol.lon_max - vol.lon_min)
+            zf = 0.0
+        if not (-0.05 <= xf <= 1.05):
+            return None
+        z_val = vol.z_min_km if z_km is None else float(z_km)
+        yf = (z_val - vol.z_min_km) / max(1e-9, vol.z_max_km - vol.z_min_km)
+        return QPointF(rect.left() + xf * rect.width(), rect.bottom() - max(0.0, min(1.0, yf)) * rect.height())
+
+    def _paint_tactical_overlays(self, p: QPainter, rect: QRectF) -> None:
+        vol = self._volume
+        if vol is None:
+            return
+        w, h = self.width(), self.height()
+        # Plan-view range-ring baseplate mini inset with cells and lightning.
+        inset_r = 58.0
+        centre = QPointF(w - 182.0, 112.0)
+        if w > 640:
+            p.save()
+            p.setPen(QPen(QColor(45, 212, 191, 70), 1.0))
+            p.setBrush(QColor(10, 17, 26, 185))
+            p.drawEllipse(centre, inset_r, inset_r)
+            for frac in (1 / 3, 2 / 3, 1.0):
+                p.setPen(QPen(QColor(45, 212, 191, 55), 1.0))
+                p.setBrush(Qt.NoBrush)
+                p.drawEllipse(centre, inset_r * frac, inset_r * frac)
+            p.setPen(QPen(QColor(148, 178, 212, 38), 1.0))
+            for ang in range(0, 360, 30):
+                rad = math.radians(ang)
+                p.drawLine(centre, QPointF(centre.x() + inset_r * math.sin(rad), centre.y() - inset_r * math.cos(rad)))
+            # Plot helper: lat/lon relative to volume bounds into the disc.
+            def plot(lat: float, lon: float, *, offset_x: float = 0.0, offset_y: float = 0.0) -> QPointF:
+                fx = (float(lon) - vol.lon_min) / max(1e-9, vol.lon_max - vol.lon_min) * 2.0 - 1.0
+                fy = (float(lat) - vol.lat_min) / max(1e-9, vol.lat_max - vol.lat_min) * 2.0 - 1.0
+                return QPointF(centre.x() + fx * inset_r * 0.88 + offset_x, centre.y() - fy * inset_r * 0.88 + offset_y)
+
+            if self._show_cells:
+                for cell in self._storm_cells:
+                    cone = list(getattr(cell, "cone_polygon", []) or [])
+                    if len(cone) >= 3:
+                        poly = QPolygonF([plot(la, lo) for la, lo in cone])
+                        p.setPen(QPen(QColor(45, 212, 191, 120), 1.0, Qt.DashLine))
+                        p.setBrush(QColor(45, 212, 191, 32))
+                        p.drawPolygon(poly)
+                    cpt = plot(cell.centroid_lat, cell.centroid_lon)
+                    if float(cell.speed_mph or 0.0) > 0.5:
+                        end_lat, end_lon = destination_point(
+                            cell.centroid_lat, cell.centroid_lon,
+                            float(cell.heading_deg or 0.0),
+                            min(30.0, max(5.0, float(cell.speed_mph) * 0.9)),
+                        )
+                        p.setPen(QPen(QColor(45, 212, 191, 220), 1.6))
+                        p.drawLine(cpt, plot(end_lat, end_lon))
+                    p.setPen(QPen(QColor(9, 13, 20), 1.0))
+                    p.setBrush(QColor(245, 158, 11, 235))
+                    p.drawEllipse(cpt, 3.4, 3.4)
+            if self._show_lightning:
+                now_t = time.monotonic()
+                for lat, lon, inten in self._lightning_flashes[:8]:
+                    pt = plot(lat, lon)
+                    alpha = int(max(0, min(255, 235 * float(inten))))
+                    pulse = 0.7 + 0.3 * math.sin(now_t * 18.0)
+                    p.setBrush(Qt.NoBrush)
+                    p.setPen(QPen(QColor(56, 189, 248, int(alpha * 0.6)), 1.2))
+                    p.drawEllipse(pt, 3.0 + 5.0 * (1.0 - float(inten)) * pulse, 3.0 + 5.0 * (1.0 - float(inten)) * pulse)
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(QColor(224, 242, 254, min(255, alpha + 20)))
+                    p.drawEllipse(pt, 1.8, 1.8)
+                for strike in self._lightning_strikes[-24:]:
+                    inten = _flash_intensity(strike)
+                    if inten <= 0.04:
+                        continue
+                    pt = plot(strike.lat, strike.lon)
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(QColor(56, 189, 248, int(200 * inten)))
+                    p.drawEllipse(pt, 1.6 + 1.4 * inten, 1.6 + 1.4 * inten)
+            p.setPen(QColor(MUTED))
+            f = QFont(); f.setPointSize(7); f.setBold(True); p.setFont(f)
+            p.drawText(QRectF(centre.x() - inset_r, centre.y() + inset_r + 2, inset_r * 2, 14),
+                       Qt.AlignHCenter, "BASE REFLECTIVITY PLATE · 25/50/75 NM")
+            p.restore()
+
+        # Cell badges and cones projected onto the slice base.
+        if self._show_cells:
+            for cell in self._storm_cells:
+                base = self._geo_to_screen(cell.centroid_lat, cell.centroid_lon, rect)
+                if base is None:
+                    continue
+                if len(getattr(cell, "cone_polygon", []) or []) >= 3:
+                    pts = [self._geo_to_screen(la, lo, rect) for la, lo in cell.cone_polygon]
+                    pts = [q for q in pts if q is not None]
+                    if len(pts) >= 3:
+                        p.setPen(QPen(QColor(45, 212, 191, 100), 1.0, Qt.DashLine))
+                        p.setBrush(QColor(45, 212, 191, 24))
+                        p.drawPolygon(QPolygonF(pts))
+                p.setPen(QPen(QColor(9, 13, 20), 1.2))
+                p.setBrush(QColor(245, 158, 11, 230))
+                p.drawEllipse(base, 3.8, 3.8)
+                badge = format_cell_badge(cell)
+                f = QFont(); f.setPointSize(7); f.setBold(True); p.setFont(f)
+                fm = p.fontMetrics()
+                bw = fm.horizontalAdvance(badge) + 10
+                brect = QRectF(max(rect.left(), min(rect.right() - bw, base.x() - bw / 2)),
+                               max(rect.top() + 4, base.y() - 24), bw, 17)
+                p.setPen(QPen(QColor(45, 212, 191, 110), 1.0))
+                p.setBrush(QColor(10, 18, 28, 205))
+                p.drawRoundedRect(brect, 4.0, 4.0)
+                p.setPen(QColor(TEXT))
+                p.drawText(brect, Qt.AlignCenter, badge)
+
+        # Lightning halos / bolts on the slice.
+        if self._show_lightning:
+            now_t = time.monotonic()
+            flashes = list(self._lightning_flashes[:8])
+            for strike in self._lightning_strikes[-16:]:
+                inten = _flash_intensity(strike)
+                if inten > 0.05:
+                    flashes.append((strike.lat, strike.lon, inten))
+            for lat, lon, inten in flashes[:12]:
+                pt = self._geo_to_screen(lat, lon, rect)
+                if pt is None or inten <= 0.02:
+                    continue
+                alpha = int(max(0, min(255, 235 * float(inten))))
+                pulse = 0.75 + 0.25 * math.sin(now_t * 18.0)
+                p.setBrush(Qt.NoBrush)
+                p.setPen(QPen(QColor(56, 189, 248, int(alpha * 0.6)), 1.3))
+                p.drawEllipse(pt, 4.0 + 9.0 * (1.0 - float(inten)) * pulse, 4.0 + 9.0 * (1.0 - float(inten)) * pulse)
+                p.setPen(QPen(QColor(224, 242, 254, alpha), 1.4))
+                p.drawLine(pt, QPointF(pt.x(), pt.y() - 16.0 - 30.0 * float(inten)))
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(224, 242, 254, min(255, alpha + 20)))
+                p.drawEllipse(pt, 2.2, 2.2)
+
     # ---- painting -----------------------------------------------------
     def paintEvent(self, event) -> None:
-        import time
-
         t0 = time.perf_counter()
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.TextAntialiasing, True)
         w, h = self.width(), self.height()
         bg = QLinearGradient(0, 0, 0, h)
-        bg.setColorAt(0.0, QColor("#0a1624"))
-        bg.setColorAt(0.55, QColor("#0b1320"))
-        bg.setColorAt(1.0, QColor("#070d16"))
+        bg.setColorAt(0.0, QColor("#0c1420"))
+        bg.setColorAt(0.55, QColor("#080e17"))
+        bg.setColorAt(1.0, QColor(OBSIDIAN))
         p.fillRect(self.rect(), QBrush(bg))
 
         self._paint_chrome(p, w, h)
@@ -351,12 +574,12 @@ class FallbackSliceWidget(QWidget):
 
         self._rebuild_slice()
         rect = self._slice_rect()
-        p.fillRect(rect, QColor("#040910"))
+        p.fillRect(rect, QColor("#050a11"))
 
         # Unknown-space hatch behind the radar image.
         p.save()
         p.setClipRect(rect)
-        pen = QPen(QColor(120, 145, 170, 22)); pen.setWidth(1)
+        pen = QPen(QColor(120, 145, 170, 20)); pen.setWidth(1)
         p.setPen(pen)
         step = 14
         y = rect.top() - rect.width()
@@ -367,17 +590,17 @@ class FallbackSliceWidget(QWidget):
         p.restore()
 
         if self._rgba is not None:
-            # slice_rgba stores row 0 at z_min (lowest height). Screen Y grows
-            # downward, so flip vertically to match the 0-18 km axis.
             rgba = np.ascontiguousarray(self._rgba[::-1])
             nz, nx = rgba.shape[:2]
             img = QImage(rgba.data, nx, nz, nx * 4, QImage.Format_RGBA8888).copy()
             p.setRenderHint(QPainter.SmoothPixmapTransform, True)
             p.drawImage(rect, img)
 
-        # Slice border and label.
-        p.setPen(QPen(QColor(AMBER), 1.6))
+        # RHI cross-section panel frame with glowing amber/red rim.
         p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor(245, 158, 11, 70), 4.0))
+        p.drawRect(rect)
+        p.setPen(QPen(QColor(AMBER), 1.6))
         p.drawRect(rect)
         p.setPen(QColor(AMBER))
         small = QFont(); small.setPointSize(8); small.setBold(True); p.setFont(small)
@@ -391,18 +614,28 @@ class FallbackSliceWidget(QWidget):
         if self._threshold_dbz > -900.0:
             plane_txt += f"   ·   ≥ {self._threshold_dbz:g} dBZ"
         p.drawText(rect.left() + 8, rect.top() + 16, plane_txt)
+        if self._rhi_clip:
+            p.setPen(QColor(ACCENT))
+            p.drawText(rect.right() - 170, rect.top() + 16, "RHI CUT-PLANE ACTIVE")
 
-        # Axes: height MSL and horizontal coordinate.
+        # Axes: height MSL and horizontal coordinate with 5 km MSL ticks.
         axis = QFont(); axis.setPointSize(8); p.setFont(axis)
         p.setPen(QColor(MUTED))
-        for i in range(7):
-            km = 18.0 * i / 6.0
-            yy = rect.bottom() - (i / 6.0) * rect.height()
+        z_span = max(1e-6, vol.z_max_km - vol.z_min_km)
+        for km in (0.0, 5.0, 10.0, 15.0):
+            if km > vol.z_max_km + 0.5:
+                continue
+            yf = max(0.0, min(1.0, (km - vol.z_min_km) / z_span))
+            yy = rect.bottom() - yf * rect.height()
+            p.setPen(QPen(QColor(148, 178, 212, 70), 1.0, Qt.DotLine))
+            p.drawLine(QPointF(rect.left(), yy), QPointF(rect.right(), yy))
+            p.setPen(QColor(MUTED))
             p.drawLine(QPointF(rect.left() - 5, yy), QPointF(rect.left(), yy))
-            p.drawText(QRectF(8, yy - 9, rect.left() - 16, 18), Qt.AlignRight | Qt.AlignVCenter, f"{km:.0f} km")
+            p.drawText(QRectF(8, yy - 9, rect.left() - 16, 18), Qt.AlignRight | Qt.AlignVCenter, f"{int(km)} km")
         for i in range(5):
             xf = i / 4.0
             xx = rect.left() + xf * rect.width()
+            p.setPen(QColor(MUTED))
             p.drawLine(QPointF(xx, rect.bottom()), QPointF(xx, rect.bottom() + 5))
             if lon_axis:
                 latv = vol.lat_min + xf * (vol.lat_max - vol.lat_min)
@@ -415,7 +648,7 @@ class FallbackSliceWidget(QWidget):
 
         # Elevation slice lock line (horizontal plane marker).
         if self._elevation_km is not None:
-            zf = (self._elevation_km - vol.z_min_km) / max(1e-6, vol.z_max_km - vol.z_min_km)
+            zf = (self._elevation_km - vol.z_min_km) / z_span
             zf = max(0.0, min(1.0, zf))
             ey = rect.bottom() - zf * rect.height()
             p.setPen(QPen(QColor(AMBER), 1.4, Qt.DashLine))
@@ -429,14 +662,14 @@ class FallbackSliceWidget(QWidget):
             lat_s, lon_s, z_s = self._selected
             if lon_axis:
                 xf = (lat_s - vol.lat_min) / max(1e-9, vol.lat_max - vol.lat_min)
-                yf = (z_s - vol.z_min_km) / max(1e-9, vol.z_max_km - vol.z_min_km)
+                yf = (z_s - vol.z_min_km) / z_span
             else:
                 xf, yf, _ = world_to_data_fracs(vol, lat_s, lon_s, z_s)
             px = rect.left() + xf * rect.width()
             py = rect.bottom() - yf * rect.height()
             if rect.contains(QPointF(px, py)):
                 p.setBrush(Qt.NoBrush)
-                p.setPen(QPen(QColor(AMBER), 2.0))
+                p.setPen(QPen(QColor(ACCENT), 2.0))
                 p.drawEllipse(QPointF(px, py), 7, 7)
                 p.drawLine(QPointF(px - 12, py), QPointF(px + 12, py))
                 p.drawLine(QPointF(px, py - 12), QPointF(px, py + 12))
@@ -444,6 +677,7 @@ class FallbackSliceWidget(QWidget):
         if self._cinematic:
             self._paint_cinematic_clouds(p, rect)
 
+        self._paint_tactical_overlays(p, rect)
         self._paint_legend(p, w, h)
         p.end()
         now_ts = time.perf_counter()
@@ -460,7 +694,7 @@ class FallbackSliceWidget(QWidget):
 
     def _paint_chrome(self, p: QPainter, w: int, h: int) -> None:
         f = QFont(); f.setPointSize(9); f.setBold(True); p.setFont(f)
-        p.setPen(QColor(AMBER))
+        p.setPen(QColor(ACCENT))
         view = "CINEMATIC VIEW" if self._cinematic else "DATA VIEW"
         label = f"{self._mode_label}  ·  {view} (2D FALLBACK)"
         p.drawText(18, 28, label)
@@ -469,6 +703,24 @@ class FallbackSliceWidget(QWidget):
         vol = self._volume
         station = (vol.scan.station if vol is not None else "KTLX")
         p.drawText(18, 46, f"{station} reflectivity · dBZ · click the slice to inspect · drag the amber slice base to move it")
+        # Top status chips for lightning and tracked cells.
+        chips: list[tuple[str, str]] = []
+        if self._show_lightning and self._lightning_strikes:
+            chips.append((f"LTG {len(self._lightning_strikes)} STRIKES", LIGHTNING))
+        if self._show_cells and self._storm_cells:
+            chips.append((f"{len(self._storm_cells)} TRACKED CELLS", ACCENT))
+        x = w - 20.0
+        cf = QFont(); cf.setPointSize(7); cf.setBold(True); p.setFont(cf)
+        fm = p.fontMetrics()
+        for text, color in reversed(chips):
+            tw = fm.horizontalAdvance(text) + 14
+            x -= tw
+            p.setPen(QPen(QColor(color), 1.0))
+            p.setBrush(QColor(10, 18, 28, 190))
+            p.drawRoundedRect(QRectF(x, 10, tw, 17), 8, 8)
+            p.setPen(QColor(color))
+            p.drawText(QRectF(x, 10, tw, 17), Qt.AlignCenter, text)
+            x -= 6
 
     def _paint_cinematic_clouds(self, p: QPainter, rect: QRectF) -> None:
         p.save()
@@ -489,26 +741,33 @@ class FallbackSliceWidget(QWidget):
         p.restore()
 
     def _paint_legend(self, p: QPainter, w: int, h: int) -> None:
-        entries = legend_entries(False)
-        x = w - 104
-        top = max(72, h * 0.2)
-        bar_h = min(250, h - top - 90)
-        step_h = bar_h / len(entries)
+        # Matching 10-75 dBZ vertical dark-mode colorbar with smooth stops.
+        stops = colorbar_stops_hex()
+        bar_top = max(76.0, h * 0.2)
+        bar_h = max(80.0, min(260.0, h - bar_top - 80.0))
+        x = w - 80.0
         f = QFont(); f.setPointSize(8); f.setBold(True); p.setFont(f)
         p.setPen(QColor(TEXT))
-        p.drawText(x - 8, top - 24, "Reflectivity")
+        p.drawText(int(x - 10), int(bar_top - 24), "Reflectivity")
         f2 = QFont(); f2.setPointSize(8); p.setFont(f2)
         p.setPen(QColor(MUTED))
-        p.drawText(x - 8, top - 10, "dBZ")
-        for i, (dbz, color) in enumerate(entries):
-            y = top + bar_h - (i + 1) * step_h
-            p.fillRect(QRectF(x, y, 16, step_h + 0.5), QColor(color))
-            if dbz in (10, 25, 40, 55, 70):
-                p.setPen(QColor(TEXT))
-                p.drawText(x + 23, y + step_h + 1, str(dbz))
-        p.setPen(QPen(QColor(255, 255, 255, 35), 1))
+        p.drawText(int(x - 10), int(bar_top - 10), "dBZ")
+        grad = QLinearGradient(0, bar_top, 0, bar_top + bar_h)
+        lo_dbz, hi_dbz = stops[0][0], stops[-1][0]
+        for dbz_value, hex_color in stops:
+            t = 1.0 - (dbz_value - lo_dbz) / max(1e-6, hi_dbz - lo_dbz)
+            grad.setColorAt(max(0.0, min(1.0, t)), QColor(hex_color))
+        p.setPen(Qt.NoPen)
+        p.setBrush(QBrush(grad))
+        p.drawRoundedRect(QRectF(x, bar_top, 14.0, bar_h), 2.0, 2.0)
         p.setBrush(Qt.NoBrush)
-        p.drawRect(QRectF(x, top, 16, bar_h))
+        p.setPen(QPen(QColor(148, 178, 212, 80), 1.0))
+        p.drawRoundedRect(QRectF(x, bar_top, 14.0, bar_h), 2.0, 2.0)
+        p.setPen(QColor(TEXT))
+        for tick in (10, 20, 30, 40, 50, 60, 75):
+            t = 1.0 - (tick - lo_dbz) / max(1e-6, hi_dbz - lo_dbz)
+            yy = bar_top + max(0.0, min(1.0, t)) * bar_h
+            p.drawText(int(x + 20), int(yy + 3), str(tick))
 
 
-__all__ = ["FallbackSliceWidget"]
+__all__ = ["FallbackSliceWidget", "slice_rgba_axis"]

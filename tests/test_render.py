@@ -394,3 +394,209 @@ def test_gl_widget_live_control_api_without_context(volume):
     assert tele["slice_axis"] == "lon" and tele["threshold_dbz"] == 20.0
     w.set_volume(None)
     w.deleteLater()
+
+
+# ---- volumetric lightning, RHI clip-plane, cell cones & control deck ------
+def test_gl_shader_declares_raymarch_lightning_and_clip_plane_uniforms():
+    from mist_weather.render.gl_volume import FRAGMENT_SHADER, VERTEX_SHADER
+
+    assert "#version 330 core" in FRAGMENT_SHADER and "#version 330 core" in VERTEX_SHADER
+    for token in (
+        "uVolume", "uSlice", "uSteps", "uDensity", "uExposure", "uBaseRadius",
+        "uLightningCount", "uLightningPos[8]", "uLightningIntensity[8]",
+        "uShowLightning", "uClipEnabled", "uClipPlane", "uShowBaseplate",
+    ):
+        assert token in FRAGMENT_SHADER, token
+    # Beer-Lambert style front-to-back compositing and hash ray jitter exist.
+    assert "trans" in FRAGMENT_SHADER and "hash31" in FRAGMENT_SHADER
+    # Presets include the required camera set.
+    for key in ("perspective", "north", "west", "vertical", "orbit_lock"):
+        assert key in VolumeRenderWidget.PRESETS
+
+
+def test_gl_widget_lightning_cells_and_rhi_clip_api(volume):
+    _qapp()
+    from mist_weather.contracts import LightningStrike, StormCellTrack
+    from mist_weather.radar.storm_cells import destination_point
+
+    w = VolumeRenderWidget()
+    w.resize(800, 520)
+    w.set_volume(volume)
+    nlat, nlon = destination_point(35.41, -97.44, 120.0, 14.0)
+    cell = StormCellTrack(
+        cell_id="KTLX-01", centroid_lat=35.41, centroid_lon=-97.44,
+        peak_dbz=64.0, echo_top_km=12.5, speed_mph=28.0, heading_deg=120.0,
+        track_points=[(nlat, nlon, 15.0)], cone_polygon=[(35.41, -97.44), (nlat, nlon), (35.45, -97.35)],
+        eta_minutes=22.0, closest_approach_nm=4.0,
+    )
+    strike = LightningStrike(strike_id="s1", lat=35.42, lon=-97.45, age_seconds=0.05, is_replay=False)
+    w.set_storm_cells([cell])
+    w.storm_cells()
+    w.set_lightning_strikes([strike])
+    w.set_lightning_flashes([(35.42, -97.45, 0.9), (35.44, -97.40, 0.4)])
+    assert len(w.lightning_strikes()) == 1
+    assert len(w.storm_cells()) == 1
+    w.set_show_lightning(False)
+    assert w.show_lightning() is False
+    w.set_show_cell_cones(False)
+    assert w.show_cell_cones() is False
+    w.set_show_lightning(True)
+    w.set_show_cell_cones(True)
+    w.set_rhi_clip(True)
+    assert w.rhi_clip() is True
+    # Vertical preset enables the hardware RHI cut-plane (snaps offscreen).
+    w.preset_view("vertical")
+    assert w.rhi_clip() is True and abs(w.camera().pitch_deg - 7.0) < 1e-6
+    w.set_rhi_clip(False)
+    # Flash collection caps at 8 and survives empty/None inputs.
+    w.set_lightning_flashes([(35.4, -97.4, 0.5)] * 12)
+    flashes = w._collect_flashes()
+    assert len(flashes) == 8
+    w.set_lightning_flashes(None)
+    w.set_storm_cells(None)
+    w.set_lightning_strikes(None)
+    assert len(w._collect_flashes()) == 8
+    tele = w.telemetry()
+    assert tele["cells"] == 0 and tele["lightning"] == 0 and "preset" in tele
+    w.set_volume(None)
+    w.deleteLater()
+
+
+def test_fallback_tactical_overlays_render_cells_cones_and_lightning(volume):
+    _qapp()
+    from mist_weather.contracts import LightningStrike, StormCellTrack
+    from mist_weather.radar.storm_cells import StormCellTracker
+
+    w = FallbackSliceWidget()
+    w.resize(1100, 700)
+    w.set_volume(volume)
+    tracker = StormCellTracker("KTLX")
+    cells = tracker.update(volume, location=(35.34, -97.49))
+    assert cells, "the offline volume has convective cores to track"
+    w.set_storm_cells(cells)
+    w.set_lightning_strikes([
+        LightningStrike("a", 35.41, -97.44, age_seconds=0.1),
+        LightningStrike("b", 35.39, -97.50, age_seconds=4.0),
+    ])
+    w.set_lightning_flashes([(35.41, -97.44, 0.95)])
+    assert len(w.storm_cells()) == len(cells)
+    assert len(w.lightning_strikes()) == 2
+    img_on = w.grab().toImage()
+    assert not img_on.isNull()
+    colors = set()
+    for x in range(80, 1040, 24):
+        for y in range(60, 640, 24):
+            colors.add(img_on.pixel(x, y))
+    assert len(colors) > 30
+    # Toggling overlays off changes the tactical chrome but still paints cleanly.
+    w.set_show_lightning(False)
+    w.set_show_cell_cones(False)
+    img_off = w.grab().toImage()
+    assert not img_off.isNull()
+    assert img_off != img_on
+    # RHI cross-section (longitude axis) with RHI cut-plane active.
+    w.set_show_lightning(True)
+    w.set_show_cell_cones(True)
+    w.set_slice_axis("lon")
+    w.preset_view("vertical")
+    assert w.rhi_clip() is True
+    w.set_volume(None)
+    assert not w.grab().toImage().isNull()
+    w.deleteLater()
+
+
+def test_colorbar_and_storm_lab_tactical_hooks_controls_transport(volume, tmp_path, monkeypatch):
+    _qapp()
+    monkeypatch.setenv("MIST_DISABLE_POLLING", "1")
+    monkeypatch.setenv("MIST_DISABLE_TRAY", "1")
+    monkeypatch.setenv("MIST_DISABLE_NOTIFY", "1")
+    monkeypatch.setenv("MIST_DISABLE_LIVE_RADAR", "1")
+    monkeypatch.setenv("MIST_DISABLE_LIVE_TILES", "1")
+    from mist_weather.contracts import LightningStrike, StormCellTrack
+    from mist_weather.providers.places import SAMPLE_PLACE
+    from mist_weather.radar.storm_cells import StormCellTracker
+    from mist_weather.state import AppState
+    from mist_weather.ui.storm_lab import ColorbarWidget, StormLabWorkspace
+
+    bar = ColorbarWidget()
+    bar.resize(400, 26)
+    bar.set_threshold(35.0)
+    assert not bar.grab().toImage().isNull()
+    bar.deleteLater()
+
+    state = AppState(home=tmp_path, offline=True, place_id=SAMPLE_PLACE.id)
+    lab = StormLabWorkspace(state)
+    lab.resize(1320, 900)
+    lab.show()
+    _wait(80)
+    try:
+        # Deck controls and colourbar.
+        assert lab.threshold_slider.minimum() == 15 and lab.threshold_slider.maximum() == 75
+        lab.threshold_slider.setValue(35)
+        assert lab.threshold_dbz == 35.0 and lab.threshold_label.text() == "35 dBZ"
+        assert lab.colorbar._threshold == 35.0
+        assert "RENDERER:" in lab.renderer_label.text()
+        assert "SOFTWARE FALLBACK" in lab.renderer_label.text()
+        for key in ("perspective", "north", "west", "vertical", "orbit_lock"):
+            assert key in lab.camera_buttons
+        lab.camera_buttons["north"].click()
+        assert lab.camera_buttons["north"].property("active") == "true"
+        lab.camera_buttons["vertical"].click()
+        assert lab.fallback_widget.rhi_clip() is True
+        lab.camera_buttons["perspective"].click()
+
+        # Tactical overlay hooks feed both viewport widgets.
+        cells = StormCellTracker("KTLX").update(volume, location=SAMPLE_PLACE.lat)
+        cells = StormCellTracker("KTLX").update(volume, location=(SAMPLE_PLACE.lat, SAMPLE_PLACE.lon))
+        lab.set_storm_cells(cells)
+        assert lab.storm_cells() == cells and lab.fallback_widget.storm_cells() == cells
+        strikes = [LightningStrike("x1", 35.41, -97.44, age_seconds=0.05)]
+        lab.set_lightning_strikes(strikes)
+        assert lab.fallback_widget.lightning_strikes() == strikes
+        lab.set_lightning_flashes([(35.41, -97.44, 0.9)])
+        assert lab.fallback_widget._lightning_flashes
+        lab.lightning_chip.setChecked(False)
+        assert lab.fallback_widget.show_lightning() is False
+        lab.lightning_chip.setChecked(True)
+        lab.cones_chip.setChecked(False)
+        assert lab.fallback_widget.show_cell_cones() is False
+        lab.cones_chip.setChecked(True)
+
+        # Renderer readout for the workstation footer.
+        lab.set_frame_rate(60.4)
+        assert lab.renderer_mode() == "software_fallback"
+        assert lab.renderer_text() == "SOFTWARE FALLBACK (60.4 FPS)"
+        lab.set_frame_rate(None)
+
+        # Transport: scrubber drives the shared cursor and enters replay.
+        current_widget = lab._active_view()
+        lab.source_combo.setCurrentIndex(lab.source_combo.findData("replay"))
+        _wait(40)
+        n_frames = len(state.cursor.frames)
+        assert lab.timeline_slider.maximum() == max(0, n_frames - 1)
+        assert lab.timeline_slider.isEnabled() and lab.play_btn.isEnabled()
+        lab.timeline_slider.setValue(2)
+        _wait(40)
+        assert state.cursor.index == 2
+        assert lab._historical_mode is True
+        assert lab.transport_time_label.text()
+        # Speed buttons retime the shared play timer.
+        base = state._play_timer.interval()
+        lab.speed_buttons[2.0].click()
+        assert state._play_timer.interval() < base
+        lab.speed_buttons[1.0].click()
+        assert "2D FALLBACK" in lab.render_pill.text()
+        img = lab.grab().toImage()
+        assert not img.isNull() and img.width() == 1320
+        # Missing frame (gap) clears cells without raising.
+        gap_idx = next((i for i, f in enumerate(state.cursor.frames) if f.missing), None)
+        if gap_idx is not None:
+            lab.timeline_slider.setValue(gap_idx)
+            _wait(40)
+            assert lab.fallback_widget.storm_cells() == []
+    finally:
+        state._play_timer.stop()
+        state._weather_token += 1
+        state._ai_token += 1
+        lab.close()
+        lab.deleteLater()

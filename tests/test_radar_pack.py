@@ -478,3 +478,199 @@ def test_live_nexrad_truncated_bzip2_raises_decode_error():
     with pytest.raises(LiveNexradDecodeError) as exc:
         decode_level2_bytes(b"BZh91AY&SYtruncated", "KTLX")
     assert "decompress" in str(exc.value).lower() or "bzip2" in str(exc.value).lower()
+
+
+# ---- severe-tactical overlays: storm-cell tracking & lightning ------------
+from types import SimpleNamespace  # noqa: E402
+from datetime import datetime, timezone  # noqa: E402
+
+from mist_weather.contracts import AppMode, LightningStrike, StormCellTrack  # noqa: E402
+from mist_weather.radar.lightning import (  # noqa: E402
+    LightningBuffer,
+    LightningFeed,
+    apply_replay_discharges,
+    parse_feed_payload,
+    replay_discharges,
+)
+from mist_weather.radar.storm_cells import (  # noqa: E402
+    StormCellTracker,
+    build_cone_polygon,
+    build_track_points,
+    closest_approach,
+    destination_point,
+    detect_cores,
+    format_cell_badge,
+    haversine_nm,
+    heading_cardinal,
+    initial_bearing_deg,
+)
+
+
+def _blob_volume(lat_c: float, lon_c: float, peak_dbz: float = 64.0, *, nz: int = 12):
+    """Small synthetic volume with one convective core, for tracker math tests."""
+    ny = nx = 41
+    lat_min, lat_max = lat_c - 0.4, lat_c + 0.4
+    lon_min, lon_max = lon_c - 0.5, lon_c + 0.5
+    yy = np.linspace(lat_min, lat_max, ny, dtype=np.float32)[:, None]
+    xx = np.linspace(lon_min, lon_max, nx, dtype=np.float32)[None, :]
+    r2 = ((yy - lat_c) / 0.07) ** 2 + ((xx - lon_c) / 0.09) ** 2
+    comp = (peak_dbz * np.exp(-r2 * 0.9)).astype(np.float32)
+    comp[comp < 8.0] = np.nan
+    quality = np.where(np.isfinite(comp), QUALITY_GATE, QUALITY_NONE).astype(np.uint8)
+    dbz = np.full((nz, ny, nx), np.nan, dtype=np.float32)
+    for iz in range(nz):
+        scale = max(0.0, 1.0 - iz / max(1, nz - 1) * 0.75)
+        layer = comp * scale
+        layer[layer < 15.0] = np.nan
+        dbz[iz] = layer
+    return SimpleNamespace(
+        composite_dbz=comp, composite_quality=quality, dbz=dbz,
+        quality=np.broadcast_to(quality, (nz, ny, nx)).copy(),
+        lat_min=lat_min, lat_max=lat_max, lon_min=lon_min, lon_max=lon_max,
+        z_min_km=0.5, z_max_km=18.0, nz=nz, ny=ny, nx=nx,
+        dx_km=2.0, dy_km=2.0, dz_km=1.5, frame_id=f"test-{lat_c:.3f}-{lon_c:.3f}",
+        scan=SimpleNamespace(station="KTLX", is_live=False),
+    )
+
+
+def test_geo_and_cell_tracking_math_stable_ids_and_cones():
+    lat, lon = 35.50, -97.50
+    assert haversine_nm(lat, lon, lat, lon) == pytest.approx(0.0, abs=1e-9)
+    dlat, dlon = destination_point(lat, lon, 90.0, 10.0)
+    assert haversine_nm(lat, lon, dlat, dlon) == pytest.approx(10.0, rel=1e-3)
+    assert initial_bearing_deg(lat, lon, dlat, dlon) == pytest.approx(90.0, abs=0.5)
+    assert heading_cardinal(45.0) == "NE" and heading_cardinal(180.0) == "S"
+
+    pts = build_track_points(lat, lon, 30.0, 45.0)
+    assert [p[2] for p in pts] == [15.0, 30.0, 45.0, 60.0]
+    cone = build_cone_polygon(lat, lon, 30.0, 45.0)
+    assert len(cone) == 10
+    # Cone widens downwind: last pair is farther apart than the first.
+    first_w = haversine_nm(cone[0][0], cone[0][1], cone[-1][0], cone[-1][1])
+    mid = len(cone) // 2  # 5 left points + 5 right points; index 5 is 60m right
+    last_w = haversine_nm(cone[4][0], cone[4][1], cone[5][0], cone[5][1])
+    assert last_w > first_w
+
+    # Moving east at 30 mph toward a location 10 NM east: ETA ~20 minutes.
+    eta, closest = closest_approach(35.0, -97.0, 30.0, 90.0, 35.0, -96.82)
+    assert eta is not None and 5.0 < eta < 45.0
+    assert closest is not None and closest < 3.0
+    # Stationary cell has no ETA; a cell moving away never gets closer.
+    assert closest_approach(35.0, -97.0, 0.0, 90.0, 35.0, -96.9) == (None, pytest.approx(haversine_nm(35.0, -97.0, 35.0, -96.9)))
+    away_eta, _ = closest_approach(35.0, -97.0, 30.0, 90.0, 35.0, -97.2)
+    assert away_eta is None
+
+    # Tracker assigns stable <RADAR>-NN ids across frames and bounded motion.
+    tracker = StormCellTracker("KFTG")
+    t0 = datetime(2026, 6, 19, 12, 0, tzinfo=timezone.utc)
+    t1 = datetime(2026, 6, 19, 12, 5, tzinfo=timezone.utc)
+    v0 = _blob_volume(35.50, -97.50)
+    # Move the core ~4 NM east-north-east in 5 minutes (about 48 mph).
+    nlat, nlon = destination_point(35.50, -97.50, 75.0, 4.0)
+    v1 = _blob_volume(nlat, nlon)
+    frames0 = tracker.update(v0, scan_time=t0, location=(35.52, -97.42))
+    frames1 = tracker.update(v1, scan_time=t1, location=(35.52, -97.42))
+    assert [c.cell_id for c in frames0] == ["KFTG-01"]
+    assert [c.cell_id for c in frames1] == ["KFTG-01"]
+    c0, c1 = frames0[0], frames1[0]
+    assert c0.peak_dbz >= 55.0 and c0.echo_top_km > 2.0
+    assert c1.speed_mph == pytest.approx(48.0, abs=6.0)
+    assert c1.heading_deg == pytest.approx(75.0, abs=6.0)
+    assert len(c1.track_points) == 4 and len(c1.cone_polygon) == 10
+    assert c1.closest_approach_nm is not None
+    assert "KFTG-01" in format_cell_badge(c1) and "dBZ" in format_cell_badge(c1)
+    # A second, unrelated core gets the next sequential id.
+    v_far = _blob_volume(35.85, -97.10, 58.0)
+    frames2 = tracker.update(v_far, scan_time=datetime(2026, 6, 19, 12, 10, tzinfo=timezone.utc))
+    assert "KFTG-02" in [c.cell_id for c in frames2]
+    # Empty/no-volume input never raises.
+    assert detect_cores(None) == []
+    assert tracker.update(None) == []
+
+
+def test_lightning_buffer_decay_range_and_replay_scoping(first_volume):
+    now = 1_700_000_000.0
+    buf = LightningBuffer(center_lat=35.30, center_lon=-97.50, range_nm=150.0, clock=lambda: now)
+    assert buf.add_strike(35.4, -97.4, now - 950.0, "old") is None      # outside 15-min window
+    assert buf.add_strike(30.0, -90.0, now - 2.0, "far") is None        # outside 150 NM range
+    s_old = buf.add_strike(35.4, -97.4, now - 60.0, "old", now=now)
+    s_new = buf.add_strike(35.5, -97.3, now - 0.1, "new", now=now)
+    assert s_old is not None and s_new is not None
+    assert s_new.age_seconds == pytest.approx(0.1, abs=0.01)
+    snap = buf.snapshot(now=now)
+    assert [s.strike_id for s in snap] == ["old", "new"]
+    # Flash pulses decay exponentially (~450 ms) and are capped to 8.
+    flashes = buf.active_flashes(now=now + 0.05)
+    assert len(flashes) == 1  # the 60 s old strike has fully decayed
+    assert flashes[0][0] == pytest.approx(35.5) and flashes[0][2] > 0.6
+    buf.add_strike(35.5, -97.3, now + 0.05, "f1", now=now + 0.05)
+    buf.add_strike(35.5, -97.3, now + 0.40, "f2", now=now + 0.05)
+    late = buf.active_flashes(now=now + 0.50)
+    assert 0.0 < late[0][2] < 1.0
+    # 9 fresh strikes -> at most 8 flashes, brightest first.
+    for i in range(9):
+        buf.add_strike(35.3 + i * 0.01, -97.4, now + 0.75, f"b{i}", now=now + 0.75)
+    top = buf.active_flashes(now=now + 0.80)
+    assert len(top) == 8 and all(top[i][2] >= top[i + 1][2] for i in range(7))
+
+    # Rolling window expires strikes once they age out.
+    assert buf.snapshot(now=now + 1000.0) == []
+    assert len(buf) == 0
+
+    # Replay-only deterministic discharges derived from >= 55 dBZ cores.
+    r1 = replay_discharges(first_volume, "KTLX", now=now)
+    r2 = replay_discharges(first_volume, "KTLX", now=now)
+    assert len(r1) >= 1 and all(s.is_replay for s in r1)
+    assert [s.strike_id for s in r1] == [s.strike_id for s in r2]
+    assert [(round(s.lat, 5), round(s.lon, 5)) for s in r1] == [(round(s.lat, 5), round(s.lon, 5)) for s in r2]
+    assert replay_discharges(None, "KTLX", now=now) == []
+    # A weak volume with no >= 55 dBZ cores produces no replay strikes.
+    weak = _blob_volume(35.5, -97.5, peak_dbz=40.0)
+    assert replay_discharges(weak, "KTLX", now=now) == []
+
+    # Feed: live payloads are dropped in replay mode; replay volumes are scoped.
+    live_clock = lambda: now  # noqa: E731
+    feed = LightningFeed(buffer=LightningBuffer(clock=live_clock), clock=live_clock)
+    feed.set_radar_id("KTLX")
+    feed.set_replay_volume(first_volume)
+    assert feed.count(now=now) == 0  # not in replay mode -> no fabricated strikes
+    feed.set_mode(AppMode.REPLAY)
+    made = feed.set_replay_volume(first_volume, now=now)
+    assert len(made) >= 1 and feed.count(now=now) == len(made)
+    assert feed._ingest({"lat": 35.4, "lon": -97.4, "time": now, "id": "live"}) == 0
+    assert all(s.is_replay for s in feed.snapshot(now=now))
+    # Switching back to live clears replay strikes.
+    feed.set_mode(AppMode.LIVE)
+    assert feed.count(now=now) == 0
+
+    # Payload parser handles JSON, batches and simple text lines.
+    assert parse_feed_payload('{"lat": 35.1, "lon": -97.1, "time": 1700000000, "id": 7}')[0]["lat"] == 35.1
+    assert len(parse_feed_payload({"strikes": [{"lat": 35, "lon": -97}, {"lat": 36, "lon": -98}]})) == 2
+    assert parse_feed_payload("1700000000 35.1 -97.1 42")[0]["id"] == "42"
+    assert parse_feed_payload("garbage") == []
+
+    # Unreachable connector: feed backs off without raising or blocking the caller.
+    import time as _time
+
+    attempts = []
+
+    def failing_connector(url):
+        attempts.append(url)
+        raise OSError("network unreachable")
+
+    bad = LightningFeed(
+        buffer=LightningBuffer(clock=lambda: _time.time()),
+        connector=failing_connector,
+        clock=lambda: _time.time(),
+    )
+    bad.start()
+    assert bad._thread is not None
+    deadline = _time.monotonic() + 2.0
+    while not attempts and _time.monotonic() < deadline:
+        _time.sleep(0.01)
+    assert attempts, "feed should attempt the connector in its background thread"
+    assert bad.reconnect_count >= 1
+    assert bad.status in {"backoff", "connecting", "stopped"}
+    bad.stop(timeout=1.0)
+    assert not bad.is_running
+    assert bad.last_error

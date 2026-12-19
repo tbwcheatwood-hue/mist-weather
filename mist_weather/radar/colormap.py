@@ -1,26 +1,50 @@
-"""Reflectivity colour scale, in dBZ. Used by 2D maps, the GL volume and legends."""
+"""Reflectivity colour scale, in dBZ. Used by 2D maps, the GL volume and legends.
+
+Dark-mode atmospheric grading: slate-blue -> cyan-teal -> emerald -> yellow ->
+molten orange -> crimson -> magenta, with a smooth threshold alpha ramp so weak
+echoes fade in gracefully instead of popping.
+"""
 from __future__ import annotations
 
 import numpy as np
 
 from ..contracts import QUALITY_GATE, QUALITY_GRIDDED
 
-# (dBZ, (R, G, B)) stops. Low values are deep blue; severe cores run to magenta.
+# (dBZ, (R, G, B)) stops. Low values are deep slate-blue; severe cores run to magenta.
 DBZ_STOPS: list[tuple[float, tuple[int, int, int]]] = [
-    (-30.0, (10, 18, 40)),
-    (-10.0, (20, 40, 90)),
-    (0.0, (22, 85, 150)),
-    (10.0, (0, 150, 205)),
-    (20.0, (0, 172, 130)),
-    (30.0, (80, 195, 70)),
-    (40.0, (244, 222, 50)),
-    (50.0, (250, 140, 25)),
-    (60.0, (235, 48, 40)),
-    (70.0, (190, 40, 150)),
-    (80.0, (246, 165, 240)),
+    (-30.0, (10, 16, 30)),
+    (-10.0, (20, 38, 76)),
+    (0.0, (24, 72, 128)),
+    (10.0, (24, 148, 196)),
+    (20.0, (20, 184, 166)),
+    (30.0, (40, 190, 110)),
+    (40.0, (214, 222, 64)),
+    (50.0, (250, 150, 34)),
+    (60.0, (238, 58, 52)),
+    (70.0, (196, 44, 168)),
+    (80.0, (246, 178, 244)),
+]
+
+# Dark-mode palette used for the 10-75 dBZ legend and bar.
+COLORMAP_STOPS: list[tuple[float, tuple[int, int, int]]] = [
+    (10.0, (24, 148, 196)),
+    (15.0, (20, 176, 178)),
+    (20.0, (20, 184, 166)),
+    (25.0, (38, 186, 132)),
+    (30.0, (64, 194, 96)),
+    (40.0, (214, 222, 64)),
+    (50.0, (250, 150, 34)),
+    (55.0, (248, 92, 36)),
+    (60.0, (238, 58, 52)),
+    (65.0, (212, 44, 118)),
+    (70.0, (196, 44, 168)),
+    (75.0, (222, 96, 226)),
 ]
 
 LEGEND_STEPS = [5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70]
+COLORBAR_TICKS = [10, 20, 30, 40, 50, 60, 75]
+ALPHA_RAMP_DBZ = (-5.0, 22.0)
+
 ACCESSIBLE_STOPS: list[tuple[float, tuple[int, int, int]]] = [
     (-30.0, (8, 12, 30)),
     (0.0, (26, 60, 120)),
@@ -52,18 +76,37 @@ def dbz_to_rgb(dbz: np.ndarray | float, accessible: bool = False) -> np.ndarray:
     return out
 
 
+def dbz_alpha_strength(dbz: np.ndarray | float) -> np.ndarray:
+    """Smooth 0..1 opacity ramp for a reflectivity value (dark-mode grading)."""
+    arr = np.nan_to_num(np.asarray(dbz, dtype=np.float32), nan=-30.0)
+    lo, hi = ALPHA_RAMP_DBZ
+    t = np.clip((arr - lo) / max(1e-6, hi - lo), 0.0, 1.0)
+    # Smoothstep so the outer mist skirts fade in without a hard edge.
+    return (t * t * (3.0 - 2.0 * t)).astype(np.float32)
+
+
+def volume_alpha_strength(dbz: np.ndarray | float) -> np.ndarray:
+    """Density profile for the 3D raymarcher (soft skirts, dense cores)."""
+    arr = np.nan_to_num(np.asarray(dbz, dtype=np.float32), nan=-30.0)
+    t = np.clip((arr - 5.0) / 55.0, 0.0, 1.0)
+    return np.power(t, 1.55).astype(np.float32)
+
+
 def dbz_to_rgba_volume(dbz: np.ndarray, quality: np.ndarray, accessible: bool = False) -> np.ndarray:
     """RGBA8 volume for the GL ray marcher. Alpha 0 = unknown space."""
     rgb = dbz_to_rgb(dbz, accessible=accessible)
     rgba = np.zeros(rgb.shape[:3] + (4,), dtype=np.uint8)
     rgba[..., :3] = rgb
     q = np.asarray(quality)
-    strength = np.clip((np.nan_to_num(dbz, nan=-30.0) + 5.0) / 22.0, 0.16, 1.0)
+    # Volume alpha profile: translucent misty skirts (15-30 dBZ) and dense
+    # glowing cores (55-75 dBZ) so the raymarcher builds a soft cloud.
+    t = np.clip((np.nan_to_num(dbz, nan=-30.0) - 5.0) / 55.0, 0.0, 1.0)
+    strength = np.power(t, 1.55).astype(np.float32)
     alpha = np.zeros(dbz.shape, dtype=np.float32)
     gate = q == QUALITY_GATE
     gridded = q == QUALITY_GRIDDED
-    alpha[gate] = (0.88 * strength)[gate]
-    alpha[gridded] = (0.58 * strength)[gridded]
+    alpha[gate] = (0.94 * strength)[gate]
+    alpha[gridded] = (0.60 * strength)[gridded]
     rgba[..., 3] = np.clip(alpha * 255.0, 0, 255).astype(np.uint8)
     return rgba
 
@@ -88,3 +131,32 @@ def legend_entries(accessible: bool = False) -> list[tuple[int, str]]:
         rgb = [int(np.interp(step, xs, [s[1][c] for s in stops])) for c in range(3)]
         entries.append((step, "#%02x%02x%02x" % tuple(rgb)))
     return entries
+
+
+def colorbar_stops_hex() -> list[tuple[float, str]]:
+    """Return the 10-75 dBZ stops as CSS hex strings for Qt gradients."""
+    return [(float(dbz), "#%02x%02x%02x" % rgb) for dbz, rgb in COLORMAP_STOPS]
+
+
+def sample_dbz_color(dbz: float, *, min_dbz: float = 10.0, max_dbz: float = 75.0) -> str:
+    """Hex colour for one dBZ value along the dark-mode palette."""
+    xs = np.array([s[0] for s in COLORMAP_STOPS], dtype=np.float32)
+    rgb = [int(np.interp(float(dbz), xs, [s[1][c] for s in COLORMAP_STOPS])) for c in range(3)]
+    return "#%02x%02x%02x" % tuple(rgb)
+
+
+__all__ = [
+    "ACCESSIBLE_STOPS",
+    "ALPHA_RAMP_DBZ",
+    "COLORMAP_STOPS",
+    "COLORBAR_TICKS",
+    "DBZ_STOPS",
+    "LEGEND_STEPS",
+    "colorbar_stops_hex",
+    "dbz_alpha_strength",
+    "dbz_to_rgb",
+    "dbz_to_rgba_image",
+    "dbz_to_rgba_volume",
+    "legend_entries",
+    "sample_dbz_color",
+]

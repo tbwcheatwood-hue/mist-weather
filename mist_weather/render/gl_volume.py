@@ -1,11 +1,14 @@
-"""OpenGL 3.3 ray-marched reflectivity viewport for Storm Lab.
+"""OpenGL 3.3 GPU ray-marched volumetric reflectivity viewport for Storm Lab.
 
-The renderer is a single fullscreen-triangle fragment shader. It ray-marches a
-RGBA8 3D texture built from the offline pack's reflectivity and coverage mask,
-draws a crack-free 2D vertical slice texture at the chosen latitude, and puts a
-procedural ground plane under the box. Data View keeps the instrument colours
-clean; Cinematic View adds lighting and illustrative clouds that are labelled
-as illustrative by the overlay.
+A single fullscreen-triangle fragment shader ray-marches a smooth RGBA8 3D
+texture built from the reflectivity volume and coverage mask. It uses
+front-to-back Beer-Lambert compositing with hash ray jittering, gradient /
+ambient-occlusion shading, lightning-flash subsurface scattering uniforms,
+a hardware RHI cut-plane, and a dark radar baseplate with range rings and
+azimuth spokes.
+
+QPainter overlays add altitude ticks, tracked storm-cell motion vectors and
+forecast cones, cell badges and lightning halos on top of the GL frame.
 
 If an OpenGL 3.3 core context cannot be created, ``rendererFailed`` is emitted
 once and the caller should switch to ``FallbackSliceWidget``.
@@ -18,17 +21,19 @@ import time
 from collections import deque
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, QTimer, Qt, Signal
 from PySide6.QtGui import (
+    QBrush,
     QColor,
     QFont,
     QGuiApplication,
     QPainter,
+    QPainterPath,
     QPen,
-    QRadialGradient,
+    QPolygonF,
     QSurfaceFormat,
-    QVector2D,
     QVector3D,
+    QVector4D,
 )
 from PySide6.QtOpenGL import (
     QOpenGLFunctions_3_3_Core,
@@ -39,8 +44,9 @@ from PySide6.QtOpenGL import (
 )
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 
-from ..contracts import DerivedVolume
+from ..contracts import DerivedVolume, LightningStrike, StormCellTrack
 from ..radar.colormap import dbz_to_rgba_volume, legend_entries
+from ..radar.storm_cells import destination_point, format_cell_badge, haversine_nm
 from . import (
     AMBER,
     MUTED,
@@ -52,6 +58,9 @@ from . import (
     slice_latitude,
     slice_rgba,
 )
+
+ACCENT_HEX = "#2dd4bf"
+LIGHTNING_HEX = "#e0f2fe"
 
 VERTEX_SHADER = """
 #version 330 core
@@ -79,18 +88,36 @@ uniform vec3 uBoxMax;
 uniform float uTanHalfFov;
 uniform float uAspect;
 uniform float uFloorY;
+uniform float uBaseRadius;
 uniform float uSliceZ;
 uniform float uSliceAxis;
 uniform float uTime;
 uniform float uCinematic;
 uniform float uVolumeGain;
+uniform float uDensity;
 uniform float uSliceAlpha;
 uniform float uSteps;
+uniform float uExposure;
+uniform float uClipEnabled;
+uniform vec4 uClipPlane;          // xyz normal, w offset: keep dot(p, n) + w <= 0
 uniform int uHasVolume;
 uniform int uHasSlice;
+uniform int uLightningCount;
+uniform vec3 uLightningPos[8];
+uniform float uLightningIntensity[8];
+uniform int uShowLightning;
+uniform int uShowBaseplate;
 
 float hash21(vec2 p) {
-    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+float hash31(vec3 p) {
+    p = fract(p * 0.1031);
+    p += dot(p, p.yzx + 33.33);
+    return fract((p.x + p.y) * p.z);
 }
 
 float vnoise(vec2 p) {
@@ -106,35 +133,55 @@ float vnoise(vec2 p) {
 
 vec3 skyColor(vec3 d) {
     float h = clamp(d.y * 0.5 + 0.5, 0.0, 1.0);
-    vec3 low = vec3(0.11, 0.16, 0.21);
-    vec3 mid = vec3(0.035, 0.065, 0.10);
-    vec3 top = vec3(0.012, 0.026, 0.048);
+    vec3 low = vec3(0.055, 0.082, 0.125);
+    vec3 mid = vec3(0.022, 0.040, 0.064);
+    vec3 top = vec3(0.008, 0.016, 0.030);
     vec3 c = mix(mix(low, mid, smoothstep(0.46, 0.56, h)), top, smoothstep(0.56, 0.96, h));
     if (uCinematic > 0.5) {
         vec3 sunDir = normalize(vec3(0.55, 0.36, -0.75));
         float sun = pow(max(dot(d, sunDir), 0.0), 20.0);
-        c += vec3(1.0, 0.55, 0.24) * sun * 0.5;
-        float haze = pow(1.0 - abs(d.y), 6.0) * 0.10;
-        c += vec3(0.38, 0.30, 0.22) * haze;
+        c += vec3(1.0, 0.55, 0.24) * sun * 0.35;
+        float haze = pow(1.0 - abs(d.y), 6.0) * 0.07;
+        c += vec3(0.30, 0.26, 0.22) * haze;
     }
     return c;
 }
 
-vec3 floorColor(vec2 p) {
+vec3 terrainColor(vec2 p) {
     float broad = vnoise(p * 0.055);
     float detail = vnoise(p * 0.22 + 11.0);
-    float ridge = vnoise(vec2(p.x * 0.09 + 3.0, p.y * 0.035));
-    vec3 green = vec3(0.035, 0.070, 0.060);
-    vec3 earth = vec3(0.085, 0.105, 0.078);
-    vec3 c = mix(green, earth, clamp(broad * 0.75 + detail * 0.25, 0.0, 1.0));
-    c += vec3(0.035, 0.040, 0.036) * smoothstep(0.55, 0.85, ridge);
-    vec2 kmFine = p / 1.0;
-    vec2 kmGrid = p / 5.0;
-    float fine = smoothstep(0.485, 0.5, max(abs(fract(kmFine.x) - 0.5), abs(fract(kmFine.y) - 0.5)));
-    float grid = smoothstep(0.478, 0.5, max(abs(fract(kmGrid.x) - 0.5), abs(fract(kmGrid.y) - 0.5)));
-    c = mix(c, vec3(0.16, 0.20, 0.21), fine * 0.28);
-    c = mix(c, vec3(0.30, 0.36, 0.36), grid * 0.42);
+    vec3 slate = vec3(0.020, 0.038, 0.056);
+    vec3 earth = vec3(0.048, 0.062, 0.070);
+    vec3 c = mix(slate, earth, clamp(broad * 0.7 + detail * 0.3, 0.0, 1.0));
     return c;
+}
+
+vec3 baseplateColor(vec2 p) {
+    // Dark circular radar baseplate with topographic contour, 25/50/75 NM
+    // concentric range rings and 12 radial azimuth spokes.
+    float r = length(p);
+    float radius = max(1.0, uBaseRadius);
+    float rn = r / radius;
+    float disc = 1.0 - smoothstep(0.95, 1.0, rn);
+    float broad = vnoise(p * 0.045);
+    vec3 c = mix(vec3(0.022, 0.040, 0.056), vec3(0.040, 0.060, 0.072), broad);
+    // Subtle topographic contour bands.
+    float contour = abs(fract(rn * 8.0 + vnoise(p * 0.06) * 0.9) - 0.5);
+    c += vec3(0.018, 0.032, 0.042) * smoothstep(0.10, 0.0, contour) * 0.45;
+    // Range rings at 25, 50, 75 NM (one third spacing out to the plate edge).
+    float rn3 = rn * 3.0;
+    float ringLine = abs(fract(rn3 + 0.5) - 0.5);
+    float ringMask = smoothstep(0.020, 0.0, ringLine) * smoothstep(0.02, 0.06, rn);
+    c = mix(c, vec3(0.20, 0.72, 0.68), ringMask * 0.62);
+    // Thin azimuth spokes every 30 degrees (angular distance in world units).
+    float ang = atan(p.x, p.y);
+    float sectorPos = abs(fract((ang + 3.14159265) / 6.2831853 * 12.0 + 0.5) - 0.5);
+    float angularDist = sectorPos * (6.2831853 / 12.0) * max(rn, 0.06);
+    float spokeMask = smoothstep(0.008, 0.0, angularDist) * smoothstep(0.16, 0.22, rn) * step(rn, 0.97);
+    c = mix(c, vec3(0.16, 0.52, 0.52), spokeMask * 0.38);
+    // Outer rim.
+    c = mix(c, vec3(0.20, 0.78, 0.72), smoothstep(0.018, 0.0, abs(rn - 0.97)) * 0.65);
+    return c * disc;
 }
 
 void main() {
@@ -144,24 +191,32 @@ void main() {
 
     vec3 col = skyColor(rd);
 
-    // Ground plane with an analytic grid and procedural terrain, fading to haze.
+    // Baseplate / ground plane.
     if (rd.y < -0.0005) {
         float tf = (uFloorY - ro.y) / rd.y;
         if (tf > 0.0) {
             vec2 p = ro.xz + rd.xz * tf;
             float radius = length(p);
-            float inside = 1.0 - smoothstep(135.0, 230.0, radius);
-            vec3 ground = floorColor(p);
+            float inside = 1.0 - smoothstep(uBaseRadius * 1.15, uBaseRadius * 1.9, radius);
+            vec3 ground = terrainColor(p) * 0.75;
+            if (uShowBaseplate == 1) {
+                float discMix = 1.0 - smoothstep(uBaseRadius * 0.95, uBaseRadius * 1.02, radius);
+                ground = mix(ground, baseplateColor(p), discMix);
+            }
             float fog = exp(-tf * 0.0075);
-            vec3 hazeCol = mix(vec3(0.07, 0.10, 0.13), vec3(0.20, 0.17, 0.13), uCinematic * 0.35);
+            vec3 hazeCol = mix(vec3(0.030, 0.045, 0.065), vec3(0.10, 0.09, 0.08), uCinematic * 0.30);
             vec3 floorMix = mix(hazeCol, ground, fog);
             col = mix(col, floorMix, inside * smoothstep(-0.0005, -0.03, rd.y));
+        } else if (uShowBaseplate == 1) {
+            col = mix(col, skyColor(vec3(rd.x, -abs(rd.y), rd.z)), 0.25);
         }
     }
 
-    vec4 acc = vec4(0.0);
+    vec3 acc = vec3(0.0);
+    float trans = 1.0;
     float t0 = 0.0;
     float t1 = -1.0;
+    vec3 lightDir = normalize(vec3(-0.42, 0.84, 0.34));
 
     if (uHasVolume == 1) {
         vec3 inv = 1.0 / rd;
@@ -174,29 +229,92 @@ void main() {
         if (tx > max(tn, 0.0)) {
             t0 = max(tn, 0.0);
             t1 = tx;
-            float dt = (t1 - t0) / max(1.0, uSteps);
-            float jitter = hash21(gl_FragCoord.xy + vec2(uTime * 0.0, 0.0));
-            float t = t0 + dt * jitter;
-            for (int i = 0; i < 160; i++) {
-                if (float(i) >= uSteps || t > t1 || acc.a > 0.985) break;
-                vec3 p = ro + rd * t;
-                vec3 uvw = (p - uBoxMin) / (uBoxMax - uBoxMin);
-                vec4 s = texture(uVolume, uvw);
-                float a = s.a * uVolumeGain;
-                if (a > 0.0035) {
-                    vec3 c = s.rgb;
-                    if (uCinematic > 0.5) {
-                        float rim = clamp(1.15 - uvw.y, 0.0, 1.0);
-                        c = mix(c, c * vec3(1.16, 1.04, 0.92) + vec3(0.11, 0.065, 0.025) * rim, 0.7);
-                    } else {
-                        c *= 0.94 + 0.14 * uvw.y;
-                    }
-                    acc.rgb += (1.0 - acc.a) * a * c;
-                    acc.a += (1.0 - acc.a) * a;
+            // Clip the ray interval against the hardware RHI cut-plane.
+            if (uClipEnabled > 0.5) {
+                float dn = dot(rd, uClipPlane.xyz);
+                float doff = dot(ro, uClipPlane.xyz) + uClipPlane.w;
+                if (abs(dn) < 1e-6) {
+                    if (doff > 0.0) { t1 = -1.0; }
+                } else {
+                    float tc = -doff / dn;
+                    if (dn > 0.0) { t1 = min(t1, tc); } else { t0 = max(t0, tc); }
                 }
-                t += dt;
             }
-            col = col * (1.0 - acc.a) + acc.rgb;
+            if (t1 > t0) {
+                float steps = max(24.0, uSteps);
+                float dt = (t1 - t0) / steps;
+                // Blue-noise-like hash jitter eliminates slice banding.
+                float jitter = hash31(vec3(gl_FragCoord.xy, floor(uTime * 24.0)));
+                float t = t0 + dt * jitter;
+                vec3 boxSize = max(uBoxMax - uBoxMin, vec3(1e-4));
+                vec3 gradStep = boxSize * 0.018;
+                for (int i = 0; i < 192; i++) {
+                    if (float(i) >= steps || t > t1 || trans < 0.012) break;
+                    vec3 p = ro + rd * t;
+                    vec3 uvw = (p - uBoxMin) / boxSize;
+                    vec4 s = texture(uVolume, uvw);
+                    float a0 = s.a;
+                    vec3 lightAcc = vec3(1.0);
+                    if (a0 > 0.004) {
+                        // Gradient-based directional shading + ambient occlusion.
+                        float e = 0.012;
+                        float gx = texture(uVolume, uvw + vec3(e, 0.0, 0.0)).a - texture(uVolume, uvw - vec3(e, 0.0, 0.0)).a;
+                        float gy = texture(uVolume, uvw + vec3(0.0, e, 0.0)).a - texture(uVolume, uvw - vec3(0.0, e, 0.0)).a;
+                        float gz = texture(uVolume, uvw + vec3(0.0, 0.0, e)).a - texture(uVolume, uvw - vec3(0.0, 0.0, e)).a;
+                        vec3 grad = vec3(gx, gy, gz);
+                        float glen = length(grad);
+                        vec3 nrm = glen > 1e-5 ? grad / glen : vec3(0.0, 1.0, 0.0);
+                        float diff = clamp(dot(nrm, lightDir) * 0.5 + 0.5, 0.0, 1.0);
+                        // AO: density above the sample occludes light.
+                        float above = texture(uVolume, clamp(uvw + vec3(0.0, e * 2.2, 0.0), 0.0, 1.0)).a;
+                        float ao = clamp(1.0 - above * 0.75, 0.25, 1.0);
+                        // Inner cores glow warmer and brighter than misty skirts.
+                        float coreGlow = smoothstep(0.35, 0.9, a0);
+                        lightAcc = (0.50 + 0.72 * diff) * (0.60 + 0.40 * ao) * vec3(1.0);
+                        lightAcc += vec3(0.34, 0.11, 0.03) * coreGlow * (0.6 + 0.4 * diff);
+                        if (uCinematic > 0.5) {
+                            lightAcc = mix(lightAcc, lightAcc * vec3(1.08, 1.04, 0.98) + vec3(0.05, 0.03, 0.012), 0.55);
+                        } else {
+                            lightAcc *= 0.94 + 0.10 * uvw.y;
+                        }
+                    }
+                    vec3 emission = vec3(0.0);
+                    if (uShowLightning == 1 && uLightningCount > 0) {
+                        for (int li = 0; li < 8; li++) {
+                            if (li >= uLightningCount) break;
+                            float inten = uLightningIntensity[li];
+                            if (inten <= 0.01) continue;
+                            vec3 lp = uLightningPos[li];
+                            vec3 dvec = p - lp;
+                            float dist2 = dot(dvec, dvec);
+                            float rr = max(6.0, length(boxSize) * 0.16);
+                            float fall = exp(-dist2 / (rr * rr)) * inten;
+                            emission += vec3(0.72, 0.90, 1.0) * fall * 2.4;
+                            // Brief vertical core-to-ground bolt line on peak flashes.
+                            float hd = length(dvec.xz);
+                            if (inten > 0.55 && p.y <= lp.y + 0.05) {
+                                float lineW = max(0.35, length(boxSize) * 0.010);
+                                float bolt = smoothstep(lineW, 0.0, hd) * smoothstep(0.55, 1.0, inten);
+                                emission += vec3(0.88, 0.96, 1.0) * bolt * 5.0;
+                            }
+                        }
+                    }
+                    if (a0 > 0.004 || dot(emission, vec3(1.0)) > 0.001) {
+                        // Beer-Lambert style front-to-back compositing.
+                        float sigma = max(a0, 0.0) * uDensity;
+                        float alpha = 1.0 - exp(-sigma * 26.0 * dt);
+                        alpha = clamp(alpha, 0.0, 0.94);
+                        vec3 src = s.rgb * lightAcc + emission;
+                        // Mild saturation lift so severe cores stay rich.
+                        float lum = dot(src, vec3(0.2126, 0.7152, 0.0722));
+                        src = max(mix(vec3(lum), src, 1.28), vec3(0.0));
+                        acc += trans * alpha * src;
+                        trans *= (1.0 - alpha);
+                    }
+                    t += dt;
+                }
+                col = col * trans + acc;
+            }
         }
     }
 
@@ -209,7 +327,8 @@ void main() {
             vec3 p = ro + rd * ts;
             vec3 uvw = (p - uBoxMin) / (uBoxMax - uBoxMin);
             float hcoord = mix(uvw.x, uvw.z, uSliceAxis);
-            if (hcoord >= 0.0 && hcoord <= 1.0 && uvw.y >= 0.0 && uvw.y <= 1.0) {
+            bool clipped = (uClipEnabled > 0.5) && (dot(p, uClipPlane.xyz) + uClipPlane.w > 0.035);
+            if (!clipped && hcoord >= 0.0 && hcoord <= 1.0 && uvw.y >= 0.0 && uvw.y <= 1.0) {
                 vec4 sc = texture(uSlice, mix(vec2(uvw.x, uvw.y), vec2(uvw.z, uvw.y), uSliceAxis));
                 float sa = sc.a * uSliceAlpha;
                 if (sa > 0.004) {
@@ -217,14 +336,27 @@ void main() {
                     if (uCinematic > 0.5) {
                         scz = mix(scz, scz * vec3(1.10, 1.02, 0.94), 0.6);
                     }
+                    // Lightning glows on the exposed cross-section face too.
+                    if (uShowLightning == 1 && uLightningCount > 0) {
+                        for (int li = 0; li < 8; li++) {
+                            if (li >= uLightningCount) break;
+                            float inten = uLightningIntensity[li];
+                            vec3 dvec = p - uLightningPos[li];
+                            float rr = max(6.0, length(uBoxMax - uBoxMin) * 0.18);
+                            float fall = exp(-dot(dvec, dvec) / (rr * rr)) * inten;
+                            scz += vec3(0.55, 0.85, 1.0) * fall * 0.9;
+                        }
+                    }
                     col = mix(col, scz, sa);
                 }
             }
         }
     }
 
-    // Very light tone curve; the palette is already display-referred.
+    // Gentle tone curve; the palette is already display-referred.
     col = max(col, vec3(0.0));
+    col = vec3(1.0) - exp(-col * max(0.4, uExposure));
+    col = pow(col, vec3(0.92));
     fragColor = vec4(col, 1.0);
 }
 """
@@ -249,8 +381,16 @@ def _qvec(v):
     return QVector3D(float(v[0]), float(v[1]), float(v[2]))
 
 
+def _flash_intensity(strike: LightningStrike, decay_seconds: float = 0.45) -> float:
+    try:
+        age = max(0.0, float(strike.age_seconds))
+    except (TypeError, ValueError):
+        age = 999.0
+    return float(math.exp(-age / max(1e-3, decay_seconds)))
+
+
 class VolumeRenderWidget(QOpenGLWidget):
-    """GPU ray-marched reflectivity volume with a draggable vertical slice."""
+    """GPU ray-marched reflectivity volume with lightning and cell overlays."""
 
     pointPicked = Signal(float, float, float)
     frameRendered = Signal(float)
@@ -258,6 +398,19 @@ class VolumeRenderWidget(QOpenGLWidget):
     sliceFractionChanged = Signal(float)
 
     TAN_HALF_FOV = math.tan(math.radians(19.0))
+
+    # Camera presets: canonical names plus legacy aliases.
+    PRESETS: dict[str, tuple[float, float, float]] = {
+        "perspective": (-38.0, 24.0, 1.0),
+        "orbit": (-38.0, 24.0, 1.0),
+        "orbit_lock": (-38.0, 24.0, 1.0),
+        "north": (0.0, 20.0, 1.02),
+        "overhead": (0.0, 84.0, 1.22),
+        "west": (-90.0, 20.0, 1.02),
+        "side": (-80.0, 6.0, 1.06),
+        "vertical": (0.0, 7.0, 1.08),
+        "vertical_cross_section": (0.0, 7.0, 1.08),
+    }
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -274,7 +427,7 @@ class VolumeRenderWidget(QOpenGLWidget):
         self.setCursor(Qt.CrossCursor)
         self.setAccessibleName("Storm Lab 3D radar volume")
         self.setAccessibleDescription(
-            "OpenGL 3D reflectivity volume. Left-drag to orbit, wheel to zoom, "
+            "Volumetric OpenGL 3D reflectivity viewport. Left-drag to orbit, wheel to zoom, "
             "double-click to reset, drag the amber slice base to move the slice, click the slice to inspect."
         )
         self._volume: DerivedVolume | None = None
@@ -291,6 +444,9 @@ class VolumeRenderWidget(QOpenGLWidget):
         self._mode_label = ""
         self._cinematic = False
         self._camera = CameraState()
+        self._camera_target: CameraState | None = None
+        self._zoom_target: float | None = None
+        self._orbit_vel = [0.0, 0.0]
         self._frame_intervals: deque[float] = deque(maxlen=30)
         self._paint_samples: deque[float] = deque(maxlen=30)
         self._last_frame_ts: float | None = None
@@ -305,7 +461,7 @@ class VolumeRenderWidget(QOpenGLWidget):
         self._uniform_locs: dict[str, int] = {}
         self._vol_tex: QOpenGLTexture | None = None
         self._slice_tex: QOpenGLTexture | None = None
-        self._drag_mode: str | None = "idle"  # idle | orbit | slice | pick
+        self._drag_mode: str | None = "idle"  # idle | orbit | slice_click
         self._press_pos: QPointF | None = None
         self._last_pos: QPointF | None = None
         self._press_camera: CameraState | None = None
@@ -316,6 +472,17 @@ class VolumeRenderWidget(QOpenGLWidget):
         self.first_frame_ms: float | None = None
         self.last_frame_ms = 0.0
         self.frame_count = 0
+        # Severe-tactical overlays.
+        self._storm_cells: list[StormCellTrack] = []
+        self._lightning_strikes: list[LightningStrike] = []
+        self._lightning_flashes: list[tuple[float, float, float]] = []
+        self._show_cells = True
+        self._show_lightning = True
+        self._rhi_clip = False
+        self._active_preset = "perspective"
+        self._anim_timer = QTimer(self)
+        self._anim_timer.setInterval(16)
+        self._anim_timer.timeout.connect(self._on_anim_tick)
         self.gl_info: dict = {
             "adapter": "unavailable",
             "vendor": "",
@@ -410,6 +577,9 @@ class VolumeRenderWidget(QOpenGLWidget):
             "slice_axis": self._slice_axis,
             "threshold_dbz": self._threshold_dbz,
             "elevation_km": self._elevation_km,
+            "cells": len(self._storm_cells),
+            "lightning": len(self._lightning_strikes),
+            "preset": self._active_preset,
         })
         return info
 
@@ -425,20 +595,83 @@ class VolumeRenderWidget(QOpenGLWidget):
     def cinematic(self) -> bool:
         return self._cinematic
 
-    def preset_view(self, name: str) -> None:
-        presets = {
-            "orbit": CameraState(-38.0, 24.0, 1.0),
-            "overhead": CameraState(0.0, 84.0, 1.22),
-            "side": CameraState(-80.0, 6.0, 1.06),
-        }
-        self._camera = presets.get(str(name).lower(), presets["orbit"]).copy()
+    # ---- severe-tactical overlays ------------------------------------
+    def set_storm_cells(self, cells: list[StormCellTrack] | None) -> None:
+        self._storm_cells = list(cells or [])
         self.update()
 
+    def storm_cells(self) -> list[StormCellTrack]:
+        return list(self._storm_cells)
+
+    def set_lightning_strikes(self, strikes: list[LightningStrike] | None) -> None:
+        self._lightning_strikes = list(strikes or [])
+        self.update()
+
+    def set_lightning_flashes(self, flashes: list[tuple[float, float, float]] | None) -> None:
+        """Set active ``(lat, lon, intensity)`` flash pulses (highest first)."""
+        clean: list[tuple[float, float, float]] = []
+        for item in flashes or []:
+            try:
+                clean.append((float(item[0]), float(item[1]), float(item[2])))
+            except (TypeError, ValueError, IndexError):
+                continue
+        self._lightning_flashes = clean[:8]
+        self.update()
+
+    def lightning_strikes(self) -> list[LightningStrike]:
+        return list(self._lightning_strikes)
+
+    def set_show_lightning(self, enabled: bool) -> None:
+        self._show_lightning = bool(enabled)
+        self.update()
+
+    def show_lightning(self) -> bool:
+        return self._show_lightning
+
+    def set_show_cell_cones(self, enabled: bool) -> None:
+        self._show_cells = bool(enabled)
+        self.update()
+
+    def show_cell_cones(self) -> bool:
+        return self._show_cells
+
+    def set_rhi_clip(self, enabled: bool) -> None:
+        self._rhi_clip = bool(enabled)
+        self.update()
+
+    def rhi_clip(self) -> bool:
+        return self._rhi_clip
+
+    # ---- camera -------------------------------------------------------
+    def preset_target(self, name: str) -> CameraState:
+        key = str(name or "perspective").strip().lower()
+        az, pitch, zoom = self.PRESETS.get(key, self.PRESETS["perspective"])
+        return CameraState(az, pitch, zoom)
+
+    def preset_view(self, name: str, *, animate: bool | None = None) -> None:
+        key = str(name or "perspective").strip().lower()
+        target = self.preset_target(key)
+        self._active_preset = key
+        if key in {"vertical", "vertical_cross_section"}:
+            self._rhi_clip = True
+        if animate is None:
+            animate = self.isVisible()
+        if not animate:
+            self._camera = target
+            self._camera_target = None
+            self._orbit_vel = [0.0, 0.0]
+            self.update()
+            return
+        self._camera_target = target
+        if not self._anim_timer.isActive():
+            self._anim_timer.start()
+
     def reset_view(self) -> None:
-        self.preset_view("orbit")
+        self.preset_view("perspective")
 
     def set_camera(self, azimuth_deg: float | None = None, pitch_deg: float | None = None,
                    zoom: float | None = None) -> None:
+        self._camera_target = None
         if azimuth_deg is not None:
             self._camera.azimuth_deg = float(azimuth_deg)
         if pitch_deg is not None:
@@ -456,6 +689,41 @@ class VolumeRenderWidget(QOpenGLWidget):
         else:
             self._selected = (float(lat), float(lon), float(z_km))
         self.update()
+
+    def _on_anim_tick(self) -> None:
+        active = False
+        if self._camera_target is not None:
+            cam = self._camera
+            tgt = self._camera_target
+            k = 0.22
+            cam.azimuth_deg += (tgt.azimuth_deg - cam.azimuth_deg) * k
+            cam.pitch_deg += (tgt.pitch_deg - cam.pitch_deg) * k
+            cam.zoom += (tgt.zoom - cam.zoom) * k
+            if (abs(tgt.azimuth_deg - cam.azimuth_deg) < 0.05
+                    and abs(tgt.pitch_deg - cam.pitch_deg) < 0.05
+                    and abs(tgt.zoom - cam.zoom) < 0.002):
+                self._camera = tgt.copy()
+                self._camera_target = None
+            else:
+                active = True
+        if self._zoom_target is not None:
+            cam = self._camera
+            cam.zoom += (self._zoom_target - cam.zoom) * 0.25
+            if abs(self._zoom_target - cam.zoom) < 0.002:
+                cam.zoom = self._zoom_target
+                self._zoom_target = None
+            else:
+                active = True
+        if abs(self._orbit_vel[0]) > 0.01 or abs(self._orbit_vel[1]) > 0.01:
+            if self._camera_target is None and self._drag_mode != "orbit":
+                self._camera.azimuth_deg += self._orbit_vel[0]
+                self._camera.pitch_deg = max(2.0, min(86.0, self._camera.pitch_deg + self._orbit_vel[1]))
+                self._orbit_vel = [self._orbit_vel[0] * 0.90, self._orbit_vel[1] * 0.90]
+                active = True
+        if active:
+            self.update()
+        else:
+            self._anim_timer.stop()
 
     # ---- geometry / camera math --------------------------------------
     def _box(self) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
@@ -512,11 +780,88 @@ class VolumeRenderWidget(QOpenGLWidget):
         ny = _dot(rel, up) / (depth * self.TAN_HALF_FOV)
         return QPointF((nx * 0.5 + 0.5) * w, (1.0 - (ny * 0.5 + 0.5)) * h)
 
+    def _latlon_to_world(self, lat: float, lon: float, z_km: float | None = None):
+        """Map geographic coordinates into the renderer's world box."""
+        vol = self._volume
+        if vol is None:
+            return None
+        bmin, bmax = self._box()
+        xf = (float(lon) - vol.lon_min) / max(1e-9, vol.lon_max - vol.lon_min)
+        zf = (float(lat) - vol.lat_min) / max(1e-9, vol.lat_max - vol.lat_min)
+        if z_km is None:
+            yf = 0.0
+        else:
+            yf = (float(z_km) - vol.z_min_km) / max(1e-9, vol.z_max_km - vol.z_min_km)
+        xf = max(-0.05, min(1.05, xf))
+        zf = max(-0.05, min(1.05, zf))
+        yf = max(0.0, min(1.0, yf))
+        return (
+            bmin[0] + xf * (bmax[0] - bmin[0]),
+            bmin[1] + yf * (bmax[1] - bmin[1]),
+            bmin[2] + zf * (bmax[2] - bmin[2]),
+        )
+
+    def _base_world(self, lat: float, lon: float):
+        pt = self._latlon_to_world(lat, lon, None)
+        if pt is None:
+            return None
+        bmin, _ = self._box()
+        return (pt[0], bmin[1] - 0.6, pt[2])
+
+    def _flash_world(self, lat: float, lon: float, intensity: float) -> tuple[tuple[float, float, float], float]:
+        vol = self._volume
+        bmin, bmax = self._box()
+        if vol is None:
+            return (0.0, 0.0, 0.0), 0.0
+        z_mid = vol.z_min_km + 0.55 * (vol.z_max_km - vol.z_min_km)
+        pt = self._latlon_to_world(lat, lon, z_mid)
+        if pt is None:
+            return (0.0, 0.0, 0.0), 0.0
+        return pt, float(intensity)
+
+    def _collect_flashes(self) -> list[tuple[tuple[float, float, float], float]]:
+        flashes: list[tuple[tuple[float, float, float], float]] = []
+        for lat, lon, inten in self._lightning_flashes[:8]:
+            pt, i = self._flash_world(lat, lon, inten)
+            if i > 0.01:
+                flashes.append((pt, i))
+        if len(flashes) < 8:
+            recent = sorted(
+                self._lightning_strikes,
+                key=lambda s: float(getattr(s, "age_seconds", 999.0)),
+            )[: 8 - len(flashes)]
+            for strike in recent:
+                inten = _flash_intensity(strike)
+                if inten <= 0.02:
+                    continue
+                pt, i = self._flash_world(strike.lat, strike.lon, inten)
+                if i > 0.01:
+                    flashes.append((pt, i))
+        while len(flashes) < 8:
+            flashes.append(((0.0, 0.0, 0.0), 0.0))
+        return flashes[:8]
+
     def slice_world_z(self) -> float:
         bmin, bmax = self._box()
         if self._slice_axis == "lon":
             return bmin[0] + clamp_slice_fraction(self._slice_fraction) * (bmax[0] - bmin[0])
         return bmin[2] + clamp_slice_fraction(self._slice_fraction) * (bmax[2] - bmin[2])
+
+    def _clip_plane(self) -> tuple[tuple[float, float, float], float, bool]:
+        """Hardware RHI cut-plane: hide the half beyond the active slice plane."""
+        bmin, bmax = self._box()
+        plane = self.slice_world_z()
+        if self._slice_axis == "lon":
+            normal = (1.0, 0.0, 0.0) if self._slice_fraction <= 0.5 else (-1.0, 0.0, 0.0)
+        else:
+            normal = (0.0, 0.0, 1.0) if self._slice_fraction <= 0.5 else (0.0, 0.0, -1.0)
+        if self._slice_fraction <= 0.5:
+            # Keep coordinates <= plane.
+            w = -plane * (normal[0] + normal[2])
+        else:
+            # Keep coordinates >= plane.
+            w = plane * (normal[0] + normal[2])
+        return normal, float(w), bool(self._rhi_clip)
 
     def pick_data_point(self, x: float, y: float) -> tuple[float, float, float] | None:
         """Intersect the mouse ray with the slice plane and return lat, lon, z_km."""
@@ -608,13 +953,17 @@ class VolumeRenderWidget(QOpenGLWidget):
             self._uniform_locs = {
                 name: program.uniformLocation(name) for name in (
                     "uVolume", "uSlice", "uCamPos", "uCamRight", "uCamUp", "uCamForward",
-                    "uBoxMin", "uBoxMax", "uTanHalfFov", "uAspect", "uFloorY", "uSliceZ", "uSliceAxis",
-                    "uTime", "uCinematic", "uVolumeGain", "uSliceAlpha", "uSteps", "uHasVolume", "uHasSlice",
+                    "uBoxMin", "uBoxMax", "uTanHalfFov", "uAspect", "uFloorY", "uBaseRadius",
+                    "uSliceZ", "uSliceAxis", "uTime", "uCinematic", "uVolumeGain", "uDensity",
+                    "uSliceAlpha", "uSteps", "uExposure", "uClipEnabled", "uClipPlane",
+                    "uHasVolume", "uHasSlice", "uLightningCount", "uLightningPos", "uLightningIntensity",
+                    "uShowLightning", "uShowBaseplate",
+                    "u_lightning_pos", "u_lightning_intensity", "uLightningPos[0]", "uLightningIntensity[0]",
+                    "u_lightning_pos[0]", "u_lightning_intensity[0]",
                 )
             }
             self._gl_ready = True
         except Exception as exc:  # noqa: BLE001 - report to the caller for 2D fallback
-            # Release any partially created GL objects before falling back.
             for obj in (vao, program):
                 if obj is not None:
                     try:
@@ -659,10 +1008,7 @@ class VolumeRenderWidget(QOpenGLWidget):
         self._rgba_slice = None
 
     def _destroy_gl_resources(self) -> None:
-        """Release textures, VAO and shader program with a current GL context.
-
-        Safe to call when the widget was never shown or the GL context failed.
-        """
+        """Release textures, VAO and shader program with a current GL context."""
         has_context = False
         try:
             ctx = self.context()
@@ -761,7 +1107,7 @@ class VolumeRenderWidget(QOpenGLWidget):
     def paintGL(self) -> None:
         if not self._gl_ready or self._funcs is None or self._program is None or self._vao is None:
             p = QPainter(self)
-            p.fillRect(self.rect(), QColor("#08111c"))
+            p.fillRect(self.rect(), QColor("#090d14"))
             p.setPen(QColor(TEXT))
             p.drawText(self.rect(), Qt.AlignCenter, "GPU renderer unavailable — use the 2D slice fallback.")
             p.end()
@@ -776,7 +1122,7 @@ class VolumeRenderWidget(QOpenGLWidget):
         funcs.glDisable(0x0B71)   # GL_DEPTH_TEST
         funcs.glDisable(0x0B44)   # GL_CULL_FACE
         funcs.glDisable(0x0BE2)   # GL_BLEND
-        funcs.glClearColor(0.031, 0.067, 0.110, 1.0)
+        funcs.glClearColor(0.035, 0.051, 0.078, 1.0)
         funcs.glClear(0x4000 | 0x0100)
 
         vol = self._volume
@@ -793,6 +1139,7 @@ class VolumeRenderWidget(QOpenGLWidget):
             floor_y = bmin[1] - 0.6
             slice_z = self.slice_world_z()
             slice_axis_flag = 1.0 if self._slice_axis == "lon" else 0.0
+            base_radius = 0.5 * max(bmax[0] - bmin[0], bmax[2] - bmin[2]) * 1.18
             program = self._program
             program.bind()
             locs = self._uniform_locs
@@ -801,14 +1148,17 @@ class VolumeRenderWidget(QOpenGLWidget):
                 loc = locs.get(name, -1)
                 if loc is None or loc < 0:
                     return
-                if isinstance(value, bool):
-                    program.setUniformValue1i(loc, int(value))
-                elif isinstance(value, int):
-                    program.setUniformValue1i(loc, value)
-                elif isinstance(value, float):
-                    program.setUniformValue1f(loc, value)
-                else:
-                    program.setUniformValue(loc, value)
+                try:
+                    if isinstance(value, bool):
+                        program.setUniformValue1i(loc, int(value))
+                    elif isinstance(value, int):
+                        program.setUniformValue1i(loc, value)
+                    elif isinstance(value, float):
+                        program.setUniformValue1f(loc, value)
+                    else:
+                        program.setUniformValue(loc, value)
+                except Exception:
+                    pass
 
             setu("uVolume", 0)
             setu("uSlice", 1)
@@ -821,15 +1171,53 @@ class VolumeRenderWidget(QOpenGLWidget):
             setu("uTanHalfFov", float(self.TAN_HALF_FOV))
             setu("uAspect", float(self.width() / max(1, self.height())))
             setu("uFloorY", float(floor_y))
+            setu("uBaseRadius", float(base_radius))
             setu("uSliceZ", float(slice_z))
             setu("uSliceAxis", float(slice_axis_flag))
             setu("uTime", float(time.monotonic() % 1000.0))
             setu("uCinematic", 1.0 if self._cinematic else 0.0)
-            setu("uVolumeGain", 0.031 if self._cinematic else 0.022)
+            setu("uVolumeGain", 0.031 if self._cinematic else 0.024)
+            setu("uDensity", 1.35)
             setu("uSliceAlpha", 0.985)
             setu("uSteps", 128.0)
+            setu("uExposure", 1.7)
             setu("uHasVolume", 1)
             setu("uHasSlice", 1 if self._rgba_slice is not None else 0)
+            setu("uShowLightning", 1 if self._show_lightning else 0)
+            setu("uShowBaseplate", 1)
+            clip_normal, clip_w, clip_enabled = self._clip_plane()
+            setu("uClipEnabled", 1.0 if clip_enabled else 0.0)
+            clip_loc = locs.get("uClipPlane", -1)
+            if clip_loc is not None and clip_loc >= 0:
+                program.setUniformValue(
+                    clip_loc, QVector4D(float(clip_normal[0]), float(clip_normal[1]),
+                                        float(clip_normal[2]), float(clip_w))
+                )
+
+            # Lightning uniforms (up to 8 active strikes), set per array element
+            # so PySide6 never has to marshal a generic sequence.
+            flashes = self._collect_flashes() if self._show_lightning else [((0.0, 0.0, 0.0), 0.0)] * 8
+            vecs = [_qvec(pt) for pt, _i in flashes]
+            ints = [float(i) for _pt, i in flashes]
+            count = sum(1 for i in ints if i > 0.0)
+            setu("uLightningCount", int(min(8, count)))
+            for i in range(8):
+                try:
+                    pl = locs.get(f"u_lightning_pos[{i}]")
+                    if pl is None or pl < 0:
+                        pl = program.uniformLocation(f"u_lightning_pos[{i}]")
+                        locs[f"u_lightning_pos[{i}]"] = pl
+                    if pl is not None and pl >= 0:
+                        program.setUniformValue(pl, vecs[i])
+                    il = locs.get(f"u_lightning_intensity[{i}]")
+                    if il is None or il < 0:
+                        il = program.uniformLocation(f"u_lightning_intensity[{i}]")
+                        locs[f"u_lightning_intensity[{i}]"] = il
+                    if il is not None and il >= 0:
+                        program.setUniformValue1f(il, ints[i])
+                except Exception:
+                    pass
+
             if self._vol_tex is not None:
                 self._vol_tex.bind(0)
             if self._slice_tex is not None:
@@ -839,10 +1227,11 @@ class VolumeRenderWidget(QOpenGLWidget):
             self._vao.release()
             program.release()
 
-        # ---- QPainter overlay: frame, slice edge, marker, labels ---------
+        # ---- QPainter overlay: frame, slice edge, markers, labels ---------
         p = QPainter(self)
         try:
             p.setRenderHint(QPainter.Antialiasing, True)
+            p.setRenderHint(QPainter.TextAntialiasing, True)
             if vol is not None and upload_ok:
                 self._paint_overlay_depth(p, bmin, bmax, slice_z)
             else:
@@ -872,9 +1261,108 @@ class VolumeRenderWidget(QOpenGLWidget):
     def _paint_overlay_depth(self, p: QPainter, bmin, bmax, slice_z: float) -> None:
         self._paint_overlay(p, bmin, bmax, slice_z)
 
+    # ---- overlay helpers ---------------------------------------------
+    def _paint_cell_overlays(self, p: QPainter, bmin, bmax) -> None:
+        if not self._show_cells or not self._storm_cells or self._volume is None:
+            return
+        for cell in self._storm_cells:
+            cone = list(getattr(cell, "cone_polygon", []) or [])
+            if len(cone) >= 3:
+                poly = QPolygonF()
+                ok = True
+                for lat, lon in cone:
+                    pt = self._base_world(float(lat), float(lon))
+                    pp = self._project(pt) if pt is not None else None
+                    if pp is None:
+                        ok = False
+                        break
+                    poly.append(pp)
+                if ok:
+                    p.setPen(QPen(QColor(45, 212, 191, 135), 1.2, Qt.DashLine))
+                    p.setBrush(QColor(45, 212, 191, 36))
+                    p.drawPolygon(poly)
+            # Motion vector arrow from the cell centroid.
+            centre = self._base_world(cell.centroid_lat, cell.centroid_lon)
+            cpt = self._project(centre) if centre is not None else None
+            if cpt is not None:
+                speed = max(float(cell.speed_mph or 0.0), 0.0)
+                heading = float(cell.heading_deg or 0.0)
+                # Arrow length scales with speed (~1.4 NM per mph, bounded).
+                length_nm = min(42.0, max(6.0, speed * 1.4)) if speed > 0.5 else 8.0
+                tlat, tlon = destination_point(cell.centroid_lat, cell.centroid_lon, heading, length_nm)
+                tip = self._base_world(tlat, tlon)
+                tpt = self._project(tip) if tip is not None else None
+                p.setBrush(QColor(45, 212, 191, 230))
+                p.setPen(QPen(QColor(45, 212, 191), 2.0))
+                if tpt is not None and speed > 0.5:
+                    p.drawLine(cpt, tpt)
+                    if cell.track_points:
+                        for pt_lat, pt_lon, minutes in cell.track_points:
+                            wp = self._base_world(float(pt_lat), float(pt_lon))
+                            wpp = self._project(wp) if wp is not None else None
+                            if wpp is not None:
+                                p.setBrush(QColor(94, 234, 212, 210))
+                                p.setPen(Qt.NoPen)
+                                p.drawEllipse(wpp, 2.2, 2.2)
+                # Centroid marker.
+                p.setBrush(QColor(245, 158, 11, 235))
+                p.setPen(QPen(QColor(9, 13, 20), 1.4))
+                p.drawEllipse(cpt, 4.6, 4.6)
+                # Floating badge.
+                badge = format_cell_badge(cell)
+                f = QFont(); f.setPointSize(8); f.setBold(True); p.setFont(f)
+                fm = p.fontMetrics()
+                bw = fm.horizontalAdvance(badge) + 14
+                bh = 20
+                rect = QRectF(cpt.x() - bw / 2.0, cpt.y() - 32.0, bw, bh)
+                p.setPen(QPen(QColor(45, 212, 191, 120), 1.0))
+                p.setBrush(QColor(10, 18, 28, 205))
+                p.drawRoundedRect(rect, 5.0, 5.0)
+                p.setPen(QColor(TEXT))
+                p.drawText(rect, Qt.AlignCenter, badge)
+
+    def _paint_lightning_overlays(self, p: QPainter, bmin, bmax) -> None:
+        if not self._show_lightning or self._volume is None:
+            return
+        now_t = time.monotonic()
+        for lat, lon, inten in self._lightning_flashes[:8]:
+            self._paint_bolt_marker(p, lat, lon, inten, bmin, now_t)
+        for strike in self._lightning_strikes[-24:]:
+            inten = _flash_intensity(strike)
+            if inten <= 0.03:
+                continue
+            self._paint_bolt_marker(p, strike.lat, strike.lon, inten, bmin, now_t)
+
+    def _paint_bolt_marker(self, p: QPainter, lat: float, lon: float, intensity: float,
+                           bmin, now_t: float) -> None:
+        base = self._base_world(lat, lon)
+        if base is None:
+            return
+        bpt = self._project(base)
+        if bpt is None:
+            return
+        top = self._latlon_to_world(lat, lon, None)
+        alpha = int(max(0, min(255, 235 * intensity)))
+        if alpha <= 4:
+            return
+        # Vertical bolt line from the baseplate up into the storm.
+        if intensity > 0.35:
+            p.setPen(QPen(QColor(224, 242, 254, alpha), 1.6))
+            p.drawLine(QPointF(bpt.x(), bpt.y()), QPointF(bpt.x(), bpt.y() - 42.0 * intensity - 8.0))
+        # Pulsing halo ring.
+        pulse = 0.75 + 0.25 * math.sin(now_t * 18.0)
+        radius = 5.0 + 12.0 * (1.0 - intensity) * pulse
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor(56, 189, 248, int(alpha * 0.55)), 1.4))
+        p.drawEllipse(bpt, radius, radius)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(224, 242, 254, min(255, alpha + 20)))
+        p.drawEllipse(bpt, 2.6, 2.6)
+
     def _paint_overlay(self, p: QPainter, bmin, bmax, slice_z: float) -> None:
         w, h = self.width(), self.height()
-        dim = QColor(150, 190, 220, 56)
+        dim = QColor(148, 178, 212, 42)
+        accent = QColor(ACCENT_HEX)
         # Ground footprint and box wireframe.
         corners = [
             (bmin[0], bmin[1], bmin[2]), (bmax[0], bmin[1], bmin[2]),
@@ -889,6 +1377,30 @@ class VolumeRenderWidget(QOpenGLWidget):
             pa, pb = self._project(corners[a]), self._project(corners[b])
             if pa is not None and pb is not None:
                 p.drawLine(pa, pb)
+
+        # Altitude ticks (0/5/10/15 km MSL) on the vertical box edge nearest the viewer.
+        vol = self._volume
+        if vol is not None:
+            edge_x = bmin[0] if self._camera.azimuth_deg <= 0 else bmax[0]
+            edge_z = bmin[2]
+            max_km = max(15.0, float(vol.z_max_km))
+            tick_font = QFont(); tick_font.setPointSize(8); p.setFont(tick_font)
+            for km in (0.0, 5.0, 10.0, 15.0):
+                if km > max_km + 0.6:
+                    continue
+                yf = (km - vol.z_min_km) / max(1e-6, vol.z_max_km - vol.z_min_km)
+                yf = max(0.0, min(1.0, yf))
+                wy = bmin[1] + yf * (bmax[1] - bmin[1])
+                tp = self._project((edge_x, wy, edge_z))
+                if tp is not None:
+                    p.setPen(QPen(QColor(148, 178, 212, 130), 1.0))
+                    p.drawLine(QPointF(tp.x() - 5, tp.y()), QPointF(tp.x(), tp.y()))
+                    p.setPen(QColor(MUTED))
+                    p.drawText(QRectF(tp.x() - 68, tp.y() - 8, 60, 16),
+                               Qt.AlignRight | Qt.AlignVCenter, f"{int(km)} km MSL")
+
+        # Storm-cell cones, vectors and badges.
+        self._paint_cell_overlays(p, bmin, bmax)
 
         # Selected vertical slice outline (lat axis: north const; lon axis: east const).
         if self._slice_axis == "lon":
@@ -907,16 +1419,34 @@ class VolumeRenderWidget(QOpenGLWidget):
             top_mid = self._project((0.0, bmax[1], slice_z))
         pp = [self._project(q) for q in sp]
         if all(q is not None for q in pp):
+            # Glowing amber/red cut-plane rim.
+            p.setPen(QPen(QColor(245, 158, 11, 90), 5.0))
+            for i in range(4):
+                p.drawLine(pp[i], pp[(i + 1) % 4])
             p.setPen(QPen(QColor(AMBER), 1.8))
             for i in range(4):
                 p.drawLine(pp[i], pp[(i + 1) % 4])
             if base_mid is not None and top_mid is not None:
-                # Handles on the base line signal that the slice can be dragged.
                 p.setBrush(QColor(AMBER))
                 p.setPen(Qt.NoPen)
                 handle2 = QPointF((base_mid.x() + top_mid.x()) / 2.0, (base_mid.y() + top_mid.y()) / 2.0)
                 for pt in (base_mid, handle2):
                     p.drawEllipse(pt, 3.2, 3.2)
+
+        # Hardware RHI clip plane highlight line at the cut base.
+        if self._rhi_clip and self._slice_axis in {"lat", "lon"}:
+            if self._slice_axis == "lon":
+                c0, c1 = (slice_z, bmin[1], bmin[2]), (slice_z, bmin[1], bmax[2])
+            else:
+                c0, c1 = (bmin[0], bmin[1], slice_z), (bmax[0], bmin[1], slice_z)
+            q0, q1 = self._project(c0), self._project(c1)
+            if q0 is not None and q1 is not None:
+                p.setPen(QPen(QColor(45, 212, 191, 150), 1.2, Qt.DashLine))
+                p.drawLine(q0, q1)
+            p.setPen(QColor(ACCENT_HEX))
+            f = QFont(); f.setPointSize(8); f.setBold(True); p.setFont(f)
+            p.drawText(QRectF(16, h - 24, 280, 16), Qt.AlignLeft | Qt.AlignVCenter,
+                       "RHI CUT-PLANE ACTIVE · GL CLIP")
 
         # Horizontal elevation lock plane (amber dashed outline).
         if self._elevation_km is not None and self._volume is not None:
@@ -929,12 +1459,14 @@ class VolumeRenderWidget(QOpenGLWidget):
             ]
             epp = [self._project(q) for q in ep]
             if all(q is not None for q in epp):
-                pen = QPen(QColor(AMBER), 1.2, Qt.DashLine)
-                p.setPen(pen)
+                p.setPen(QPen(QColor(AMBER), 1.2, Qt.DashLine))
                 for i in range(4):
                     p.drawLine(epp[i], epp[(i + 1) % 4])
                 p.drawText(int(epp[0].x()) + 4, int(epp[0].y()) - 4,
                            f"ELEVATION LOCK {self._elevation_km:.1f} km MSL")
+
+        # Lightning halos and bolts.
+        self._paint_lightning_overlays(p, bmin, bmax)
 
         # Selected data point marker.
         if self._selected is not None and self._volume is not None:
@@ -948,14 +1480,12 @@ class VolumeRenderWidget(QOpenGLWidget):
                                 bmin[2] + zf * (bmax[2] - bmin[2])))
             if pt is not None:
                 p.setBrush(Qt.NoBrush)
-                p.setPen(QPen(QColor(AMBER), 2.2))
+                p.setPen(QPen(accent, 2.2))
                 p.drawEllipse(pt, 7.5, 7.5)
                 p.drawLine(QPointF(pt.x() - 12, pt.y()), QPointF(pt.x() + 12, pt.y()))
                 p.drawLine(QPointF(pt.x(), pt.y() - 12), QPointF(pt.x(), pt.y() + 12))
 
-        # Cinematic illustrative clouds: soft layered screen-space puffs, clearly
-        # labelled. Solid translucent ellipses are used instead of QPainter
-        # gradients because gradients are unreliable on QOpenGLWidget backends.
+        # Cinematic illustrative clouds.
         if self._cinematic:
             p.save()
             p.setClipRect(QRectF(0, 0, w, h * 0.40))
@@ -972,7 +1502,7 @@ class VolumeRenderWidget(QOpenGLWidget):
 
         # Text chrome.
         small = QFont(); small.setPointSize(8); small.setBold(True); p.setFont(small)
-        p.setPen(QColor(AMBER))
+        p.setPen(accent)
         view = "CINEMATIC VIEW" if self._cinematic else "DATA VIEW"
         vol = self._volume
         mode = self._mode_label or ("LIVE NEXRAD" if (vol is not None and getattr(vol.scan, "is_live", False)) else "HISTORICAL REPLAY")
@@ -994,6 +1524,7 @@ class VolumeRenderWidget(QOpenGLWidget):
         if self._cinematic:
             p.setPen(QColor(AMBER))
             p.drawText(16, 58, "ILLUSTRATIVE CLOUDS — NOT MEASURED")
+
         # Compass: screen direction of north at the box centre (north = +z).
         o = self._project((0.0, bmin[1], 0.0))
         npt = self._project((0.0, bmin[1], bmax[2] * 0.75))
@@ -1004,7 +1535,7 @@ class VolumeRenderWidget(QOpenGLWidget):
             cx, cy = w - 42.0, 42.0
             p.setPen(QPen(QColor(TEXT), 1.6))
             p.drawLine(QPointF(cx - dx, cy - dy), QPointF(cx + dx, cy + dy))
-            p.setBrush(QColor(AMBER)); p.setPen(Qt.NoPen)
+            p.setBrush(accent); p.setPen(Qt.NoPen)
             p.drawEllipse(QPointF(cx + dx, cy + dy), 3.5, 3.5)
             p.setPen(QColor(MUTED))
             p.drawText(QRectF(cx - 16, cy - 34, 32, 16), Qt.AlignCenter, "N")
@@ -1032,6 +1563,9 @@ class VolumeRenderWidget(QOpenGLWidget):
     # ---- mouse / keyboard interaction --------------------------------
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.LeftButton:
+            self._anim_timer.stop()
+            self._zoom_target = None
+            self._orbit_vel = [0.0, 0.0]
             self._press_pos = event.position()
             self._last_pos = event.position()
             self._press_camera = self._camera.copy()
@@ -1039,8 +1573,6 @@ class VolumeRenderWidget(QOpenGLWidget):
             self._moved = False
             centre = self._project((0.0, 0.0, self.slice_world_z()))
             if centre is not None and abs(event.position().x() - centre.x()) <= 16.0 and self._volume is not None:
-                # Dragging on the slice plane moves the slice north/south. A click
-                # without movement still inspects the point.
                 self._drag_mode = "slice_click"
             else:
                 self._drag_mode = "orbit"
@@ -1061,12 +1593,18 @@ class VolumeRenderWidget(QOpenGLWidget):
             cam = self._press_camera.copy()
             cam.azimuth_deg = cam.azimuth_deg - dx * 0.32
             cam.pitch_deg = max(2.0, min(86.0, cam.pitch_deg + dy * 0.26))
+            if self._last_pos is not None:
+                mdx = pos.x() - self._last_pos.x()
+                mdy = pos.y() - self._last_pos.y()
+                self._orbit_vel = [
+                    self._orbit_vel[0] * 0.6 + (-mdx * 0.32) * 0.4,
+                    self._orbit_vel[1] * 0.6 + (mdy * 0.26) * 0.4,
+                ]
             self._camera = cam
             self.update()
             event.accept()
             return
         if self._drag_mode == "slice_click" and (event.buttons() & Qt.LeftButton) and self._moved:
-            # Vertical drag on the slice: screen up is roughly north.
             new_frac = self._press_fraction - dy / max(120.0, self.height() * 0.72)
             self.set_slice_fraction(new_frac)
             event.accept()
@@ -1079,6 +1617,13 @@ class VolumeRenderWidget(QOpenGLWidget):
                 picked = self.pick_data_point(event.position().x(), event.position().y())
                 if picked is not None:
                     self.pointPicked.emit(float(picked[0]), float(picked[1]), float(picked[2]))
+            if self._drag_mode == "orbit" and (
+                abs(self._orbit_vel[0]) > 0.05 or abs(self._orbit_vel[1]) > 0.05
+            ) and self.isVisible():
+                if not self._anim_timer.isActive():
+                    self._anim_timer.start()
+            else:
+                self._orbit_vel = [0.0, 0.0]
             self._drag_mode = "idle"
             self._press_pos = None
             self._last_pos = None
@@ -1098,15 +1643,25 @@ class VolumeRenderWidget(QOpenGLWidget):
         delta = event.angleDelta().y()
         if delta:
             factor = math.exp(-delta / 720.0)
-            self._camera.zoom = max(0.42, min(2.8, self._camera.zoom * factor))
-            self.update()
+            target = max(0.42, min(2.8, self._camera.zoom * factor))
+            if self.isVisible():
+                self._zoom_target = target
+                if not self._anim_timer.isActive():
+                    self._anim_timer.start()
+            else:
+                self._camera.zoom = target
+                self.update()
             event.accept()
             return
         super().wheelEvent(event)
 
     def closeEvent(self, event) -> None:
+        try:
+            self._anim_timer.stop()
+        except Exception:
+            pass
         self._destroy_gl_resources()
         super().closeEvent(event)
 
 
-__all__ = ["VolumeRenderWidget"]
+__all__ = ["FRAGMENT_SHADER", "VERTEX_SHADER", "VolumeRenderWidget"]

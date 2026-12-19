@@ -1,18 +1,23 @@
-"""Storm Lab: live NEXRAD and historical replay volumes, slices, inspector and fallback."""
+"""Storm Lab: live NEXRAD and historical replay volumes, slices, inspector and fallback.
+
+Layout mirrors the atmospheric workstation: a command header with the radar
+station and sweep selector, a viewport with tactical overlays, and a bottom
+control deck (threshold, cut-plane, camera presets, colorbar and transport).
+"""
 from __future__ import annotations
 
 import os
 import time
 import uuid
 
-from PySide6.QtCore import QObject, QRunnable, QThreadPool, Qt, QTimer, Signal
+from PySide6.QtCore import QObject, QPointF, QRunnable, QThreadPool, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
     QPushButton,
-    QScrollArea,
     QSizePolicy,
     QSlider,
     QStackedWidget,
@@ -23,15 +28,31 @@ from PySide6.QtWidgets import (
 from ..contracts import (
     QUALITY_LABELS,
     AppMode,
+    LightningStrike,
     LiveVolumeScan,
     RadarFrameRef,
     RadarSite,
+    StormCellTrack,
     TimelineCursor,
     VolumeSample,
 )
+from ..radar.colormap import colorbar_stops_hex
 from ..radar.pack import StormPack, sample_volume
+from ..radar.storm_cells import StormCellTracker
 from ..util import format_utc
-from .theme import AMBER, MUTED, role, tone
+from .theme import (
+    ACCENT,
+    ACCENT_WASH,
+    BORDER_HAIRLINE,
+    PANEL,
+    PANEL_SHEEN_BOTTOM,
+    SEVERE_AMBER,
+    TEXT_MUTED,
+    TEXT_PRIMARY,
+    TEXT_SECONDARY,
+    role,
+    tone,
+)
 from .widgets import Card, Pill, populate_location_combo, select_state_location
 
 try:  # PySide6 is a hard dependency, but keep a clear error if OpenGL modules are absent.
@@ -42,6 +63,55 @@ except Exception:  # pragma: no cover - only on a broken Qt install
 from ..render.fallback import FallbackSliceWidget
 
 
+class ColorbarWidget(QWidget):
+    """Full-width 10-75 dBZ dark-mode gradient bar with tick labels."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMinimumHeight(26)
+        self.setMaximumHeight(28)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self._threshold: float | None = None
+
+    def set_threshold(self, dbz: float | None) -> None:
+        self._threshold = dbz
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        w, h = self.width(), self.height()
+        bar_h = 11.0
+        x0 = 4.0
+        bw = max(20.0, w - 8.0)
+        stops = colorbar_stops_hex()
+        lo_dbz, hi_dbz = stops[0][0], stops[-1][0]
+        grad = QLinearGradient(x0, 0, x0 + bw, 0)
+        for dbz, hex_color in stops:
+            t = (dbz - lo_dbz) / max(1e-6, hi_dbz - lo_dbz)
+            grad.setColorAt(max(0.0, min(1.0, t)), QColor(hex_color))
+        p.setPen(Qt.NoPen)
+        p.setBrush(grad)
+        p.drawRoundedRect(QRectF(x0, 1.0, bw, bar_h), 2.5, 2.5)
+        f = QFont(); f.setPointSize(7); f.setBold(True); p.setFont(f)
+        p.setPen(QColor(TEXT_MUTED))
+        for tick in (10, 20, 30, 40, 50, 60, 75):
+            t = (tick - lo_dbz) / max(1e-6, hi_dbz - lo_dbz)
+            tx = x0 + max(0.0, min(1.0, t)) * bw
+            label = f"{tick} dBZ"
+            fm = p.fontMetrics()
+            tw = fm.horizontalAdvance(label)
+            lx = max(0.0, min(w - tw - 1.0, tx - tw / 2.0))
+            p.drawText(QPointF(lx, h - 3.0), label)
+        if self._threshold is not None and lo_dbz <= self._threshold <= hi_dbz:
+            t = (self._threshold - lo_dbz) / (hi_dbz - lo_dbz)
+            tx = x0 + t * bw
+            p.setPen(QColor("#eef4fb"))
+            p.drawLine(QRectF(tx, 0.0, 0.0, bar_h + 1.0).topLeft(),
+                       QRectF(tx, 0.0, 0.0, bar_h + 1.0).bottomLeft())
+        p.end()
+
+
 class StormInspector(QFrame):
     """Text route to the 3D sample: value, height, scan time, basis and source."""
 
@@ -50,11 +120,11 @@ class StormInspector(QFrame):
         self.setObjectName("card")
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(16, 12, 16, 12)
+        lay.setContentsMargins(14, 8, 14, 8)
         lay.setSpacing(18)
 
         left = QVBoxLayout()
-        left.setSpacing(2)
+        left.setSpacing(1)
         top = QHBoxLayout()
         top.setSpacing(8)
         cap = QLabel("DATA INSPECTOR")
@@ -65,29 +135,29 @@ class StormInspector(QFrame):
         top.addWidget(self.quality_pill)
         left.addLayout(top)
         self.title_label = QLabel("Select a point on the slice")
-        self.title_label.setStyleSheet("font-size: 13px; font-weight: 700;")
+        self.title_label.setStyleSheet("font-size: 12px; font-weight: 700;")
         left.addWidget(self.title_label)
         self.value_label = QLabel("— dBZ")
-        self.value_label.setStyleSheet("font-size: 30px; font-weight: 750; color: #f3f7fb;")
+        self.value_label.setStyleSheet(f"font-size: 24px; font-weight: 750; color: {TEXT_PRIMARY};")
         left.addWidget(self.value_label)
         self.meta_label = QLabel("")
-        self.meta_label.setStyleSheet(f"color: {MUTED}; font-size: 11px;")
+        self.meta_label.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 11px;")
         self.meta_label.setWordWrap(True)
         left.addWidget(self.meta_label)
         left.addStretch(1)
         lay.addLayout(left, 0)
 
         right = QVBoxLayout()
-        right.setSpacing(5)
+        right.setSpacing(3)
         self.derivation_label = QLabel("")
         self.derivation_label.setWordWrap(True)
         self.derivation_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.derivation_label.setStyleSheet("color: #d7e3ef; font-size: 12px;")
+        self.derivation_label.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 11px;")
         right.addWidget(self.derivation_label)
         self.source_label = QLabel("")
         self.source_label.setWordWrap(True)
         self.source_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.source_label.setStyleSheet(f"color: {MUTED}; font-size: 10px;")
+        self.source_label.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px;")
         right.addWidget(self.source_label)
         right.addStretch(1)
         lay.addLayout(right, 1)
@@ -96,7 +166,7 @@ class StormInspector(QFrame):
         self.quality_pill.set_state("NO SELECTION", "muted")
         self.title_label.setText("Select a point on the slice")
         self.value_label.setText("— dBZ")
-        self.value_label.setStyleSheet("font-size: 30px; font-weight: 750; color: #f3f7fb;")
+        self.value_label.setStyleSheet(f"font-size: 24px; font-weight: 750; color: {TEXT_PRIMARY};")
         self.meta_label.setText("Click the lit vertical slice to inspect value, height, scan time and quality. Drag the amber base line to move the slice.")
         self.derivation_label.setText(
             "Quality is carried through the whole pipeline. Measured = a radar gate occupies that voxel. "
@@ -109,7 +179,7 @@ class StormInspector(QFrame):
         self.quality_pill.set_state("FRAME MISSING", "red")
         self.title_label.setText("No observation at this time")
         self.value_label.setText("No value")
-        self.value_label.setStyleSheet("font-size: 26px; font-weight: 700; color: #ffb3b3;")
+        self.value_label.setStyleSheet("font-size: 22px; font-weight: 700; color: #ffb3b3;")
         self.meta_label.setText(
             f"Shared cursor: {frame_ref.label} UTC · {frame_ref.frame_id}. The previous scan is cleared, not kept as current."
         )
@@ -121,17 +191,17 @@ class StormInspector(QFrame):
             self.quality_pill.set_state("OUTSIDE COVERAGE", "muted")
             self.title_label.setText("Outside sampled coverage")
             self.value_label.setText("No value")
-            self.value_label.setStyleSheet("font-size: 26px; font-weight: 700; color: #a9bccf;")
+            self.value_label.setStyleSheet(f"font-size: 22px; font-weight: 700; color: {TEXT_SECONDARY};")
         elif sample.quality == "measured_gate":
             self.quality_pill.set_state("MEASURED AT RADAR GATE", "live")
             self.title_label.setText("Reflectivity at a radar gate")
             self.value_label.setText(f"{sample.dbz:.1f} dBZ")
-            self.value_label.setStyleSheet("font-size: 30px; font-weight: 750; color: #f3f7fb;")
+            self.value_label.setStyleSheet(f"font-size: 24px; font-weight: 750; color: {TEXT_PRIMARY};")
         else:
             self.quality_pill.set_state("ESTIMATED BY GRIDDING", "amber")
             self.title_label.setText("Reflectivity from a gridded estimate")
             self.value_label.setText(f"{sample.dbz:.1f} dBZ")
-            self.value_label.setStyleSheet("font-size: 30px; font-weight: 750; color: #ffe0a3;")
+            self.value_label.setStyleSheet(f"font-size: 24px; font-weight: 750; color: {SEVERE_AMBER};")
         stamp = format_utc(sample.scan_time, "%Y-%m-%d %H:%M:%S UTC")
         station = ""
         fid = sample.frame_id or ""
@@ -203,10 +273,22 @@ class StormLabWorkspace(QWidget):
         self._live_sites: list[RadarSite] = []
         self._suppress_source_signal = False
         self._suppress_site_signal = False
-        self.threshold_dbz = 5.0
+        self._suppress_transport = False
+        self.threshold_dbz = 15.0
         self.slice_axis = "lat"
         self.elevation_km: float | None = None
         self._live_loader = self._default_live_loader
+        self._playback_speed = 1.0
+        self._play_interval_ms = 0
+        self._flash_override_fps: float | None = None
+        # Tactical overlays.
+        self._tracker = StormCellTracker("KTLX")
+        self._external_cells = False
+        self._storm_cells: list[StormCellTrack] = []
+        self._lightning_strikes: list[LightningStrike] = []
+        self._lightning_flashes: list[tuple[float, float, float]] = []
+        self._show_lightning = True
+        self._show_cells = True
 
         self._build()
         self._wire_state()
@@ -216,6 +298,7 @@ class StormLabWorkspace(QWidget):
         populate_location_combo(self.location_combo, self.state)
         self._sync_slice()
         self._sync_play_state()
+        self._sync_transport()
 
         # Periodic renderer telemetry (FPS + GPU vs fallback).
         self._telemetry_timer = QTimer(self)
@@ -229,237 +312,127 @@ class StormLabWorkspace(QWidget):
     # ---- construction -------------------------------------------------
     def _build(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(22, 16, 22, 14)
-        root.setSpacing(10)
+        root.setContentsMargins(14, 10, 14, 10)
+        root.setSpacing(8)
 
-        head = QHBoxLayout()
-        head.setSpacing(10)
+        # ---- Top command header --------------------------------------
+        header = QFrame()
+        header.setObjectName("stormHeader")
+        header.setStyleSheet(
+            f"QFrame#stormHeader {{ background: {PANEL}; border: 1px solid {BORDER_HAIRLINE}; border-radius: 10px; }}"
+        )
+        hl = QVBoxLayout(header)
+        hl.setContentsMargins(12, 8, 12, 8)
+        hl.setSpacing(6)
+
+        top_row = QHBoxLayout()
+        top_row.setSpacing(10)
         titles = QVBoxLayout()
-        titles.setSpacing(1)
-        title = QLabel("Storm Lab")
-        title.setObjectName("pageTitle")
-        titles.addWidget(title)
-        sub = QLabel("Fly around a live or archived storm, slice through it, and understand what you are seeing.")
-        sub.setObjectName("muted")
-        titles.addWidget(sub)
-        head.addLayout(titles, 1)
-        loc_label = QLabel("LOCATION")
+        titles.setSpacing(0)
+        self.title_label = QLabel("STORM LAB 3D · KTLX")
+        self.title_label.setStyleSheet(f"font-size: 13px; font-weight: 800; color: {TEXT_PRIMARY}; letter-spacing: 0.6px;")
+        titles.addWidget(self.title_label)
+        self.subtitle_label = QLabel("VOLUMETRIC CELL SCAN · VCP —")
+        self.subtitle_label.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px; font-weight: 600; letter-spacing: 0.5px;")
+        titles.addWidget(self.subtitle_label)
+        top_row.addLayout(titles, 0)
+
+        loc_label = QLabel("LOC")
         loc_label.setObjectName("small")
-        head.addWidget(loc_label)
+        top_row.addWidget(loc_label)
         self.location_combo = QComboBox()
         self.location_combo.setObjectName("stormLocationSwitcher")
-        self.location_combo.setMinimumWidth(190)
+        self.location_combo.setMinimumWidth(150)
         self.location_combo.setAccessibleName("Choose location for Storm Lab")
         self.location_combo.setToolTip("Switch the active location. Today, Radar Room and Storm Lab stay in sync.")
         self.location_combo.currentIndexChanged.connect(self._on_location_combo_changed)
-        head.addWidget(self.location_combo)
+        top_row.addWidget(self.location_combo, 0)
+
+        self.source_combo = QComboBox()
+        self.source_combo.setToolTip("Choose the latest live NEXRAD volume or a historical storm replay.")
+        self.source_combo.addItem("Live NEXRAD (latest scan)", "live")
+        self.source_combo.addItem("Historical Storm Replays · KTLX 20 May 2013", "replay")
+        self.source_combo.setMinimumWidth(190)
+        top_row.addWidget(self.source_combo, 1)
+        self.site_combo = QComboBox()
+        self.site_combo.setToolTip("Nearest WSR-88D radar sites for the active location. Pick one to load its latest volume.")
+        self.site_combo.setMinimumWidth(150)
+        top_row.addWidget(self.site_combo, 1)
+
+        self.timestep_label = QLabel("TIMESTEP: 12:15 PM MST (0m ago)")
+        self.timestep_label.setStyleSheet(
+            f"color: {TEXT_SECONDARY}; font-size: 10px; font-weight: 700; padding: 3px 8px; "
+            "background: rgba(45,212,191,0.08); border: 1px solid rgba(45,212,191,0.25); border-radius: 5px;"
+        )
+        top_row.addWidget(self.timestep_label, 0)
+
         self.mode_pill = Pill("HISTORICAL REPLAY", "amber")
-        head.addWidget(self.mode_pill)
-        self.view_pill = Pill("DATA VIEW", "muted")
-        head.addWidget(self.view_pill)
+        top_row.addWidget(self.mode_pill)
         self.render_pill = Pill("GPU", "muted")
-        head.addWidget(self.render_pill)
-        root.addLayout(head)
+        top_row.addWidget(self.render_pill)
+        hl.addLayout(top_row)
 
-        body = QHBoxLayout()
-        body.setSpacing(12)
-
-        controls = Card()
-        cl = QVBoxLayout(controls)
-        cl.setContentsMargins(14, 14, 14, 14)
-        cl.setSpacing(8)
-
-        def section(text: str) -> None:
-            lbl = QLabel(text)
-            lbl.setObjectName("sectionTitle")
-            cl.addWidget(lbl)
-
-        section("VIEW")
-        row = QHBoxLayout()
-        row.setSpacing(6)
+        tools_row = QHBoxLayout()
+        tools_row.setSpacing(6)
         self.data_btn = QPushButton("Data View")
         self.data_btn.setProperty("role", "seg")
         self.data_btn.setProperty("active", "true")
         self.data_btn.setToolTip("Instrument colours and gridded estimates only. No illustrative clouds.")
         self.data_btn.clicked.connect(lambda: self.set_cinematic(False))
-        row.addWidget(self.data_btn)
+        tools_row.addWidget(self.data_btn)
         self.cine_btn = QPushButton("Cinematic")
         self.cine_btn.setProperty("role", "seg")
         self.cine_btn.setToolTip("Adds atmospheric lighting and illustrative clouds. Clouds are labelled as not measured.")
         self.cine_btn.clicked.connect(lambda: self.set_cinematic(True))
-        row.addWidget(self.cine_btn)
-        cl.addLayout(row)
-        self.view_note = QLabel("Data View: what the instrument captured and what was estimated.")
-        self.view_note.setObjectName("small")
-        self.view_note.setWordWrap(True)
-        cl.addWidget(self.view_note)
-
-        section("RADAR SOURCE")
-        self.source_combo = QComboBox()
-        self.source_combo.setToolTip("Choose the latest live NEXRAD volume or a historical storm replay.")
-        self.source_combo.addItem("Live NEXRAD (latest scan)", "live")
-        self.source_combo.addItem("Historical Storm Replays · KTLX 20 May 2013", "replay")
-        cl.addWidget(self.source_combo)
-        self.site_combo = QComboBox()
-        self.site_combo.setToolTip("Nearest WSR-88D radar sites for the active location. Pick one to load its latest volume.")
-        cl.addWidget(self.site_combo)
+        tools_row.addWidget(self.cine_btn)
+        self.view_pill = Pill("DATA VIEW", "muted")
+        tools_row.addWidget(self.view_pill)
+        tools_row.addSpacing(6)
+        self.lightning_chip = QPushButton("LIGHTNING PULSES")
+        self.lightning_chip.setProperty("role", "chip")
+        self.lightning_chip.setCheckable(True)
+        self.lightning_chip.setChecked(True)
+        self.lightning_chip.setToolTip("Toggle lightning flash illumination on the volumetric storm and baseplate.")
+        self.lightning_chip.toggled.connect(self.set_show_lightning)
+        tools_row.addWidget(self.lightning_chip)
+        self.cones_chip = QPushButton("CELL CONES")
+        self.cones_chip.setProperty("role", "chip")
+        self.cones_chip.setCheckable(True)
+        self.cones_chip.setChecked(True)
+        self.cones_chip.setToolTip("Toggle tracked storm-cell motion vectors and forecast cones.")
+        self.cones_chip.toggled.connect(self.set_show_cell_cones)
+        tools_row.addWidget(self.cones_chip)
+        tools_row.addSpacing(6)
         self.live_info_label = QLabel("Live scan: waiting for radar site")
         self.live_info_label.setObjectName("small")
-        self.live_info_label.setWordWrap(True)
-        self.live_info_label.setStyleSheet(f"color: {MUTED}; font-size: 11px;")
-        cl.addWidget(self.live_info_label)
+        self.live_info_label.setWordWrap(False)
+        self.live_info_label.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px;")
+        tools_row.addWidget(self.live_info_label, 1)
         self.live_refresh_btn = QPushButton("Refresh live scan")
         self.live_refresh_btn.setProperty("role", "ghost")
         self.live_refresh_btn.setToolTip("Fetch the newest NEXRAD Level II volume from NOAA's public S3 mirror (background worker).")
         self.live_refresh_btn.clicked.connect(self.refresh_live)
-        cl.addWidget(self.live_refresh_btn)
-
-        section("CAMERA")
-        cam_row1 = QHBoxLayout()
-        cam_row1.setSpacing(6)
-        for name in ("orbit", "overhead", "side"):
-            b = QPushButton(name.capitalize())
-            b.setProperty("role", "ghost")
-            b.setToolTip({
-                "orbit": "Orbit camera: left-drag to rotate, wheel to zoom.",
-                "overhead": "Overhead view of the volume.",
-                "side": "Low side view across the vertical slice.",
-            }[name])
-            b.clicked.connect(lambda _=False, n=name: self._preset(n))
-            cam_row1.addWidget(b)
-        cl.addLayout(cam_row1)
-        self.reset_btn = QPushButton("Reset view")
-        self.reset_btn.setProperty("role", "ghost")
-        self.reset_btn.setToolTip("Reset the camera (double-click the view also resets it).")
-        self.reset_btn.clicked.connect(self._reset_view)
-        cl.addWidget(self.reset_btn)
-        pitch_lbl_row = QHBoxLayout()
-        p1 = QLabel("Camera altitude")
-        p1.setObjectName("small")
-        pitch_lbl_row.addWidget(p1)
-        pitch_lbl_row.addStretch(1)
-        self.pitch_label = QLabel("24°")
-        self.pitch_label.setObjectName("small")
-        pitch_lbl_row.addWidget(self.pitch_label)
-        cl.addLayout(pitch_lbl_row)
-        self.pitch_slider = QSlider(Qt.Horizontal)
-        self.pitch_slider.setRange(4, 84)
-        self.pitch_slider.setValue(24)
-        self.pitch_slider.setToolTip("Raise or lower the camera angle above the storm.")
-        self.pitch_slider.valueChanged.connect(self._on_pitch)
-        cl.addWidget(self.pitch_slider)
-
-        section("VERTICAL CROSS-SECTION")
-        axis_row = QHBoxLayout()
-        axis_row.setSpacing(6)
-        axis_lbl = QLabel("Cut plane")
-        axis_lbl.setObjectName("small")
-        axis_row.addWidget(axis_lbl)
-        self.slice_axis_combo = QComboBox()
-        self.slice_axis_combo.addItem("Latitude cut (E–W)", "lat")
-        self.slice_axis_combo.addItem("Longitude cut (N–S)", "lon")
-        self.slice_axis_combo.setToolTip("Choose an east-west RHI-style plane at a latitude or a north-south plane at a longitude.")
-        self.slice_axis_combo.currentIndexChanged.connect(self._on_axis_changed)
-        axis_row.addWidget(self.slice_axis_combo, 1)
-        cl.addLayout(axis_row)
-        sl_row = QHBoxLayout()
-        self.slice_axis_label = QLabel("Latitude")
-        self.slice_axis_label.setObjectName("small")
-        sl_row.addWidget(self.slice_axis_label)
-        sl_row.addStretch(1)
-        self.slice_label = QLabel("35.340°N")
-        self.slice_label.setStyleSheet(f"color: {AMBER}; font-weight: 700; font-size: 12px;")
-        sl_row.addWidget(self.slice_label)
-        cl.addLayout(sl_row)
-        self.slice_slider = QSlider(Qt.Horizontal)
-        self.slice_slider.setRange(0, 1000)
-        self.slice_slider.setToolTip("Move the vertical cross-section cut plane through the storm.")
-        self.slice_slider.valueChanged.connect(self._on_slice_slider)
-        cl.addWidget(self.slice_slider)
-        self.slice_note = QLabel("Drag the amber base line in the view, or use this slider. Click the lit slice to inspect.")
-        self.slice_note.setObjectName("small")
-        self.slice_note.setWordWrap(True)
-        cl.addWidget(self.slice_note)
-
-        section("THRESHOLD & ELEVATION")
-        thr_row = QHBoxLayout()
-        thr_lbl = QLabel("dBZ threshold")
-        thr_lbl.setObjectName("small")
-        thr_row.addWidget(thr_lbl)
-        thr_row.addStretch(1)
-        self.threshold_label = QLabel("5 dBZ")
-        self.threshold_label.setStyleSheet(f"color: {AMBER}; font-weight: 700; font-size: 11px;")
-        thr_row.addWidget(self.threshold_label)
-        cl.addLayout(thr_row)
-        self.threshold_slider = QSlider(Qt.Horizontal)
-        self.threshold_slider.setRange(5, 45)
-        self.threshold_slider.setValue(5)
-        self.threshold_slider.setToolTip("Hide echoes weaker than this dBZ threshold in both GPU and 2D views.")
-        self.threshold_slider.valueChanged.connect(self._on_threshold)
-        cl.addWidget(self.threshold_slider)
-        elev_row = QHBoxLayout()
-        self.elevation_lock_btn = QPushButton("Lock elevation slice")
-        self.elevation_lock_btn.setProperty("role", "ghost")
-        self.elevation_lock_btn.setCheckable(True)
-        self.elevation_lock_btn.setToolTip("Show a horizontal constant-altitude reference plane at the elevation below.")
-        self.elevation_lock_btn.toggled.connect(self._on_elevation_lock)
-        elev_row.addWidget(self.elevation_lock_btn, 1)
-        self.elevation_label = QLabel("off")
-        self.elevation_label.setObjectName("small")
-        elev_row.addWidget(self.elevation_label)
-        cl.addLayout(elev_row)
-        self.elevation_slider = QSlider(Qt.Horizontal)
-        self.elevation_slider.setRange(5, 180)
-        self.elevation_slider.setValue(30)
-        self.elevation_slider.setToolTip("Constant-altitude plane in km MSL. Moving it turns the elevation lock on.")
-        self.elevation_slider.valueChanged.connect(self._on_elevation_slider)
-        cl.addWidget(self.elevation_slider)
-
+        tools_row.addWidget(self.live_refresh_btn)
         self.fallback_btn = QPushButton("Use 2D fallback")
         self.fallback_btn.setProperty("role", "ghost")
         self.fallback_btn.setToolTip("Force the QPainter 2D slice fallback, the same path used when OpenGL 3.3 is unavailable.")
         self.fallback_btn.clicked.connect(self._force_fallback_view)
-        cl.addWidget(self.fallback_btn)
+        tools_row.addWidget(self.fallback_btn)
+        hl.addLayout(tools_row)
+        root.addWidget(header)
 
-        section("HISTORICAL PACK")
-        pack = self.state.pack
-        self.pack_label = QLabel(
-            f"KTLX · 20 May 2013 · Moore, OK\n"
-            f"{len([f for f in pack.frames if not f.missing])} scans + {len([f for f in pack.frames if f.missing])} explicit gap · {pack.pack_bytes / 1e6:.2f} MB\n"
-            "Replays only; live NEXRAD is fetched separately. Reflectivity only."
-        )
-        self.pack_label.setObjectName("small")
-        self.pack_label.setWordWrap(True)
-        cl.addWidget(self.pack_label)
-        self.render_status = QLabel("Rendering: starting OpenGL 3.3…")
-        self.render_status.setObjectName("small")
-        self.render_status.setWordWrap(True)
-        cl.addWidget(self.render_status)
-        cl.addStretch(1)
-
-        controls_scroll = QScrollArea()
-        controls_scroll.setWidgetResizable(True)
-        controls_scroll.setFrameShape(QFrame.NoFrame)
-        controls_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        controls_scroll.setFixedWidth(268)
-        controls_scroll.setWidget(controls)
-        controls_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
-        self.controls_body = controls
-        self.controls = controls_scroll
-        body.addWidget(controls_scroll)
-
+        # ---- Viewport + live banner ----------------------------------
         right = QVBoxLayout()
-        right.setSpacing(10)
+        right.setSpacing(8)
 
-        # Live status / error banner with wired recovery actions.
         self.live_banner = QFrame()
         self.live_banner.setObjectName("liveBanner")
         self.live_banner.setStyleSheet(
             "QFrame#liveBanner { background: #22181a; border: 1px solid #8a5057; border-radius: 10px; }"
         )
         bl = QVBoxLayout(self.live_banner)
-        bl.setContentsMargins(12, 8, 12, 8)
-        bl.setSpacing(6)
+        bl.setContentsMargins(12, 6, 12, 6)
+        bl.setSpacing(5)
         self.live_banner_label = QLabel("")
         self.live_banner_label.setWordWrap(True)
         self.live_banner_label.setStyleSheet("color: #ffd4d4; font-size: 12px; font-weight: 600;")
@@ -524,11 +497,214 @@ class StormLabWorkspace(QWidget):
             self._fallback_reason = "PySide6 OpenGL modules are not available."
         vl.addWidget(self.stack)
         right.addWidget(view_card, 1)
+        root.addLayout(right, 1)
+
+        # ---- Bottom control deck (directly below viewport) -----------
+        deck = QFrame()
+        deck.setObjectName("stormDeck")
+        deck.setStyleSheet(
+            f"QFrame#stormDeck {{ background: {PANEL_SHEEN_BOTTOM}; border: 1px solid {BORDER_HAIRLINE}; border-radius: 10px; }}"
+        )
+        dl = QVBoxLayout(deck)
+        dl.setContentsMargins(12, 8, 12, 8)
+        dl.setSpacing(6)
+
+        controls_row = QHBoxLayout()
+        controls_row.setSpacing(14)
+        # dBZ threshold.
+        thr_col = QVBoxLayout()
+        thr_col.setSpacing(2)
+        thr_top = QHBoxLayout()
+        thr_lbl = QLabel("dBZ ISOSURFACE THRESHOLD")
+        thr_lbl.setObjectName("small")
+        thr_lbl.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 9px; font-weight: 700; letter-spacing: 0.5px;")
+        thr_top.addWidget(thr_lbl)
+        thr_top.addStretch(1)
+        self.threshold_label = QLabel("15 dBZ")
+        self.threshold_label.setStyleSheet(f"color: {ACCENT}; font-weight: 800; font-size: 11px;")
+        thr_top.addWidget(self.threshold_label)
+        thr_col.addLayout(thr_top)
+        self.threshold_slider = QSlider(Qt.Horizontal)
+        self.threshold_slider.setRange(15, 75)
+        self.threshold_slider.setValue(15)
+        self.threshold_slider.setToolTip("Hide echoes weaker than this dBZ threshold in both GPU and 2D views.")
+        self.threshold_slider.valueChanged.connect(self._on_threshold)
+        self.threshold_slider.setMinimumWidth(180)
+        thr_col.addWidget(self.threshold_slider)
+        controls_row.addLayout(thr_col, 2)
+
+        # Cut-plane / RHI.
+        cut_col = QVBoxLayout()
+        cut_col.setSpacing(2)
+        cut_top = QHBoxLayout()
+        cut_lbl = QLabel("CUT-PLANE ELEVATION / RHI")
+        cut_lbl.setObjectName("small")
+        cut_lbl.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 9px; font-weight: 700; letter-spacing: 0.5px;")
+        cut_top.addWidget(cut_lbl)
+        cut_top.addStretch(1)
+        self.slice_axis_combo = QComboBox()
+        self.slice_axis_combo.addItem("Latitude cut (E–W)", "lat")
+        self.slice_axis_combo.addItem("Longitude cut (N–S)", "lon")
+        self.slice_axis_combo.setToolTip("Choose an east-west RHI-style plane at a latitude or a north-south plane at a longitude.")
+        self.slice_axis_combo.currentIndexChanged.connect(self._on_axis_changed)
+        cut_top.addWidget(self.slice_axis_combo)
+        self.slice_axis_label = QLabel("Latitude")
+        self.slice_axis_label.setObjectName("small")
+        self.slice_axis_label.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px;")
+        cut_top.addWidget(self.slice_axis_label)
+        self.slice_label = QLabel("35.340°N")
+        self.slice_label.setStyleSheet(f"color: {ACCENT}; font-weight: 800; font-size: 11px;")
+        cut_top.addWidget(self.slice_label)
+        cut_col.addLayout(cut_top)
+        self.slice_slider = QSlider(Qt.Horizontal)
+        self.slice_slider.setRange(0, 1000)
+        self.slice_slider.setToolTip("Move the vertical cross-section cut plane through the storm.")
+        self.slice_slider.valueChanged.connect(self._on_slice_slider)
+        self.slice_slider.setMinimumWidth(180)
+        cut_col.addWidget(self.slice_slider)
+        controls_row.addLayout(cut_col, 2)
+
+        # Elevation lock.
+        elev_col = QVBoxLayout()
+        elev_col.setSpacing(2)
+        elev_top = QHBoxLayout()
+        self.elevation_lock_btn = QPushButton("Lock elevation slice")
+        self.elevation_lock_btn.setProperty("role", "chip")
+        self.elevation_lock_btn.setCheckable(True)
+        self.elevation_lock_btn.setToolTip("Show a horizontal constant-altitude reference plane at the elevation below.")
+        self.elevation_lock_btn.toggled.connect(self._on_elevation_lock)
+        elev_top.addWidget(self.elevation_lock_btn)
+        self.elevation_label = QLabel("off")
+        self.elevation_label.setObjectName("small")
+        elev_top.addWidget(self.elevation_label)
+        elev_top.addStretch(1)
+        elev_col.addLayout(elev_top)
+        self.elevation_slider = QSlider(Qt.Horizontal)
+        self.elevation_slider.setRange(5, 180)
+        self.elevation_slider.setValue(30)
+        self.elevation_slider.setToolTip("Constant-altitude plane in km MSL. Moving it turns the elevation lock on.")
+        self.elevation_slider.valueChanged.connect(self._on_elevation_slider)
+        elev_col.addWidget(self.elevation_slider)
+        controls_row.addLayout(elev_col, 1)
+
+        # Renderer readout.
+        rend_col = QVBoxLayout()
+        rend_col.setSpacing(2)
+        self.renderer_label = QLabel("RENDERER: STARTING")
+        self.renderer_label.setStyleSheet(f"color: {TEXT_PRIMARY}; font-size: 11px; font-weight: 800; letter-spacing: 0.4px;")
+        rend_col.addWidget(self.renderer_label)
+        self.render_status = QLabel("Rendering: starting OpenGL 3.3…")
+        self.render_status.setObjectName("small")
+        self.render_status.setWordWrap(True)
+        self.render_status.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px;")
+        rend_col.addWidget(self.render_status)
+        controls_row.addLayout(rend_col, 1)
+        dl.addLayout(controls_row)
+
+        # Camera presets + Data/Cinematic view row.
+        cam_row = QHBoxLayout()
+        cam_row.setSpacing(5)
+        cam_lbl = QLabel("CAMERA")
+        cam_lbl.setObjectName("small")
+        cam_lbl.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 9px; font-weight: 700;")
+        cam_row.addWidget(cam_lbl)
+        self.camera_buttons: dict[str, QPushButton] = {}
+        for key, label in (
+            ("perspective", "PERSPECTIVE"),
+            ("north", "NORTH"),
+            ("west", "WEST"),
+            ("vertical", "VERTICAL CROSS-SECTION"),
+            ("orbit_lock", "ORBIT LOCK"),
+        ):
+            b = QPushButton(label)
+            b.setProperty("role", "seg")
+            b.setProperty("active", "true" if key == "perspective" else "false")
+            b.setToolTip({
+                "perspective": "Perspective orbit camera.",
+                "north": "Look north across the volume from the south.",
+                "west": "Look west across the volume from the east.",
+                "vertical": "RHI vertical cross-section view with GL cut-plane clip.",
+                "orbit_lock": "Lock to the orbit camera preset.",
+            }[key])
+            b.clicked.connect(lambda _=False, k=key: self._preset(k))
+            cam_row.addWidget(b)
+            self.camera_buttons[key] = b
+        cam_row.addStretch(1)
+        # Legacy controls kept for API compatibility.
+        self.reset_btn = QPushButton("Reset view")
+        self.reset_btn.setProperty("role", "ghost")
+        self.reset_btn.setToolTip("Reset the camera (double-click the view also resets it).")
+        self.reset_btn.clicked.connect(self._reset_view)
+        cam_row.addWidget(self.reset_btn)
+        self.pitch_label = QLabel("24°")
+        self.pitch_label.setObjectName("small")
+        cam_row.addWidget(self.pitch_label)
+        self.pitch_slider = QSlider(Qt.Horizontal)
+        self.pitch_slider.setRange(4, 84)
+        self.pitch_slider.setValue(24)
+        self.pitch_slider.setFixedWidth(90)
+        self.pitch_slider.setToolTip("Raise or lower the camera angle above the storm.")
+        self.pitch_slider.valueChanged.connect(self._on_pitch)
+        cam_row.addWidget(self.pitch_slider)
+        dl.addLayout(cam_row)
+
+        # Full-width 10-75 dBZ colorbar.
+        self.colorbar = ColorbarWidget()
+        dl.addWidget(self.colorbar)
+
+        # Transport bar.
+        transport = QHBoxLayout()
+        transport.setSpacing(6)
+        self.play_btn = QPushButton("Play")
+        self.play_btn.setProperty("role", "ghost")
+        self.play_btn.setFixedWidth(64)
+        self.play_btn.setToolTip("Play or pause the shared radar timeline.")
+        self.play_btn.clicked.connect(self._on_play_clicked)
+        transport.addWidget(self.play_btn)
+        self.speed_buttons: dict[float, QPushButton] = {}
+        for mult in (1.0, 2.0, 5.0, 10.0):
+            sb = QPushButton(f"{int(mult)}x")
+            sb.setProperty("role", "seg")
+            sb.setProperty("active", "true" if mult == 1.0 else "false")
+            sb.setFixedWidth(34)
+            sb.setToolTip(f"Playback speed {int(mult)}x.")
+            sb.clicked.connect(lambda _=False, m=mult: self.set_playback_speed(m))
+            transport.addWidget(sb)
+            self.speed_buttons[mult] = sb
+        self.transport_time_label = QLabel("—")
+        self.transport_time_label.setObjectName("small")
+        self.transport_time_label.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 10px;")
+        transport.addSpacing(6)
+        transport.addWidget(self.transport_time_label)
+        self.timeline_slider = QSlider(Qt.Horizontal)
+        self.timeline_slider.setRange(0, 0)
+        self.timeline_slider.setToolTip("Scrub the shared radar timeline.")
+        self.timeline_slider.valueChanged.connect(self._on_transport_slider)
+        transport.addWidget(self.timeline_slider, 1)
+        self.transport_end_label = QLabel("")
+        self.transport_end_label.setObjectName("small")
+        self.transport_end_label.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px;")
+        transport.addWidget(self.transport_end_label)
+        dl.addLayout(transport)
+
+        # Legacy labels for pack/status kept on the deck for API compatibility.
+        pack = self.state.pack
+        self.pack_label = QLabel(
+            f"KTLX · 20 May 2013 · Moore, OK · "
+            f"{len([f for f in pack.frames if not f.missing])} scans + {len([f for f in pack.frames if f.missing])} explicit gap · "
+            f"{pack.pack_bytes / 1e6:.2f} MB"
+        )
+        self.pack_label.setObjectName("small")
+        self.pack_label.setVisible(False)
+        dl.addWidget(self.pack_label)
+
+        self.deck = deck
+        self.controls = deck
+        self.controls_body = deck
+        root.addWidget(deck)
 
         self.inspector = StormInspector()
-        right.addWidget(self.inspector)
-        body.addLayout(right, 1)
-        root.addLayout(body, 1)
+        root.addWidget(self.inspector)
         self.setFocusPolicy(Qt.StrongFocus)
 
         # Control wiring.
@@ -598,12 +774,12 @@ class StormLabWorkspace(QWidget):
         self.site_combo.setCurrentIndex(0)
         self.live_station = str(self.site_combo.currentData() or "KTLX")
         self.site_combo.blockSignals(False)
+        self._tracker = StormCellTracker(self.live_station)
         self._suppress_source_signal = True
         self.source_combo.setCurrentIndex(0 if live else 1)
         self._suppress_source_signal = False
         self._apply_source_mode()
         if live:
-            # Show the waiting state until the background fetch answers.
             self.live_info_label.setText(f"Live NEXRAD: waiting to fetch {self.live_station}…")
         else:
             self.live_info_label.setText("Historical replay selected · live NEXRAD fetch idle")
@@ -619,6 +795,42 @@ class StormLabWorkspace(QWidget):
         for w in (self.gl_widget, self.fallback_widget):
             if w is not None and hasattr(w, "set_mode_label"):
                 w.set_mode_label(label)
+        self._refresh_header()
+
+    def _refresh_header(self) -> None:
+        station = self.live_station if not self._historical_mode else "KTLX"
+        self.title_label.setText(f"STORM LAB 3D · {station}")
+        vcp = None
+        if not self._historical_mode and self.live_volume is not None:
+            vcp = self.live_volume.vcp
+        elif self._historical_mode:
+            vol = self._current_volume()
+            try:
+                vcp = vol.scan.vcp if vol is not None else None
+            except Exception:
+                vcp = None
+        self.subtitle_label.setText(f"VOLUMETRIC CELL SCAN · VCP-{vcp if vcp is not None else '—'}")
+        # Timestep badge from the active frame / live scan.
+        stamp = "—"
+        ago = ""
+        if not self._historical_mode and self.live_volume is not None:
+            scan_time = getattr(self.live_volume, "scan_time", None)
+            if scan_time is not None:
+                stamp = format_utc(scan_time, "%I:%M %p UTC").lstrip("0")
+                try:
+                    from datetime import datetime, timezone
+                    now = datetime.now(timezone.utc)
+                    dt = scan_time if scan_time.tzinfo else scan_time.replace(tzinfo=timezone.utc)
+                    mins = max(0, int((now - dt).total_seconds() // 60))
+                    ago = f" ({mins}m ago)"
+                except Exception:
+                    ago = ""
+        elif self._historical_mode:
+            cur = self.state.cursor.current()
+            if cur is not None and cur.time is not None:
+                stamp = format_utc(cur.time, "%I:%M %p UTC").lstrip("0")
+                ago = f" ({cur.label} UTC)" if getattr(cur, "label", "") else ""
+        self.timestep_label.setText(f"TIMESTEP: {stamp}{ago}")
 
     def _refresh_location_combo(self) -> None:
         if getattr(self, "_closed", False):
@@ -649,8 +861,11 @@ class StormLabWorkspace(QWidget):
         self.site_combo.blockSignals(False)
         changed = new_site != self.live_station
         self.live_station = new_site
+        self._tracker = StormCellTracker(self.live_station)
+        self._retrack_current_frame()
         if not self._is_live_state():
             # Keep offline/replay content as-is; only the nearest-site list moves.
+            self._refresh_header()
             return
         if not self._historical_mode and (changed or self.live_volume is not None):
             self.live_volume = None
@@ -669,6 +884,7 @@ class StormLabWorkspace(QWidget):
         mode = self.source_combo.currentData() or "replay"
         if mode == "replay":
             self._historical_mode = True
+            self._tracker.reset()
             self.live_banner.setVisible(False)
             self.live_info_label.setText("Historical replay selected · shared cursor controls the scans")
             self._apply_source_mode()
@@ -691,11 +907,13 @@ class StormLabWorkspace(QWidget):
         if not station:
             return
         self.live_station = station
+        self._tracker = StormCellTracker(station)
         self.live_volume = None
         self._live_selection = None
         if self._historical_mode:
             # Choosing a radar site is a live action: switch from replay only when LIVE is possible.
             if not self._is_live_state():
+                self._refresh_header()
                 return
             self._historical_mode = False
             self._suppress_source_signal = True
@@ -747,6 +965,7 @@ class StormLabWorkspace(QWidget):
         self.live_banner.setVisible(False)
         self.mode_pill.set_state(f"LIVE NEXRAD · {station} · LOADING", "amber")
         self.live_info_label.setText(f"Fetching latest {station} Level II volume from NOAA S3…")
+        self._refresh_header()
         # In the merged app, state.refresh_radar fetches the live volume and
         # reports liveVolumeChanged; use it unless a test/custom loader is set.
         merged_refresh = getattr(self.state, "refresh_radar", None)
@@ -843,6 +1062,9 @@ class StormLabWorkspace(QWidget):
         detail = f" · {scan.detail}" if scan.detail else ""
         self.live_info_label.setText(f"{self.live_station} · {stamp} · {vcp} · LIVE{detail}")
         self.mode_pill.set_state(f"LIVE NEXRAD · {self.live_station}", "live")
+        self._update_cells_for_volume(vol, scan.scan_time)
+        self._refresh_header()
+        self._sync_transport()
         self._update_render_status()
         self._try_emit_status(f"Live NEXRAD volume loaded: {self.live_station} {stamp}.")
 
@@ -874,7 +1096,9 @@ class StormLabWorkspace(QWidget):
         self.mode_pill.set_state("LIVE NEXRAD · NO DATA", "amber")
         self.live_info_label.setText(f"No live scan for {self.live_station} — retry, choose the next nearest radar, or use the live 2D composite.")
         self.inspector.set_hint()
+        self.set_storm_cells([])
         self._update_render_status()
+        self._refresh_header()
         self._try_emit_status(f"Live NEXRAD unavailable: {message}")
 
     def set_live_error(self, message: str, kind: str = "decode_failed") -> None:
@@ -985,6 +1209,16 @@ class StormLabWorkspace(QWidget):
             dst.set_elevation_km(self.elevation_km)
         if hasattr(dst, "set_mode_label"):
             dst.set_mode_label("HISTORICAL REPLAY" if self._historical_mode else "LIVE NEXRAD")
+        if hasattr(dst, "set_show_lightning"):
+            dst.set_show_lightning(self._show_lightning)
+        if hasattr(dst, "set_show_cell_cones"):
+            dst.set_show_cell_cones(self._show_cells)
+        if hasattr(dst, "set_storm_cells"):
+            dst.set_storm_cells(self._storm_cells)
+        if hasattr(dst, "set_lightning_strikes"):
+            dst.set_lightning_strikes(self._lightning_strikes)
+        if hasattr(dst, "set_lightning_flashes"):
+            dst.set_lightning_flashes(self._lightning_flashes)
         dst.set_volume(vol)
         if self._historical_mode:
             cur = self.state.cursor.current()
@@ -1011,13 +1245,20 @@ class StormLabWorkspace(QWidget):
                 w.set_elevation_km(self.elevation_km)
             if hasattr(w, "set_mode_label"):
                 w.set_mode_label(label)
+            if hasattr(w, "set_show_lightning"):
+                w.set_show_lightning(self._show_lightning)
+            if hasattr(w, "set_show_cell_cones"):
+                w.set_show_cell_cones(self._show_cells)
 
     def telemetry(self) -> dict:
         active = self._active_view()
         fn = getattr(active, "telemetry", None)
         if callable(fn):
             try:
-                return dict(fn())
+                info = dict(fn())
+                if self._flash_override_fps is not None:
+                    info["fps"] = float(self._flash_override_fps)
+                return info
             except Exception:
                 pass
         info = dict(getattr(active, "gl_info", {}) or {})
@@ -1027,14 +1268,35 @@ class StormLabWorkspace(QWidget):
         info.setdefault("fps", 0.0)
         return info
 
+    def renderer_mode(self) -> str:
+        """Return ``volumetric_gl`` or ``software_fallback`` for the active view."""
+        active = self._active_view()
+        info = self.telemetry()
+        is_gpu = bool(info.get("is_gpu")) and active is self.gl_widget and not info.get("fallback", False)
+        return "volumetric_gl" if is_gpu else "software_fallback"
+
+    def renderer_text(self) -> str:
+        """Short renderer readout for the workstation footer, e.g. ``VOLUMETRIC GL (60.4 FPS)``."""
+        info = self.telemetry()
+        fps = float(info.get("fps") or 0.0)
+        if self.renderer_mode() == "volumetric_gl":
+            base = "VOLUMETRIC GL"
+        else:
+            base = "SOFTWARE FALLBACK"
+        return f"{base} ({fps:.1f} FPS)" if fps > 0.2 else base
+
     def _update_render_status(self) -> None:
         active = self._active_view()
         info = self.telemetry()
-        is_gpu = bool(info.get("is_gpu")) and active is self.gl_widget
+        is_gpu = bool(info.get("is_gpu")) and active is self.gl_widget and not info.get("fallback", False)
         fps = float(info.get("fps") or 0.0)
         if is_gpu:
+            fps_txt = f" ({fps:.1f} FPS)" if fps > 0.2 else ""
+            self.renderer_label.setText(f"RENDERER: VOLUMETRIC GL{fps_txt}")
             self.render_pill.set_state(f"GPU · OPENGL 3.3 · {fps:.0f} FPS" if fps > 0.2 else "GPU · OPENGL 3.3", "live")
         else:
+            fps_txt = f" ({fps:.1f} FPS)" if fps > 0.2 else ""
+            self.renderer_label.setText(f"RENDERER: SOFTWARE FALLBACK{fps_txt}")
             self.render_pill.set_state(f"2D FALLBACK · {fps:.0f} FPS" if fps > 0.2 else "2D FALLBACK", "amber")
         adapter = info.get("adapter") or info.get("renderer") or "QPainter"
         version = info.get("version") or ""
@@ -1066,28 +1328,41 @@ class StormLabWorkspace(QWidget):
         self.fallback_widget.set_cinematic(self.cinematic)
         if self.cinematic:
             self.view_pill.set_state("CINEMATIC VIEW · CLOUDS ILLUSTRATIVE", "amber")
-            self.view_note.setText("Cinematic View adds atmospheric lighting and illustrative clouds. Clouds are NOT measured and do not show real cloud outlines.")
         else:
             self.view_pill.set_state("DATA VIEW", "muted")
-            self.view_note.setText("Data View: what the instrument captured and what was estimated. No illustrative clouds.")
+
+    def _set_camera_button_active(self, active_key: str) -> None:
+        for key, btn in self.camera_buttons.items():
+            btn.setProperty("active", "true" if key == active_key else "false")
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
 
     def _preset(self, name: str) -> None:
+        key = str(name or "").lower()
+        active_key = key
+        if key in {"vertical_cross_section", "vertical"}:
+            active_key = "vertical"
+        self._set_camera_button_active(active_key)
         if self.gl_widget is not None:
-            self.gl_widget.preset_view(name)
-            cam = self.gl_widget.camera()
+            self.gl_widget.preset_view(active_key)
+            cams = self.gl_widget.preset_target(active_key)
             self.pitch_slider.blockSignals(True)
-            self.pitch_slider.setValue(int(round(cam.pitch_deg)))
+            self.pitch_slider.setValue(int(round(cams.pitch_deg)))
             self.pitch_slider.blockSignals(False)
-            self.pitch_label.setText(f"{int(round(cam.pitch_deg))}°")
+            self.pitch_label.setText(f"{int(round(cams.pitch_deg))}°")
+        self.fallback_widget.preset_view(active_key)
+        if active_key == "vertical":
+            self.slice_axis_combo.setCurrentIndex(self.slice_axis_combo.findData("lat"))
 
     def _reset_view(self) -> None:
         if self.gl_widget is not None:
             self.gl_widget.reset_view()
+        self._set_camera_button_active("perspective")
         self.pitch_slider.blockSignals(True)
         self.pitch_slider.setValue(24)
         self.pitch_slider.blockSignals(False)
         self.pitch_label.setText("24°")
-        self.fallback_widget.preset_view("orbit")
+        self.fallback_widget.preset_view("perspective")
 
     def _on_pitch(self, value: int) -> None:
         self.pitch_label.setText(f"{int(value)}°")
@@ -1114,6 +1389,7 @@ class StormLabWorkspace(QWidget):
     def _on_threshold(self, value: int) -> None:
         self.threshold_dbz = float(value)
         self.threshold_label.setText(f"{int(value)} dBZ")
+        self.colorbar.set_threshold(float(value))
         for w in (self.gl_widget, self.fallback_widget):
             if w is not None and hasattr(w, "set_threshold_dbz"):
                 w.set_threshold_dbz(self.threshold_dbz)
@@ -1142,6 +1418,183 @@ class StormLabWorkspace(QWidget):
             for w in (self.gl_widget, self.fallback_widget):
                 if w is not None and hasattr(w, "set_elevation_km"):
                     w.set_elevation_km(km)
+
+    # ---- tactical overlay API ----------------------------------------
+    def set_storm_cells(self, cells: list[StormCellTrack] | None) -> None:
+        """Inject tracked cells (also used by the Phase 2 orchestrator wiring)."""
+        self._storm_cells = list(cells or [])
+        self._external_cells = bool(cells)
+        for w in (self.gl_widget, self.fallback_widget):
+            if w is not None and hasattr(w, "set_storm_cells"):
+                w.set_storm_cells(self._storm_cells)
+
+    def storm_cells(self) -> list[StormCellTrack]:
+        return list(self._storm_cells)
+
+    def set_lightning_strikes(self, strikes: list[LightningStrike] | None) -> None:
+        self._lightning_strikes = list(strikes or [])
+        for w in (self.gl_widget, self.fallback_widget):
+            if w is not None and hasattr(w, "set_lightning_strikes"):
+                w.set_lightning_strikes(self._lightning_strikes)
+
+    def set_lightning_flashes(self, flashes: list[tuple[float, float, float]] | None) -> None:
+        clean: list[tuple[float, float, float]] = []
+        for item in flashes or []:
+            try:
+                clean.append((float(item[0]), float(item[1]), float(item[2])))
+            except (TypeError, ValueError, IndexError):
+                continue
+        self._lightning_flashes = clean[:8]
+        for w in (self.gl_widget, self.fallback_widget):
+            if w is not None and hasattr(w, "set_lightning_flashes"):
+                w.set_lightning_flashes(self._lightning_flashes)
+
+    def set_frame_rate(self, fps: float | None) -> None:
+        """Optional injected frame-rate override for telemetry tests."""
+        try:
+            self._flash_override_fps = None if fps is None else float(fps)
+        except (TypeError, ValueError):
+            self._flash_override_fps = None
+        self._update_render_status()
+
+    def set_show_lightning(self, enabled: bool) -> None:
+        self._show_lightning = bool(enabled)
+        if self.lightning_chip.isChecked() != self._show_lightning:
+            self.lightning_chip.blockSignals(True)
+            self.lightning_chip.setChecked(self._show_lightning)
+            self.lightning_chip.blockSignals(False)
+        for w in (self.gl_widget, self.fallback_widget):
+            if w is not None and hasattr(w, "set_show_lightning"):
+                w.set_show_lightning(self._show_lightning)
+
+    def set_show_cell_cones(self, enabled: bool) -> None:
+        self._show_cells = bool(enabled)
+        if self.cones_chip.isChecked() != self._show_cells:
+            self.cones_chip.blockSignals(True)
+            self.cones_chip.setChecked(self._show_cells)
+            self.cones_chip.blockSignals(False)
+        for w in (self.gl_widget, self.fallback_widget):
+            if w is not None and hasattr(w, "set_show_cell_cones"):
+                w.set_show_cell_cones(self._show_cells)
+
+    def _location_for_tracker(self):
+        place = getattr(self.state, "place", None)
+        if place is None:
+            return None
+        lat = getattr(place, "lat", None)
+        lon = getattr(place, "lon", None)
+        if lat is None or lon is None:
+            return None
+        return (float(lat), float(lon))
+
+    def _update_cells_for_volume(self, volume, scan_time=None) -> None:
+        if self._external_cells:
+            return
+        if volume is None:
+            self._storm_cells = []
+            for w in (self.gl_widget, self.fallback_widget):
+                if w is not None and hasattr(w, "set_storm_cells"):
+                    w.set_storm_cells([])
+            return
+        try:
+            cells = self._tracker.update(volume, scan_time=scan_time, location=self._location_for_tracker())
+        except Exception:
+            cells = []
+        self._storm_cells = cells
+        for w in (self.gl_widget, self.fallback_widget):
+            if w is not None and hasattr(w, "set_storm_cells"):
+                w.set_storm_cells(cells)
+
+    def _retrack_current_frame(self) -> None:
+        vol = self._current_volume()
+        cur = self.state.cursor.current() if self._historical_mode else None
+        scan_time = getattr(cur, "time", None) if cur is not None else (
+            self.live_volume.scan_time if self.live_volume is not None else None
+        )
+        self._update_cells_for_volume(vol, scan_time)
+
+    # ---- transport ----------------------------------------------------
+    def _state_timer(self):
+        timer = getattr(self.state, "_play_timer", None)
+        return timer
+
+    def _on_play_clicked(self) -> None:
+        if not self._historical_mode:
+            # Playing the shared timeline moves into historical replay.
+            self._historical_mode = True
+            self._suppress_source_signal = True
+            self.source_combo.setCurrentIndex(1)
+            self._suppress_source_signal = False
+            self._apply_source_mode()
+        toggler = getattr(self.state, "toggle_play", None)
+        if callable(toggler):
+            toggler()
+
+    def set_playback_speed(self, mult: float) -> None:
+        try:
+            speed = max(0.25, min(20.0, float(mult)))
+        except (TypeError, ValueError):
+            speed = 1.0
+        self._playback_speed = speed
+        timer = self._state_timer()
+        base = getattr(self.state, "PLAY_INTERVAL_MS", 700) or 700
+        try:
+            self._play_interval_ms = int(base / speed)
+            if timer is not None:
+                timer.setInterval(max(20, self._play_interval_ms))
+        except Exception:
+            pass
+        for m, btn in self.speed_buttons.items():
+            btn.setProperty("active", "true" if abs(m - speed) < 0.01 else "false")
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
+    def _sync_play_state(self) -> None:
+        playing = bool(getattr(self.state, "playing", False))
+        self.play_btn.setText("Pause" if playing else "Play")
+        if self.isVisible():
+            self.setFocus(Qt.OtherFocusReason)
+
+    def _sync_transport(self) -> None:
+        cursor = getattr(self.state, "cursor", None)
+        frames = list(getattr(cursor, "frames", []) or [])
+        n = len(frames)
+        self._suppress_transport = True
+        self.timeline_slider.setRange(0, max(0, n - 1))
+        idx = int(getattr(cursor, "index", 0) or 0)
+        self.timeline_slider.setValue(max(0, min(max(0, n - 1), idx)))
+        self._suppress_transport = False
+        cur = cursor.current() if cursor is not None and hasattr(cursor, "current") else None
+        if cur is not None:
+            t_txt = cur.label or (format_utc(cur.time, "%H:%M UTC") if getattr(cur, "time", None) else "—")
+            self.transport_time_label.setText(t_txt)
+            if cur.missing:
+                self.transport_time_label.setText(f"{t_txt} · GAP")
+        else:
+            self.transport_time_label.setText("—")
+        last = frames[-1] if frames else None
+        if last is not None:
+            self.transport_end_label.setText(last.label or "")
+        else:
+            self.transport_end_label.setText("")
+        self.timeline_slider.setEnabled(n > 1 and self._historical_mode)
+        self.play_btn.setEnabled(n > 1)
+        self._sync_play_state()
+
+    def _on_transport_slider(self, value: int) -> None:
+        if self._suppress_transport:
+            return
+        cursor = getattr(self.state, "cursor", None)
+        frames = list(getattr(cursor, "frames", []) or [])
+        if not frames or not (0 <= value < len(frames)):
+            return
+        if not self._historical_mode:
+            self._historical_mode = True
+            self._suppress_source_signal = True
+            self.source_combo.setCurrentIndex(1)
+            self._suppress_source_signal = False
+            self._apply_source_mode()
+        self.state.set_cursor_index(value)
 
     def _slice_bounds(self):
         vol = self._current_volume()
@@ -1194,10 +1647,6 @@ class StormLabWorkspace(QWidget):
             return
         self.state.set_selection(lat, lon, z_km)
 
-    def _sync_play_state(self) -> None:
-        if self.isVisible():
-            self.setFocus(Qt.OtherFocusReason)
-
     # ---- frame & selection sync --------------------------------------
     def _on_cursor_changed(self) -> None:
         if self._is_live_state() and not self._historical_mode:
@@ -1223,6 +1672,8 @@ class StormLabWorkspace(QWidget):
                 if not self.live_error:
                     self.inspector.set_hint()
                 self._update_render_status()
+            self._refresh_header()
+            self._sync_transport()
             return
         cur = self.state.cursor.current()
         active = self._active_view()
@@ -1233,6 +1684,8 @@ class StormLabWorkspace(QWidget):
                     w.set_selected_point(None, None, None)
             self.inspector.set_hint()
             self._update_render_status()
+            self._refresh_header()
+            self._sync_transport()
             return
         if cur.missing:
             for w in (self.gl_widget, self.fallback_widget):
@@ -1240,7 +1693,11 @@ class StormLabWorkspace(QWidget):
                     w.set_volume(None)
                     w.set_selected_point(None, None, None)
             self.inspector.set_missing(cur)
+            self.set_storm_cells([])
+            self._external_cells = False
             self._update_render_status()
+            self._refresh_header()
+            self._sync_transport()
             return
         vol = self.state.frame_volume()
         if vol is None:
@@ -1248,6 +1705,7 @@ class StormLabWorkspace(QWidget):
                 if w is not None:
                     w.set_volume(None)
             self.inspector.set_missing(cur)
+            self._sync_transport()
             return
         for w in (self.gl_widget, self.fallback_widget):
             if w is not None and w is not active:
@@ -1255,7 +1713,10 @@ class StormLabWorkspace(QWidget):
         active.set_volume(vol)
         active.set_slice_fraction(self.state.slice_fraction)
         self._sync_selection()
+        self._update_cells_for_volume(vol, cur.time)
         self._update_render_status()
+        self._refresh_header()
+        self._sync_transport()
 
     def _sync_selection(self) -> None:
         active = self._active_view()
@@ -1317,3 +1778,6 @@ class StormLabWorkspace(QWidget):
         except Exception:
             pass
         super().closeEvent(event)
+
+
+__all__ = ["ColorbarWidget", "StormInspector", "StormLabWorkspace"]

@@ -2837,7 +2837,10 @@ class RadarRoomWorkspace(QWidget):
         if risk is not None:
             self.set_spc_risk(risk)
         polys = getattr(state, "spc_polygons", None)
-        if polys is not None:
+        state_day = int(getattr(state, "spc_day", 1) or 1)
+        state_product = str(getattr(state, "spc_product", "cat") or "cat")
+        if (polys is not None and state_day == int(self.map_view.spc_day)
+                and state_product == str(self.map_view.spc_product)):
             self.set_spc_polygons(list(polys or []))
 
     def _on_state_tactical_changed(self, *_args) -> None:

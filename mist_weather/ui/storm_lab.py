@@ -1420,10 +1420,10 @@ class StormLabWorkspace(QWidget):
                     w.set_elevation_km(km)
 
     # ---- tactical overlay API ----------------------------------------
-    def set_storm_cells(self, cells: list[StormCellTrack] | None) -> None:
+    def set_storm_cells(self, cells: list[StormCellTrack] | None, *, external: bool = True) -> None:
         """Inject tracked cells (also used by the Phase 2 orchestrator wiring)."""
         self._storm_cells = list(cells or [])
-        self._external_cells = bool(cells)
+        self._external_cells = bool(cells) and bool(external)
         for w in (self.gl_widget, self.fallback_widget):
             if w is not None and hasattr(w, "set_storm_cells"):
                 w.set_storm_cells(self._storm_cells)
@@ -1436,6 +1436,17 @@ class StormLabWorkspace(QWidget):
         for w in (self.gl_widget, self.fallback_widget):
             if w is not None and hasattr(w, "set_lightning_strikes"):
                 w.set_lightning_strikes(self._lightning_strikes)
+
+    def apply_state_tactical(self, cells=None, strikes=None, flashes=None) -> None:
+        """Apply state-level tracked cells, lightning strikes and flash pulses."""
+        clean_cells = list(cells or [])
+        if clean_cells:
+            self.set_storm_cells(clean_cells)
+        elif self._external_cells:
+            self._external_cells = False
+            self._retrack_current_frame()
+        self.set_lightning_strikes(strikes)
+        self.set_lightning_flashes(flashes)
 
     def set_lightning_flashes(self, flashes: list[tuple[float, float, float]] | None) -> None:
         clean: list[tuple[float, float, float]] = []

@@ -157,6 +157,28 @@ _SPECS: list[dict] = [
             "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_tracked_storm_cells",
+            "description": (
+                "Read tracked storm cells from the reflectivity tracker: cell ID, peak dBZ, echo top, "
+                "motion vector, ETA and closest approach, plus recent lightning count. Never invents cells."
+            ),
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_spc_outlook",
+            "description": (
+                "Read the official NOAA SPC Day 1/Day 2 convective outlook risk labels and probabilities "
+                "for the active location when available. Read-only."
+            ),
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+    },
 ]
 
 
@@ -195,6 +217,8 @@ class WeatherTools:
         "get_supplemental_metrics",
         "compare_saved_locations",
         "summarize_live_radar",
+        "get_tracked_storm_cells",
+        "get_spc_outlook",
     }
 
     def __init__(
@@ -209,6 +233,9 @@ class WeatherTools:
         supplemental: SupplementalMetrics | None = None,
         saved_snapshots: list[Any] | None = None,
         radar_summary: dict | None = None,
+        storm_cells: list[Any] | None = None,
+        spc_risk: Any = None,
+        lightning_count: int = 0,
         preset: DryWindowPreset | None = None,
         app_mode: str = "live",
     ):
@@ -223,6 +250,9 @@ class WeatherTools:
         )
         self.saved_snapshots = list(saved_snapshots or [])
         self.radar_summary = dict(radar_summary) if isinstance(radar_summary, dict) else radar_summary
+        self.storm_cells = list(storm_cells or [])
+        self.spc_risk = spc_risk
+        self.lightning_count = int(lightning_count or 0)
         self.preset = preset
         self.app_mode = str(app_mode or "live")
         self.extra_specs: list[dict] = []
@@ -316,6 +346,10 @@ class WeatherTools:
                 return self.compare_saved_locations()
             if name == "summarize_live_radar":
                 return self.summarize_live_radar()
+            if name == "get_tracked_storm_cells":
+                return self.get_tracked_storm_cells()
+            if name == "get_spc_outlook":
+                return self.get_spc_outlook()
         except TypeError as exc:
             raise ToolError(f"Invalid arguments for {name}: {exc}") from exc
         raise ToolError(f"Unknown tool: {name!r}")
@@ -517,7 +551,75 @@ class WeatherTools:
             "source": summary.get("source", "NOAA NEXRAD / RainViewer"),
             "note": summary.get("note", ""),
         }
+        tracked = self.get_tracked_storm_cells()
+        if tracked.get("available"):
+            out["tracked_cells"] = tracked["cells"]
         return out
+
+    def get_tracked_storm_cells(self) -> dict:
+        """Tracked convective cells with motion vectors, cones and ETA (read-only)."""
+        out: list[dict] = []
+        for cell in self.storm_cells:
+            def pick(attr, default=None):
+                if isinstance(cell, dict):
+                    return cell.get(attr, default)
+                return getattr(cell, attr, default)
+            cid = str(pick("cell_id", "") or "")
+            if not cid:
+                continue
+            eta = pick("eta_minutes")
+            approach = pick("closest_approach_nm")
+            out.append({
+                "cell_id": cid,
+                "centroid_lat": pick("centroid_lat"),
+                "centroid_lon": pick("centroid_lon"),
+                "peak_dbz": pick("peak_dbz"),
+                "echo_top_km": pick("echo_top_km"),
+                "speed_mph": pick("speed_mph"),
+                "heading_deg": pick("heading_deg"),
+                "eta_minutes": float(eta) if isinstance(eta, (int, float)) else None,
+                "closest_approach_nm": float(approach) if isinstance(approach, (int, float)) else None,
+            })
+        disclosure = _mode_note(self.snapshot, self.app_mode)
+        return {
+            "available": bool(out),
+            "count": len(out),
+            "cells": out,
+            "lightning_count": self.lightning_count,
+            "reason": "" if out else "No tracked storm cells are available for the active radar volume.",
+            "source": "MIST storm-cell tracker (NEXRAD reflectivity)",
+            "disclosure": disclosure,
+        }
+
+    def get_spc_outlook(self) -> dict:
+        """Official NOAA SPC convective outlook risk summary for the active location."""
+        risk = self.spc_risk
+        disclosure = _mode_note(self.snapshot, self.app_mode)
+        if risk is None:
+            return {
+                "available": False,
+                "reason": "No SPC outlook risk is loaded for this location (offline, replay or unavailable).",
+                "source": "NOAA SPC convective outlook",
+                "disclosure": disclosure,
+            }
+        def pick(name, default=None):
+            if isinstance(risk, dict):
+                return risk.get(name, default)
+            return getattr(risk, name, default)
+        day1 = pick("day1_label")
+        day2 = pick("day2_label")
+        tags = list(pick("active_prob_tags", None) or [])
+        available = bool(day1 or day2 or tags)
+        return {
+            "available": available,
+            "day1_label": day1,
+            "day1_rank": int(pick("day1_rank", 0) or 0),
+            "day2_label": day2,
+            "active_prob_tags": tags,
+            "reason": "" if available else "SPC outlook has no active risk polygon for this location.",
+            "source": "NOAA SPC convective outlook (spc.noaa.gov)",
+            "disclosure": disclosure,
+        }
 
     def dry_window(self, preset: DryWindowPreset | None = None):
         if self.snapshot is None:

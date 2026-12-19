@@ -421,6 +421,9 @@ class WeatherDesk:
             supplemental=request.supplemental,
             saved_snapshots=saved,
             radar_summary=request.radar_summary,
+            storm_cells=list(getattr(request, "storm_cells", None) or []),
+            spc_risk=getattr(request, "spc_risk", None),
+            lightning_count=int(getattr(request, "lightning_count", 0) or 0),
             preset=request.preset,
             app_mode=request.app_mode,
         )
@@ -1245,6 +1248,14 @@ class WeatherDesk:
                     + (f", max {max_dbz:g} dBZ" if isinstance(max_dbz, (int, float)) else "")
                     + (", cached/stale" if radar.get("stale") else "") + ". "
                 )
+            spc_sentence, spc_trace = self._spc_sentence(tools)
+            if spc_sentence:
+                parts.append(spc_sentence)
+                trace.extend(spc_trace)
+            cells_sentence, cells_trace = self._cells_sentence(tools)
+            if cells_sentence:
+                parts.append(cells_sentence)
+                trace.extend(cells_trace)
         citations = _dedupe_citations(citations)
         return DeskAnswer(
             headline=headline,
@@ -1253,6 +1264,54 @@ class WeatherDesk:
             answer_source="deterministic", kind="morning_brief", tool_trace=trace,
             disclosure=disclosure.strip(),
         )
+
+    @staticmethod
+    def _spc_sentence(tools: WeatherTools) -> tuple[str, list[str]]:
+        try:
+            outlook = tools.get_spc_outlook()
+        except Exception:
+            return "", []
+        if not outlook.get("available"):
+            return "", []
+        bits = []
+        if outlook.get("day1_label"):
+            bits.append(f"Day 1 {outlook['day1_label']}")
+        if outlook.get("day2_label"):
+            bits.append(f"Day 2 {outlook['day2_label']}")
+        tags = outlook.get("active_prob_tags") or []
+        text = "Official NOAA SPC outlook for this location: " + ", ".join(bits or ["no categorical risk"])
+        if tags:
+            text += " (probabilities: " + ", ".join(str(t) for t in tags) + ")"
+        return text + ". ", ["get_spc_outlook"]
+
+    @staticmethod
+    def _cells_sentence(tools: WeatherTools) -> tuple[str, list[str]]:
+        try:
+            data = tools.get_tracked_storm_cells()
+        except Exception:
+            return "", []
+        cells = data.get("cells") or []
+        if not data.get("available") or not cells:
+            return "", []
+        parts = []
+        for cell in cells[:3]:
+            bits = [f"{cell.get('cell_id') or 'cell'} peak {cell.get('peak_dbz'):g} dBZ"
+                    if isinstance(cell.get("peak_dbz"), (int, float)) else f"{cell.get('cell_id') or 'cell'}"]
+            if isinstance(cell.get("echo_top_km"), (int, float)):
+                bits.append(f"echo top {cell['echo_top_km']:g} km")
+            if isinstance(cell.get("speed_mph"), (int, float)):
+                bits.append(f"moving {cell.get('heading_deg', 0):g}° at {cell['speed_mph']:g} mph")
+            if cell.get("eta_minutes") is not None:
+                bits.append(f"ETA {cell['eta_minutes']:g} min")
+            if cell.get("closest_approach_nm") is not None:
+                bits.append(f"closest approach {cell['closest_approach_nm']:g} NM")
+            parts.append(", ".join(bits))
+        n = len(cells)
+        text = f"Tracked storm cell{'s' if n != 1 else ''} ({n}): " + "; ".join(parts)
+        ltg = data.get("lightning_count")
+        if isinstance(ltg, (int, float)) and ltg > 0:
+            text += f". Recent lightning strikes in range: {int(ltg)}"
+        return text + ". ", ["get_tracked_storm_cells"]
 
     def _storm_threat_answer(self, request: DeskRequest, tools: WeatherTools, now: datetime) -> DeskAnswer:
         snap = request.snapshot
@@ -1313,6 +1372,14 @@ class WeatherDesk:
                 parts.append(f"Radar source: {radar['source']}. ")
         else:
             parts.append("Live radar summary is unavailable; MIST does not fabricate radar cells or dBZ values. ")
+        spc_sentence, spc_trace = self._spc_sentence(tools)
+        if spc_sentence:
+            parts.append(spc_sentence)
+            trace.extend(spc_trace)
+        cells_sentence, cells_trace = self._cells_sentence(tools)
+        if cells_sentence:
+            parts.append(cells_sentence)
+            trace.extend(cells_trace)
         citations = _dedupe_citations(citations)
         return DeskAnswer(
             headline=headline,

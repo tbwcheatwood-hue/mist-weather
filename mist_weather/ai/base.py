@@ -151,6 +151,9 @@ class DeskRequest:
     supplemental: SupplementalMetrics | None = None
     saved_snapshots: list[Any] = field(default_factory=list)
     radar_summary: dict | None = None
+    storm_cells: list[Any] = field(default_factory=list)
+    spc_risk: Any = None
+    lightning_count: int = 0
     app_mode: str = AppMode.LIVE.value
     preset: DryWindowPreset | None = None
     ai_base_url: str = ""

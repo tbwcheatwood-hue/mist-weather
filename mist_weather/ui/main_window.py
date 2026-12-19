@@ -1976,6 +1976,7 @@ class MainWindow(QMainWindow):
         self.today = TodayWorkspace(self.state)
         self.radar = RadarRoomWorkspace(self.state)
         self.storm = StormLabWorkspace(self.state)
+        self._wire_tactical_streams()
         # Allow the center pane to shrink inside the 3-pane splitter on 1280x720.
         self.today.setMinimumWidth(360)
         for ws in (self.radar, self.storm):
@@ -2338,6 +2339,65 @@ class MainWindow(QMainWindow):
                 updated.setText(f"Updated\n{txt}")
             else:
                 updated.setText("Updated\n—")
+
+    # ---- severe-tactical stream wiring ---------------------------------
+    def _wire_tactical_streams(self) -> None:
+        """Connect shared lightning/cell/SPC state to every workspace and the rail."""
+        for sig_name in ("stormCellsChanged", "lightningChanged", "spcChanged"):
+            sig = getattr(self.state, sig_name, None)
+            if sig is not None and hasattr(sig, "connect"):
+                try:
+                    sig.connect(self._sync_tactical_views)
+                except Exception:
+                    pass
+        self._sync_tactical_views()
+
+    def _tactical_flashes(self) -> list:
+        feed = getattr(self.state, "_lightning_feed", None)
+        if feed is None:
+            return []
+        try:
+            return list(feed.active_flashes() or [])
+        except Exception:
+            return []
+
+    def _sync_tactical_views(self, *_args) -> None:
+        if getattr(self, "_closed", False):
+            return
+        state = self.state
+        cells = list(getattr(state, "storm_cells", []) or [])
+        strikes = list(getattr(state, "lightning_strikes", []) or [])
+        risk = getattr(state, "spc_location_risk", None) or getattr(state, "spc_risk", None)
+        eta_tracks = [c for c in cells if getattr(c, "eta_minutes", None) is not None]
+        approaching = (min(eta_tracks, key=lambda c: float(getattr(c, "eta_minutes", 0) or 0))
+                       if eta_tracks else (cells[0] if cells else None))
+        for view in (getattr(self, "today", None), getattr(self, "telemetry_rail", None)):
+            if view is None:
+                continue
+            for setter, value in (("set_spc_risk", risk), ("set_approaching_cell", approaching)):
+                fn = getattr(view, setter, None)
+                if callable(fn):
+                    try:
+                        fn(value)
+                    except Exception:
+                        pass
+        storm = getattr(self, "storm", None)
+        if storm is not None and hasattr(storm, "apply_state_tactical"):
+            try:
+                storm.apply_state_tactical(cells, strikes, self._tactical_flashes())
+            except Exception:
+                pass
+        radar = getattr(self, "radar", None)
+        if radar is not None:
+            for setter, value in (("set_storm_cells", cells), ("set_lightning_strikes", strikes)):
+                fn = getattr(radar, setter, None)
+                if callable(fn):
+                    try:
+                        fn(value)
+                    except Exception:
+                        pass
+        if getattr(self, "telemetry_footer", None) is not None:
+            self._update_telemetry_footer()
 
     # ---- workstation chrome ---------------------------------------------
     def _build_telemetry_rail(self):
@@ -3005,6 +3065,12 @@ class MainWindow(QMainWindow):
             except RuntimeError:
                 pass
         self._stop_polling()
+        shutdown = getattr(self.state, "shutdown_live_feeds", None)
+        if callable(shutdown):
+            try:
+                shutdown()
+            except Exception:
+                pass
         if getattr(self, "_footer_timer", None) is not None:
             self._footer_timer.stop()
         cfg = getattr(self.state, "config", None)

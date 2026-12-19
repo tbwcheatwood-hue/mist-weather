@@ -22,10 +22,14 @@ from .contracts import (
     AppConfig,
     AppMode,
     DerivedVolume,
+    LightningStrike,
     OfficialAlert,
     Place,
     RadarSite,
     SavedLocation,
+    SpcLocationRisk,
+    SpcOutlookPolygon,
+    StormCellTrack,
     SupplementalMetrics,
     TimelineCursor,
     WeatherSnapshot,
@@ -47,6 +51,12 @@ from .util import format_age, utcnow
 
 WORKSPACES = ("today", "radar", "storm")
 _UNCONFIGURED_PLACE = Place("unconfigured", "No location selected", "", 0.0, 0.0, "UTC")
+SPC_REFRESH_INTERVAL_MS = 15 * 60 * 1000
+LIGHTNING_POLL_INTERVAL_MS = 500
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 # Keep in-flight workers and their signal objects alive while their thread runs,
 # even if a short-lived AppState is collected (e.g. tests switching windows).
 _ACTIVE_WORKERS: set["_Worker"] = set()
@@ -109,6 +119,9 @@ class AppState(QObject):
     liveVolumeChanged = Signal()
     pollingStatus = Signal(str)
     alertNotification = Signal(object, str)
+    stormCellsChanged = Signal()
+    lightningChanged = Signal()
+    spcChanged = Signal()
     # Internal: worker completions are emitted from pool threads and delivered
     # to AppState's main thread before user callbacks touch state or widgets.
     _workerDone = Signal(object, object)
@@ -195,6 +208,35 @@ class AppState(QObject):
         self.live_radar_status = "Not fetched"
         self.live_volume: Any | None = None
         self.live_volume_status = "Not fetched"
+
+        # Severe-tactical streams shared by Storm Lab, Radar Room, Today and AI.
+        self.storm_cells: list[StormCellTrack] = []
+        self.lightning_strikes: list[LightningStrike] = []
+        self.spc_polygons: list[SpcOutlookPolygon] = []
+        self.spc_location_risk: SpcLocationRisk | None = None
+        self.spc_risk: SpcLocationRisk | None = None
+        self.spc_day = 1
+        self.spc_product = "cat"
+        self.spc_status = "Not fetched"
+        self._spc_token = 0
+        self._spc_place_id = ""
+        self._cell_tracker: Any | None = None
+        self._cell_tracker_key = ""
+        self._cell_tracker_place_id = ""
+        self._lightning_feed: Any | None = None
+        self._lightning_place_id = ""
+        self._lightning_signature: tuple = ()
+        self._lightning_timer = QTimer(self)
+        self._lightning_timer.setInterval(LIGHTNING_POLL_INTERVAL_MS)
+        self._lightning_timer.timeout.connect(self._poll_lightning)
+        self._spc_timer = QTimer(self)
+        self._spc_timer.setInterval(SPC_REFRESH_INTERVAL_MS)
+        self._spc_timer.timeout.connect(self.refresh_spc)
+        self._tactical_shutdown = False
+        try:
+            self.cursorChanged.connect(self._on_cursor_tactical)
+        except Exception:
+            pass
 
         self.ai_enabled = bool(self.config.ai_enabled or self.cache.get_setting("ai_enabled", False))
         self.ai_provider = normalize_ai_provider(self.config.ai_provider or self.cache.get_setting("ai_provider", "ollama"))
@@ -327,6 +369,230 @@ class AppState(QObject):
             return
         self.load_place(self.place)
 
+    # ---- severe-tactical live streams ---------------------------------
+    def _tactical_live_allowed(self, *, lightning: bool = False, spc: bool = False) -> bool:
+        """Gate background live feeds so offline/tests never touch the network."""
+        if self._tactical_shutdown or self.offline or not self.location_configured:
+            return False
+        if _env_flag("MIST_DISABLE_POLLING"):
+            return False
+        if lightning and _env_flag("MIST_DISABLE_LIVE_RADAR"):
+            return False
+        if spc and _env_flag("MIST_DISABLE_SPC"):
+            return False
+        place = getattr(self, "place", None)
+        if place is None or bool(getattr(place, "sample", False)):
+            return False
+        return True
+
+    def _ensure_lightning_feed(self):
+        if self._lightning_feed is None:
+            try:
+                from .radar.lightning import LightningFeed
+            except Exception:
+                return None
+            enabled = self._tactical_live_allowed(lightning=True) and self.app_mode == AppMode.LIVE
+            self._lightning_feed = LightningFeed(mode=self.app_mode, enabled=enabled)
+        feed = self._lightning_feed
+        feed.set_mode(self.app_mode)
+        return feed
+
+    def _configure_live_feeds(self) -> None:
+        if self._tactical_shutdown:
+            return
+        place = self.place
+        lat = float(getattr(place, "lat", 0.0) or 0.0) if self.location_configured else None
+        lon = float(getattr(place, "lon", 0.0) or 0.0) if self.location_configured else None
+        site = self.radar_sites[0].station_id if self.radar_sites else ""
+        feed = self._ensure_lightning_feed()
+        if feed is not None:
+            feed.set_center(lat, lon)
+            feed.set_radar_id(site or "KTLX")
+            if self.app_mode == AppMode.REPLAY:
+                if self._lightning_timer.isActive():
+                    self._lightning_timer.stop()
+            elif self._tactical_live_allowed(lightning=True):
+                feed.enabled = True
+                feed.start()
+                if not self._lightning_timer.isActive():
+                    self._lightning_timer.start()
+            else:
+                feed.enabled = False
+                feed.stop(timeout=0.2)
+                if self._lightning_timer.isActive():
+                    self._lightning_timer.stop()
+            self._lightning_place_id = place.id if self.location_configured else ""
+        if self._tactical_live_allowed(spc=True) and self.app_mode == AppMode.LIVE:
+            if not self._spc_timer.isActive():
+                self._spc_timer.start()
+            if self._spc_place_id != place.id or not self.spc_polygons:
+                self.refresh_spc()
+        else:
+            if self._spc_timer.isActive():
+                self._spc_timer.stop()
+
+    def refresh_spc(self) -> None:
+        """Fetch keyless NOAA SPC outlooks and compute the location risk summary."""
+        if self._tactical_shutdown or not self._tactical_live_allowed(spc=True):
+            return
+        if self.app_mode != AppMode.LIVE:
+            return
+        place = self.place
+        self._spc_token += 1
+        token = self._spc_token
+        self._spc_place_id = place.id
+        cache = self.cache
+        offline = self.offline
+
+        def work():
+            from .providers.spc import SpcProvider
+            provider = SpcProvider(cache=cache, offline=offline)
+            day1 = provider.fetch_layer(1, "cat")
+            probs = {prod: provider.fetch_layer(1, prod) for prod in ("torn", "hail", "wind")}
+            day2 = provider.fetch_layer(2, "cat")
+            return day1, probs, day2
+
+        def done(result):
+            if token != self._spc_token or self._tactical_shutdown:
+                return
+            if place is not self.place or place.id != self.place.id:
+                return
+            from .providers.spc import location_risk
+            day1, probs, day2 = result
+            self.spc_polygons = list(day1 or [])
+            self.spc_day = 1
+            self.spc_product = "cat"
+            combined: list[SpcOutlookPolygon] = list(day1 or [])
+            for prod_polys in (probs or {}).values():
+                combined.extend(prod_polys or [])
+            combined.extend(day2 or [])
+            try:
+                risk = location_risk(combined, float(place.lat), float(place.lon))
+            except Exception:
+                risk = SpcLocationRisk()
+            self.spc_location_risk = risk if (risk.day1_label or risk.day2_label or risk.active_prob_tags) else None
+            self.spc_risk = self.spc_location_risk
+            self.spc_status = "ok" if (self.spc_polygons or self.spc_location_risk) else "unavailable"
+            self.spcChanged.emit()
+
+        def failed(message):
+            if token != self._spc_token or self._tactical_shutdown:
+                return
+            self.spc_status = f"unavailable: {message}"
+
+        self._run(work, done, failed)
+
+    def _raise_lightning(self, strikes: list[LightningStrike], *, force: bool = False) -> None:
+        sig = tuple((s.strike_id, int(s.age_seconds)) for s in strikes[-32:])
+        if not force and sig == self._lightning_signature:
+            # Still tick the timer when a flash pulse is alive so the GL view animates.
+            feed = self._lightning_feed
+            try:
+                flashes = feed.active_flashes() if feed is not None else []
+            except Exception:
+                flashes = []
+            if not flashes:
+                return
+        self._lightning_signature = sig
+        self.lightning_strikes = list(strikes)
+        self.lightningChanged.emit()
+
+    def _poll_lightning(self) -> None:
+        if self._tactical_shutdown:
+            return
+        feed = self._lightning_feed
+        if feed is None:
+            return
+        try:
+            strikes = feed.snapshot()
+        except Exception:
+            return
+        self._raise_lightning(strikes)
+
+    def _apply_replay_tactical(self, volume=None) -> None:
+        """Replay/tracked cells and replay-only discharges for the current frame."""
+        vol = volume if volume is not None else self.frame_volume()
+        if vol is None:
+            return
+        cur = self.cursor.current() if hasattr(self.cursor, "current") else None
+        scan_time = getattr(cur, "time", None) if cur is not None else None
+        self._update_cells_from_volume(vol, scan_time=scan_time)
+        feed = self._ensure_lightning_feed()
+        if feed is not None and self.app_mode == AppMode.REPLAY:
+            try:
+                feed.set_center(float(self.place.lat), float(self.place.lon)) if self.location_configured else None
+                feed.set_radar_id("KTLX")
+                feed.set_replay_volume(vol)
+                strikes = feed.snapshot()
+            except Exception:
+                strikes = []
+            self.lightning_strikes = list(strikes)
+            self._lightning_signature = tuple((s.strike_id, int(s.age_seconds)) for s in strikes[-32:])
+            self.lightningChanged.emit()
+        elif feed is not None:
+            try:
+                feed.set_replay_volume(None)
+            except Exception:
+                pass
+
+    def _on_cursor_tactical(self) -> None:
+        if self._tactical_shutdown:
+            return
+        if self.app_mode == AppMode.REPLAY:
+            self._apply_replay_tactical()
+
+    def _update_cells_from_volume(self, volume, *, scan_time=None) -> None:
+        if volume is None:
+            changed = bool(self.storm_cells)
+            self.storm_cells = []
+            if changed:
+                self.stormCellsChanged.emit()
+            return
+        site = self.radar_sites[0].station_id if self.radar_sites else ""
+        if not site:
+            try:
+                scan = getattr(volume, "scan", None)
+                site = str(getattr(scan, "station", "") or getattr(volume, "station", "") or "KTLX")
+            except Exception:
+                site = "KTLX"
+        try:
+            from .radar.storm_cells import StormCellTracker
+            location = ((float(self.place.lat), float(self.place.lon))
+                        if self.location_configured else None)
+            if self._cell_tracker is None or self._cell_tracker_key != site or self._cell_tracker_place_id != self.place.id:
+                self._cell_tracker = StormCellTracker(site or "KTLX")
+                self._cell_tracker_key = site or "KTLX"
+                self._cell_tracker_place_id = self.place.id
+            cells = self._cell_tracker.update(volume, scan_time=scan_time, location=location)
+        except Exception:
+            cells = []
+        cells = list(cells or [])
+        sig = tuple((c.cell_id, round(float(c.peak_dbz or 0), 1), round(float(c.centroid_lat or 0), 3),
+                     round(float(c.centroid_lon or 0), 3)) for c in cells)
+        old = tuple((c.cell_id, round(float(c.peak_dbz or 0), 1), round(float(c.centroid_lat or 0), 3),
+                     round(float(c.centroid_lon or 0), 3)) for c in self.storm_cells)
+        self.storm_cells = cells
+        if sig != old:
+            self.stormCellsChanged.emit()
+
+    def shutdown_live_feeds(self) -> None:
+        """Stop background tactical timers/threads when the window closes."""
+        self._tactical_shutdown = True
+        self._spc_token += 1
+        for timer in (getattr(self, "_lightning_timer", None), getattr(self, "_spc_timer", None)):
+            try:
+                if timer is not None:
+                    timer.stop()
+            except Exception:
+                pass
+        feed = self._lightning_feed
+        if feed is not None:
+            try:
+                feed.stop(timeout=0.3)
+            except Exception:
+                pass
+        self._lightning_feed = None
+
     def _ensure_saved_location(self, place: Place) -> None:
         if place.sample or not place.id:
             return
@@ -377,6 +643,17 @@ class AppState(QObject):
             self.appModeChanged.emit(AppMode.REPLAY)
         self.place = place
         self.location_configured = bool(place.id) and place.id != "unconfigured"
+        if self._cell_tracker_place_id != place.id:
+            self._cell_tracker = None
+            self._cell_tracker_place_id = place.id
+            if self.storm_cells:
+                self.storm_cells = []
+                self.stormCellsChanged.emit()
+        if self._spc_place_id != place.id and (self.spc_polygons or self.spc_location_risk is not None):
+            self.spc_polygons = []
+            self.spc_location_risk = None
+            self.spc_risk = None
+            self.spcChanged.emit()
         self.snapshot = None
         self.supplemental = None
         self.alerts = None
@@ -405,6 +682,12 @@ class AppState(QObject):
             lambda bundle: self._weather_done(token, place, bundle),
             lambda message: self._weather_failed(token, place, message),
         )
+        try:
+            self._configure_live_feeds()
+            if self.app_mode == AppMode.REPLAY:
+                self._apply_replay_tactical()
+        except Exception:
+            pass
 
     def _weather_done(self, token: int, place: Place, bundle: WeatherBundle) -> None:
         if token != self._weather_token or place.id != self.place.id:
@@ -598,7 +881,22 @@ class AppState(QObject):
             return
         self.app_mode = new_mode
         self.cache.set_setting("app_mode", new_mode.value)
+        feed = self._lightning_feed
+        if feed is not None:
+            try:
+                feed.set_mode(new_mode)
+            except Exception:
+                pass
+        if new_mode == AppMode.REPLAY:
+            self._configure_live_feeds()
+            self._apply_replay_tactical()
+        else:
+            self.lightning_strikes = []
+            self._lightning_signature = ()
+            self.lightningChanged.emit()
         self.appModeChanged.emit(new_mode)
+        if new_mode == AppMode.LIVE:
+            self._configure_live_feeds()
         if new_mode == AppMode.REPLAY:
             sample = SAMPLE_PLACE
             self.statusMessage.emit("Replay mode: fictional sample data, not live weather.")
@@ -735,6 +1033,12 @@ class AppState(QObject):
                     return
                 self.live_volume = volume
                 self.live_volume_status = getattr(volume, "detail", "") or getattr(volume, "status", "ok") or "ok"
+                try:
+                    vol = getattr(volume, "volume", volume)
+                    scan_time = getattr(volume, "scan_time", None) or getattr(getattr(vol, "scan", None), "scan_time", None)
+                    self._update_cells_from_volume(vol, scan_time=scan_time)
+                except Exception:
+                    pass
                 self.liveVolumeChanged.emit()
 
             def volume_failed(message):
@@ -785,6 +1089,9 @@ class AppState(QObject):
         if snap is not None and all(s.location.id != snap.location.id for s in saved_snapshots):
             saved_snapshots.append(snap)
         radar_summary = self._radar_summary()
+        storm_cells = list(getattr(self, "storm_cells", []) or [])
+        spc_risk = getattr(self, "spc_location_risk", None) or getattr(self, "spc_risk", None)
+        lightning_count = len(getattr(self, "lightning_strikes", []) or [])
 
         def emit_chunk(chunk):
             if token != self._ai_token:
@@ -802,6 +1109,9 @@ class AppState(QObject):
                           else self.supplemental),
             saved_snapshots=saved_snapshots,
             radar_summary=radar_summary,
+            storm_cells=storm_cells,
+            spc_risk=spc_risk,
+            lightning_count=lightning_count,
             app_mode=self.app_mode.value,
             preset=preset,
             ai_base_url=self._ai_base_url(provider),

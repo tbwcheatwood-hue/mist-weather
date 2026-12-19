@@ -845,3 +845,301 @@ def test_storm_lab_superseded_and_historical_live_results_are_ignored(qapp, tmp_
         state._weather_token += 1
         state._ai_token += 1
         qapp.processEvents()
+
+
+# ---- SPC outlook provider & tactical overlays -------------------------------
+def _spc_feature(kind: str, coords, props: dict) -> dict:
+    if kind == "poly":
+        geometry = {"type": "Polygon", "coordinates": [coords]}
+    else:
+        geometry = {"type": "MultiPolygon", "coordinates": [[coords]]}
+    return {"type": "Feature", "properties": props, "geometry": geometry}
+
+
+def _ring(lon0: float, lat0: float, lon1: float, lat1: float) -> list[list[float]]:
+    return [[lon0, lat0], [lon1, lat0], [lon1, lat1], [lon0, lat1], [lon0, lat0]]
+
+
+def _spc_payloads() -> dict:
+    cat_day1 = {
+        "type": "FeatureCollection",
+        "features": [
+            _spc_feature("poly", _ring(-100.0, 30.0, -92.0, 40.0), {"DN": 1, "LABEL": "TSTM"}),
+            _spc_feature("poly", _ring(-98.5, 33.0, -96.5, 37.0), {"DN": 3, "LABEL": "SLGT", "VALID_UTC": "2026-06-19T12:00Z"}),
+        ],
+    }
+    cat_day2 = {
+        "type": "FeatureCollection",
+        "features": [
+            _spc_feature("poly", _ring(-99.5, 32.0, -95.0, 38.0), {"DN": 2, "LABEL": "MRGL"}),
+        ],
+    }
+    torn_day1 = {
+        "type": "FeatureCollection",
+        "features": [
+            _spc_feature("poly", _ring(-98.0, 34.0, -96.8, 36.0), {"DN": 0.05, "LABEL": "5%"}),
+            _spc_feature("poly", _ring(-98.2, 34.2, -96.6, 36.2), {"DN": "SIGN", "LABEL": "SIGN"}),
+        ],
+    }
+    hail_day1 = {
+        "type": "FeatureCollection",
+        "features": [
+            _spc_feature("poly", _ring(-98.4, 33.6, -96.6, 36.6), {"DN": 0.15}),
+        ],
+    }
+    return {
+        "day1otlk_cat.lyr.geojson": cat_day1,
+        "day2otlk_cat.lyr.geojson": cat_day2,
+        "day1otlk_torn.lyr.geojson": torn_day1,
+        "day1otlk_hail.lyr.geojson": hail_day1,
+    }
+
+
+def test_spc_parse_ordering_rings_and_location_risk():
+    from mist_weather.providers.spc import location_risk, parse_spc_geojson, point_in_rings, spc_layer_url
+    from mist_weather.ui.theme import SPC_COLORS
+
+    payloads = _spc_payloads()
+    assert spc_layer_url(1, "cat").endswith("/day1otlk_cat.lyr.geojson")
+    assert spc_layer_url(2, "cat").endswith("/day2otlk_cat.lyr.geojson")
+    with pytest.raises(ValueError):
+        spc_layer_url(2, "torn")
+
+    day1 = parse_spc_geojson(payloads["day1otlk_cat.lyr.geojson"], day=1, product="cat")
+    assert [p.label for p in day1] == ["TSTM", "SLGT"]  # lowest -> highest risk
+    assert [p.risk_rank for p in day1] == [1, 3]
+    assert day1[1].stroke_hex == SPC_COLORS["SLGT"]
+    assert day1[1].fill_hex == SPC_COLORS["SLGT"]
+    assert day1[1].valid_utc == "2026-06-19T12:00Z"
+    # GeoJSON [lon, lat] is stored as (lat, lon).
+    assert day1[1].rings[0][0] == (33.0, -98.5)
+
+    day2 = parse_spc_geojson(payloads["day2otlk_cat.lyr.geojson"], day=2, product="cat")
+    torn = parse_spc_geojson(payloads["day1otlk_torn.lyr.geojson"], day=1, product="torn")
+    hail = parse_spc_geojson(json.dumps(payloads["day1otlk_hail.lyr.geojson"]), day=1, product="hail")
+    assert [p.label for p in torn] == ["5%"]
+    assert [p.label for p in hail] == ["15%"]
+    assert torn[0].risk_rank == 5 and hail[0].risk_rank == 15
+
+    in_slgt = (35.3, -97.5)
+    assert point_in_rings(*in_slgt, day1[1].rings)
+    assert not point_in_rings(25.0, -110.0, day1[0].rings)
+    outside = location_risk(day1 + day2 + torn + hail, 25.0, -110.0)
+    assert outside.day1_label is None and outside.day1_rank == 0 and outside.active_prob_tags == []
+
+    risk = location_risk(day1 + day2 + torn + hail, *in_slgt)
+    assert risk.day1_label == "SLGT" and risk.day1_rank == 3
+    assert risk.day2_label == "MRGL"
+    assert risk.active_prob_tags == ["TORN 5%", "HAIL 15%"]
+
+
+def test_spc_provider_cache_stale_offline_and_disable(tmp_path, monkeypatch):
+    from mist_weather.providers.cache import MistCache
+    from mist_weather.providers.spc import SpcProvider
+
+    payloads = _spc_payloads()
+
+    class Resp:
+        def __init__(self, payload=None, status=200):
+            self.status_code = status
+            self.content = json.dumps(payload).encode("utf-8") if payload is not None else b""
+            self.headers = {}
+
+    class Session:
+        def __init__(self, fail=False):
+            self.fail = fail
+            self.calls = []
+
+        def get(self, url, **kwargs):
+            self.calls.append(url)
+            if self.fail:
+                raise RuntimeError("network down")
+            for name, payload in payloads.items():
+                if url.endswith(name):
+                    return Resp(payload)
+            return Resp(None, 404)
+
+    monkeypatch.delenv("MIST_DISABLE_SPC", raising=False)
+    cache = MistCache(tmp_path / "mist.db")
+    sess = Session()
+    provider = SpcProvider(cache=cache, session=sess)
+    polys = provider.fetch_layer(1, "cat")
+    assert [p.label for p in polys] == ["TSTM", "SLGT"]
+    assert provider.layer_status(1, "cat")["state"] == "ok"
+    assert any(url.endswith("day1otlk_cat.lyr.geojson") for url in sess.calls)
+
+    # A failed refresh falls back to the cached copy (stale) without raising.
+    failing = SpcProvider(cache=cache, session=Session(fail=True))
+    stale = failing.fetch_layer(1, "cat")
+    assert [p.label for p in stale] == ["TSTM", "SLGT"]
+    assert failing.layer_status(1, "cat")["state"] == "stale"
+
+    # Offline with no cache returns no polygons and never calls the network.
+    fresh_cache = MistCache(tmp_path / "fresh" / "mist.db")
+    offline_sess = Session()
+    offline_provider = SpcProvider(cache=fresh_cache, session=offline_sess, offline=True)
+    assert offline_provider.fetch_layer(1, "cat") == []
+    assert offline_sess.calls == []
+    assert offline_provider.layer_status(1, "cat")["state"] == "offline"
+
+    # Environment disable guard blocks all fetching.
+    monkeypatch.setenv("MIST_DISABLE_SPC", "1")
+    disabled_sess = Session()
+    disabled = SpcProvider(cache=cache, session=disabled_sess)
+    assert disabled.fetch_layer(1, "cat") == []
+    assert disabled_sess.calls == []
+    assert disabled.layer_status(1, "cat")["state"] == "disabled"
+
+
+def test_radar_room_tactical_overlays_cells_lightning_and_spc(qapp, tmp_path, monkeypatch):
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+    from mist_weather.contracts import LightningStrike, SpcLocationRisk, SpcOutlookPolygon, StormCellTrack
+    from mist_weather.providers.spc import parse_spc_geojson
+
+    monkeypatch.setenv("MIST_DISABLE_LIVE_RADAR", "1")
+    monkeypatch.setenv("MIST_DISABLE_LIVE_TILES", "1")
+    monkeypatch.setenv("MIST_DISABLE_SPC", "1")
+    state, alert, now = _make_live_state(tmp_path, qapp)
+    room = RadarRoomWorkspace(state)
+    room.resize(1160, 820)
+    room.show()
+    qapp.processEvents()
+    try:
+        frames = _live_frames(now)
+        room.set_live_frames(frames)
+        assert room.layer_mode == "live_radar"
+        assert room.colorbar.value_range() == (10, 75)
+        assert not room.colorbar.grab().toImage().isNull()
+
+        # Tracked cell with cone + 15/30/45/60-minute points and an ETA.
+        cell = StormCellTrack(
+            cell_id="KTLX-04", centroid_lat=35.30, centroid_lon=-97.42, peak_dbz=64.0,
+            echo_top_km=14.2, speed_mph=28.0, heading_deg=135.0,
+            track_points=[(35.26, -97.36, 15), (35.22, -97.30, 30), (35.18, -97.24, 45), (35.14, -97.18, 60)],
+            cone_polygon=[(35.34, -97.46), (35.14, -97.18), (35.10, -97.32), (35.26, -97.50)],
+            eta_minutes=22.0, closest_approach_nm=9.5,
+        )
+        room.set_storm_cells([cell])
+        qapp.processEvents()
+        assert room.map_view.storm_cells == [cell]
+        assert room.cell_card.isVisible()
+        assert room.cell_list_layout.count() == 1
+
+        # Age-coded lightning strikes (<2m bright, 2-5m amber, 5-15m dim).
+        strikes = [
+            LightningStrike(strike_id="s1", lat=35.31, lon=-97.45, age_seconds=30.0),
+            LightningStrike(strike_id="s2", lat=35.28, lon=-97.50, age_seconds=180.0),
+            LightningStrike(strike_id="s3", lat=35.36, lon=-97.55, age_seconds=600.0),
+        ]
+        room.set_lightning_strikes(strikes)
+        qapp.processEvents()
+        assert len(room.map_view.lightning_strikes) == 3
+
+        # SPC polygons + location risk pill.
+        day1 = parse_spc_geojson(_spc_payloads()["day1otlk_cat.lyr.geojson"], day=1, product="cat")
+        room.set_spc_polygons(day1)
+        room.set_spc_risk(SpcLocationRisk(day1_label="SLGT", day1_rank=3, day2_label="MRGL",
+                                          active_prob_tags=["TORN 5%"]))
+        qapp.processEvents()
+        assert room.spc_risk_pill.isVisible()
+        assert "SLGT" in room.spc_risk_pill.text() and "TORN 5%" in room.spc_risk_pill.text()
+        room.toggle_spc.setChecked(True)
+        qapp.processEvents()
+        assert room.map_view.show_spc is True
+        assert room.spc_day_combo.isEnabled() and room.spc_product_combo.isEnabled()
+        room.set_spc_selection(2, "cat")
+        assert room.spc_day_combo.currentData() == 2 and room.map_view.spc_day == 2
+        room.set_spc_selection(1, "cat")
+
+        # Painting exercises SPC polygons, cones, cards, bolts and legend.
+        img = room.map_view.grab().toImage()
+        assert not img.isNull()
+        assert room.map_view._cell_hit_rects
+        assert not room.map_view.grab().toImage().isNull()
+
+        # Hit-testing: centroid and card both resolve to the tracked cell.
+        anchor = room.map_view.latlon_to_screen(cell.centroid_lat, cell.centroid_lon)
+        assert room.map_view.cell_at_screen(anchor.x(), anchor.y()) is cell
+        picks = []
+        room.map_view.cellSelected.connect(lambda c: picks.append(c))
+        QTest.mouseClick(room.map_view, Qt.LeftButton, Qt.NoModifier, QPoint(int(anchor.x()), int(anchor.y())))
+        qapp.processEvents()
+        assert picks and picks[-1] is cell
+        assert room.inspector.title_label.text().startswith("KTLX-04")
+        assert "64 dBZ" in room.inspector.value_label.text()
+        assert "ETA 22 min" in room.inspector.meta_label.text()
+        assert "KTLX-04" in room.inspector.body_label.text() or "Forecast track" in room.inspector.body_label.text()
+
+        # Clicking the alert card rect does not dismiss or overwrite the pick; a
+        # map click on the alert polygon sets the floating inspection card.
+        room.map_view.current_alert = alert
+        room.map_view.last_live_pick = None
+        room.map_view.update()
+        room.map_view.grab()
+        card_rect = room.map_view._alert_card_rect
+        assert card_rect is not None and card_rect.width() > 150
+        center = QPoint(int(card_rect.center().x()), int(card_rect.center().y()))
+        QTest.mouseClick(room.map_view, Qt.LeftButton, Qt.NoModifier, center)
+        qapp.processEvents()
+        assert room.map_view.last_live_pick is None
+
+        # Storm-cell and lightning toggles change the map view state.
+        room.toggle_cells.setChecked(False)
+        room.toggle_lightning.setChecked(False)
+        qapp.processEvents()
+        assert room.map_view.show_cells is False and room.map_view.show_lightning is False
+        room.map_view.grab()
+        assert room.map_view._cell_hit_rects == []
+        room.toggle_cells.setChecked(True)
+        room.toggle_lightning.setChecked(True)
+        qapp.processEvents()
+        room.map_view.grab()
+        assert room.map_view._cell_hit_rects
+
+        # Speed controls update timer cadence without raising.
+        room.speed_buttons[2].click()
+        qapp.processEvents()
+        assert room._speed == 2 and room.speed_buttons[2].isChecked()
+        assert room._live_timer.interval() == 375
+        room.speed_buttons[1].click()
+
+        # Empty SPC selection hides gracefully: no polygons, no legend crash.
+        room.set_spc_polygons([])
+        room.set_storm_cells([])
+        room.set_lightning_strikes([])
+        room.set_spc_risk(None)
+        qapp.processEvents()
+        assert not room.spc_risk_pill.isVisible()
+        assert not room.cell_card.isVisible()
+        assert not room.map_view.grab().toImage().isNull()
+    finally:
+        room._live_timer.stop()
+        room.close()
+        room.deleteLater()
+        state._play_timer.stop()
+        state._weather_token += 1
+        state._ai_token += 1
+        qapp.processEvents()
+
+
+def test_replay_layer_disables_tactical_toggles(qapp, tmp_path):
+    state = AppState(home=tmp_path, offline=True, place_id="moore-ok")
+    room = RadarRoomWorkspace(state)
+    room.resize(1100, 760)
+    room.show()
+    qapp.processEvents()
+    try:
+        room.set_layer("replay")
+        qapp.processEvents()
+        for btn in (room.toggle_spc, room.toggle_cells, room.toggle_lightning,
+                    room.spc_day_combo, room.spc_product_combo):
+            assert not btn.isEnabled()
+        assert "archived replay" in room.toggle_spc.toolTip().lower()
+    finally:
+        room.close()
+        room.deleteLater()
+        state._play_timer.stop()
+        state._weather_token += 1
+        state._ai_token += 1
+        qapp.processEvents()

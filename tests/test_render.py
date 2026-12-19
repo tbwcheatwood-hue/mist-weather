@@ -257,3 +257,102 @@ def test_real_gl_widget_renders_volume_and_picks(volume, tmp_path):
     assert w.volume() is None
     w.close()
     w.deleteLater()
+
+
+# ---- live radar renderer controls -----------------------------------------
+def test_fallback_threshold_slice_axis_elevation_and_telemetry(volume):
+    _qapp()
+    from mist_weather.render.fallback import slice_rgba_axis
+    from mist_weather.contracts import QUALITY_NONE
+
+    w = FallbackSliceWidget()
+    w.resize(960, 640)
+    w.set_volume(volume)
+    w.set_slice_fraction(0.5)
+    # Default axis is the historical latitude cut.
+    assert w.slice_axis() == "lat"
+    lat0 = volume.lat_min + 0.5 * (volume.lat_max - volume.lat_min)
+    picked_lat = w.pick_at(480, 300)
+    assert picked_lat is not None and picked_lat[0] == pytest.approx(lat0, abs=1e-6)
+
+    # Longitude cut (RHI-style north-south plane) changes picking coordinates.
+    w.set_slice_axis("lon")
+    assert w.slice_axis() == "lon"
+    picked_lon = w.pick_at(480, 300)
+    assert picked_lon is not None
+    assert picked_lon[1] == pytest.approx(volume.lon_min + 0.5 * (volume.lon_max - volume.lon_min), abs=1e-6)
+    assert volume.lat_min <= picked_lon[0] <= volume.lat_max
+    assert volume.z_min_km <= picked_lon[2] <= volume.z_max_km
+    img_axis = w.grab().toImage()
+    assert not img_axis.isNull()
+
+    # dBZ threshold masks weak echoes in the slice texture.
+    low = slice_rgba_axis(volume, 0.5, axis="lon")
+    masked = slice_rgba_axis(volume, 0.5, axis="lon", threshold_dbz=30.0)
+    ix = int(round(0.5 * (volume.nx - 1)))
+    below = np.isfinite(volume.dbz[:, :, ix]) & (volume.dbz[:, :, ix] < 30.0)
+    if np.any(below):
+        assert np.all(masked[below, 3] == 0)
+        assert np.count_nonzero(masked[..., 3]) < np.count_nonzero(low[..., 3])
+    w.set_threshold_dbz(30.0)
+    assert w.threshold_dbz() == 30.0
+    img_masked = w.grab().toImage()
+    assert not img_masked.isNull()
+
+    # Elevation lock and mode label are wired and paint safely.
+    w.set_elevation_km(4.0)
+    assert w.elevation_km() == 4.0
+    w.set_mode_label("LIVE NEXRAD")
+    w.set_cinematic(True)
+    img_live = w.grab().toImage()
+    assert not img_live.isNull()
+    tele = w.telemetry()
+    assert tele["fallback"] is True and tele["is_gpu"] is False
+    assert "QPainter" in tele["renderer"]
+    assert tele["fps"] >= 0.0 and tele["paint_ms_median"] >= 0.0
+    for name in ("set_slice_axis", "set_threshold_dbz", "set_elevation_km", "set_mode_label", "telemetry"):
+        assert callable(getattr(w, name))
+    w.set_volume(None)
+    assert not w.grab().toImage().isNull()
+    w.deleteLater()
+
+
+def test_live_volume_contract_renders_in_fallback():
+    _qapp()
+    from mist_weather.radar.live_nexrad import make_test_volume
+
+    scan = make_test_volume("KTLX", is_live=True)
+    w = FallbackSliceWidget()
+    w.resize(900, 600)
+    w.set_volume(scan.volume)
+    w.set_mode_label("LIVE NEXRAD")
+    w.set_threshold_dbz(10.0)
+    img = w.grab().toImage()
+    assert not img.isNull()
+    assert w.volume() is scan.volume
+    assert w.pick_at(450, 300) is not None
+    w.deleteLater()
+
+
+def test_gl_widget_live_control_api_without_context(volume):
+    _qapp()
+    w = VolumeRenderWidget()
+    w.resize(800, 520)
+    w.set_volume(volume)
+    w.set_threshold_dbz(20.0)
+    assert w.threshold_dbz() == 20.0
+    w.set_slice_fraction(0.5)
+    w.set_slice_axis("lon")
+    assert w.slice_axis() == "lon"
+    picked = w.pick_data_point(400, 260)
+    assert picked is not None
+    assert picked[1] == pytest.approx(volume.lon_min + 0.5 * (volume.lon_max - volume.lon_min), abs=1e-6)
+    w.set_elevation_km(4.0)
+    assert w.elevation_km() == 4.0
+    w.set_mode_label("LIVE NEXRAD")
+    tele = w.telemetry()
+    assert tele["fallback"] is False
+    assert "fps" in tele and "paint_ms_median" in tele
+    assert tele["slice_axis"] == "lon" and tele["threshold_dbz"] == 20.0
+    w.set_volume(None)
+    w.deleteLater()

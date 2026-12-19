@@ -1,0 +1,800 @@
+"""Live NEXRAD Level II access from NOAA's public, keyless S3 mirror.
+
+* ``find_latest_level2_key`` lists the S3 bucket with the ListObjectsV2 XML API
+  and resolves the newest ``*_V06[.gz]`` scan for a station.
+* ``fetch_latest_level2_file`` downloads and disk-caches that object.
+* The decoder is pure Python (stdlib ``bz2``/``gzip``/``struct`` + numpy): it
+  reads Archive II records, message 31 digital reflectivity and legacy message
+  1 reflectivity, then splats radial gates onto the same ``DerivedVolume`` grid
+  contract used by the historical replay pack and renderers.
+
+Unknown space stays ``QUALITY_NONE``. Nothing is fabricated: clear-air,
+maintenance or undecodable volumes raise ``LiveNexradDecodeError`` so the UI
+can show a clear banner and offer the next-nearest radar site.
+"""
+from __future__ import annotations
+
+import bz2
+import gzip
+import hashlib
+import math
+import os
+import re
+import struct
+import tempfile
+import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Iterable
+from urllib.parse import quote, urlencode
+
+import numpy as np
+import requests
+
+from ..contracts import (
+    QUALITY_GATE,
+    QUALITY_NONE,
+    DataProvenance,
+    DerivedVolume,
+    LiveVolumeScan,
+    RadarScan,
+    RadarSite,
+    RadarSweep,
+)
+
+S3_BUCKET_URL = "https://unidata-nexrad-level2.s3.amazonaws.com"
+S3_LIST_URL = S3_BUCKET_URL + "/"
+USER_AGENT = "MIST-weather/0.2 (Linux desktop weather workstation; live NEXRAD)"
+
+
+class LiveNexradError(RuntimeError):
+    """Network/index/download failure for live NEXRAD."""
+
+
+class LiveNexradDecodeError(LiveNexradError):
+    """A downloaded volume could not be decoded or has no usable reflectivity."""
+
+    def __init__(self, message: str, *, kind: str = "decode_failed", station_id: str = ""):
+        super().__init__(message)
+        self.kind = kind          # clear_air | maintenance | decode_failed
+        self.station_id = station_id
+
+
+# ---------------------------------------------------------------------------
+# S3 index lookup and download
+# ---------------------------------------------------------------------------
+def _scan_time_from_key(key: str, station_id: str) -> datetime | None:
+    m = re.search(rf"{re.escape(station_id.upper())}(\d{{8}})_(\d{{6}})", key.upper())
+    if not m:
+        return None
+    try:
+        return datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _parse_s3_listing(xml_bytes: bytes) -> list[str]:
+    root = ET.fromstring(xml_bytes)
+    keys: list[str] = []
+    for elem in root.iter():
+        tag = elem.tag.rsplit("}", 1)[-1]
+        if tag == "Key" and elem.text:
+            keys.append(elem.text)
+    return keys
+
+
+def find_latest_level2_key(
+    station_id: str,
+    *,
+    now: datetime | None = None,
+    session: Any = None,
+    timeout: float = 10.0,
+) -> tuple[str, str, datetime]:
+    """Resolve the newest live Level II key/URL/scan time for one station."""
+    station = (station_id or "").strip().upper()
+    if not re.fullmatch(r"[A-Z0-9]{4}", station):
+        raise LiveNexradError(f"Invalid radar station ID: {station_id!r}")
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    now = now.astimezone(timezone.utc)
+    sess = session or requests
+    errors: list[str] = []
+    for back in range(3):
+        day = (now - timedelta(days=back)).date()
+        prefix = f"{day:%Y/%m/%d}/{station}/"
+        url = S3_LIST_URL + "?" + urlencode({"list-type": "2", "prefix": prefix, "max-keys": "1000"})
+        try:
+            resp = sess.get(url, timeout=timeout, headers={"User-Agent": USER_AGENT})
+        except Exception as exc:  # noqa: BLE001 - keep walking back, report if all fail
+            errors.append(str(exc))
+            continue
+        code = getattr(resp, "status_code", 0)
+        if code != 200:
+            errors.append(f"HTTP {code}")
+            continue
+        try:
+            keys = _parse_s3_listing(getattr(resp, "content", b""))
+        except ET.ParseError as exc:
+            errors.append(f"bad XML: {exc}")
+            continue
+        candidates: list[tuple[datetime, str]] = []
+        for key in keys:
+            upper = key.upper()
+            if station not in upper:
+                continue
+            if not (upper.endswith("_V06") or upper.endswith("_V06.GZ")):
+                continue
+            scan_time = _scan_time_from_key(key, station)
+            if scan_time is not None:
+                candidates.append((scan_time, key))
+        if candidates:
+            scan_time, key = max(candidates, key=lambda item: (item[0], item[1]))
+            url = S3_BUCKET_URL + "/" + quote(key, safe="/")
+            return key, url, scan_time
+    detail = ("; ".join(errors) if errors else "no V06 volume keys found in the last 3 UTC days")
+    raise LiveNexradError(f"No live NEXRAD Level II data for {station}: {detail}")
+
+
+def default_live_cache_dir(cache_dir: str | Path | None = None) -> Path:
+    if cache_dir is not None:
+        return Path(cache_dir)
+    env = os.environ.get("MIST_CACHE_DIR")
+    if env:
+        return Path(env) / "nexrad_live"
+    return Path.home() / ".cache" / "mist-weather" / "nexrad_live"
+
+
+def fetch_latest_level2_file(
+    station_id: str,
+    *,
+    cache_dir: str | Path | None = None,
+    session: Any = None,
+    timeout: float = 20.0,
+    now: datetime | None = None,
+    max_cache_age_s: float | None = None,
+) -> tuple[Path, str, str, datetime]:
+    """Download (or reuse cached) latest Level II object. Returns path,key,url,scan_time."""
+    key, url, scan_time = find_latest_level2_key(station_id, now=now, session=session, timeout=min(timeout, 10.0))
+    root = default_live_cache_dir(cache_dir) / station_id.upper()
+    root.mkdir(parents=True, exist_ok=True)
+    name = key.rsplit("/", 1)[-1]
+    path = root / name
+    if path.exists() and path.stat().st_size > 0:
+        if max_cache_age_s is None or (datetime.now(timezone.utc).timestamp() - path.stat().st_mtime) <= max_cache_age_s:
+            return path, key, url, scan_time
+    sess = session or requests
+    try:
+        resp = sess.get(url, timeout=timeout, headers={"User-Agent": USER_AGENT})
+    except Exception as exc:  # noqa: BLE001
+        raise LiveNexradError(f"Could not download {url}: {exc}") from exc
+    code = getattr(resp, "status_code", 0)
+    content = getattr(resp, "content", b"") or b""
+    if code != 200 or not content:
+        raise LiveNexradError(f"Could not download {url}: HTTP {code}")
+    fd, tmp = tempfile.mkstemp(prefix=name + ".", dir=str(root))
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(content)
+    os.replace(tmp, path)
+    # Keep at most three recent volumes per station.
+    try:
+        files = sorted(root.glob("*_V06*"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for old in files[3:]:
+            old.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return path, key, url, scan_time
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python Archive II / message decoding
+# ---------------------------------------------------------------------------
+def _decompress_archive(data: bytes) -> list[bytes]:
+    """Return decompressed message buffers from common Level II containers."""
+    if not data:
+        return []
+    if data[:2] == b"\x1f\x8b":
+        try:
+            data = gzip.decompress(data)
+        except Exception as exc:  # noqa: BLE001
+            raise LiveNexradDecodeError(f"gzip decompression failed: {exc}") from exc
+    if data[:4] == b"BZh":
+        try:
+            return [bz2.decompress(data)]
+        except Exception as exc:  # noqa: BLE001
+            raise LiveNexradDecodeError(f"bzip2 decompression failed: {exc}") from exc
+    if data[:4] == b"AR2V":
+        payload = data[24:]
+        buffers: list[bytes] = []
+        pos = 0
+        n = len(payload)
+        while pos + 4 <= n:
+            raw_size = int.from_bytes(payload[pos:pos + 4], "big")
+            if raw_size <= 0:
+                break
+            # Archive II records: 4-byte big-endian length, then a bzip2 stream.
+            # The length includes the 4-byte prefix in some writers and excludes
+            # it in others; try both interpretations without consuming garbage.
+            candidates: list[tuple[bytes, int]] = []
+            if pos + 4 + raw_size <= n:
+                candidates.append((payload[pos + 4:pos + 4 + raw_size], pos + 4 + raw_size))
+            if raw_size >= 4 and pos + raw_size <= n:
+                candidates.append((payload[pos + 4:pos + raw_size], pos + raw_size))
+            decoded = None
+            next_pos = None
+            for blob, end in candidates:
+                if not blob:
+                    continue
+                try:
+                    decoded = bz2.decompress(blob)
+                    next_pos = end
+                    break
+                except Exception:
+                    continue
+            if decoded is None:
+                # Maybe the remainder is an uncompressed message stream.
+                if payload[pos:pos + 12][3:4] in (b"\x01", b"\x1f") or payload[pos:pos + 4].isalnum():
+                    buffers.append(payload[pos:])
+                break
+            buffers.append(decoded)
+            pos = next_pos if next_pos is not None else n
+        return buffers
+    # Uncompressed message stream.
+    return [data]
+
+
+def _split_messages(buf: bytes) -> list[bytes]:
+    """Split a decompressed stream into NEXRAD message buffers."""
+    messages: list[bytes] = []
+    pos = 0
+    n = len(buf)
+    while pos + 12 <= n:
+        size_words = int.from_bytes(buf[pos:pos + 2], "big")
+        mtype = buf[pos + 3]
+        msg_len = size_words * 2
+        if mtype not in (1, 5, 15, 18, 31) or msg_len < 32 or pos + msg_len > n:
+            # Some streams use 2432-byte fixed records.
+            if mtype in (1, 31) and pos + 2432 <= n:
+                msg_len = 2432
+            else:
+                # Resynchronise at the next plausible 12-byte header.
+                nxt = None
+                for step in range(1, min(n - pos, 4096)):
+                    p = pos + step
+                    if p + 12 > n:
+                        break
+                    sz = int.from_bytes(buf[p:p + 2], "big") * 2
+                    if buf[p + 3] in (1, 5, 15, 18, 31) and 32 <= sz <= 65535 and p + sz <= n:
+                        nxt = p
+                        break
+                if nxt is None:
+                    break
+                pos = nxt
+                continue
+        messages.append(buf[pos:pos + msg_len])
+        pos += msg_len
+    return messages
+
+
+def _msg_datetime(msg: bytes, fallback: datetime | None = None) -> datetime | None:
+    try:
+        days = int.from_bytes(msg[8:10], "big")
+        millis = int.from_bytes(msg[10:12], "big")
+        if days <= 0 or days > 80000:
+            return fallback
+        return datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(days=days, milliseconds=millis)
+    except Exception:
+        return fallback
+
+
+def _gate_spacing_km(spacing_byte: int, mtype: int) -> float:
+    if mtype == 31:
+        # Message 31 radial spacing: 1 = 0.25 km (super-res), 2 = 0.5 km, else 1 km.
+        if spacing_byte == 1:
+            return 0.25
+        if spacing_byte == 2:
+            return 0.5
+        return 1.0
+    # Legacy Message 1 spacing: 1 = 1 km, 2 = 2 km? super-res message 1 uses 0.25.
+    if spacing_byte == 1:
+        return 0.25
+    if spacing_byte == 2:
+        return 0.5
+    return 1.0
+
+
+def _decode_msg31(msg: bytes) -> dict | None:
+    """Decode one Message 31 radial. Returns None if it has no reflectivity block.
+
+    Layout (WSR-88D ICD / Archive II): 16-byte message header (12-byte common
+    header + segment count/number), then the 32-byte Message 31 data header at
+    offset 16, then ``num_data_blks`` 4-byte block pointers relative to offset
+    16. Digital reflectivity is the block whose 4-byte signature is ``DREF``.
+    """
+    if len(msg) < 48:
+        return None
+    try:
+        offset0 = 16
+        azimuth = struct.unpack(">f", msg[offset0 + 12:offset0 + 16])[0]
+        radial_status = msg[offset0 + 21]
+        elevation = struct.unpack(">f", msg[offset0 + 24:offset0 + 28])[0]
+        radial_spacing = msg[offset0 + 20]
+        radial_length = int.from_bytes(msg[offset0 + 18:offset0 + 20], "big")
+        block_count = int.from_bytes(msg[offset0 + 30:offset0 + 32], "big")
+        # Block pointers follow the data header and are relative to offset0.
+        ptr_pos = offset0 + 32
+        pointers: list[int] = []
+        for i in range(min(block_count, 64)):
+            p = ptr_pos + i * 4
+            if p + 4 > len(msg):
+                break
+            ptr = int.from_bytes(msg[p:p + 4], "big")
+            if ptr:
+                pointers.append(ptr)
+        refl: np.ndarray | None = None
+        gate_count = 0
+        first_gate_km = 2.125
+        gate_width_km = _gate_spacing_km(radial_spacing, 31)
+        vcp_val: int | None = None
+        for ptr in pointers:
+            bstart = offset0 + ptr
+            if bstart + 4 > len(msg):
+                continue
+            sig = msg[bstart:bstart + 4]
+            if sig == b"RVOL" and bstart + 42 <= len(msg):
+                try:
+                    cand = int.from_bytes(msg[bstart + 40:bstart + 42], "big")
+                    if 0 < cand < 1000:
+                        vcp_val = cand
+                except Exception:
+                    pass
+                continue
+            if sig != b"DREF" or bstart + 28 > len(msg):
+                continue
+            gate_count = int.from_bytes(msg[bstart + 8:bstart + 10], "big")
+            first_gate_m = int.from_bytes(msg[bstart + 10:bstart + 12], "big")
+            gate_width_m = int.from_bytes(msg[bstart + 12:bstart + 14], "big")
+            word_size = msg[bstart + 19]
+            scale = struct.unpack(">f", msg[bstart + 20:bstart + 24])[0]
+            offset = struct.unpack(">f", msg[bstart + 24:bstart + 28])[0]
+            if not scale:
+                scale = 2.0
+            if not offset:
+                offset = 66.0
+            if word_size not in (8, 16):
+                word_size = 8 if gate_count <= len(msg) - (bstart + 28) else 16
+            start = bstart + 28
+            avail = len(msg) - start
+            if word_size == 8:
+                count = min(gate_count, avail)
+                raw = np.frombuffer(msg, dtype=np.uint8, count=count, offset=start).astype(np.float32)
+            else:
+                count = min(gate_count, avail // 2)
+                raw = np.frombuffer(msg, dtype=">u2", count=count, offset=start).astype(np.float32)
+            if count <= 0:
+                continue
+            valid = raw >= 2  # 0 = below threshold / missing, 1 = range folded
+            dbz = (raw - float(offset)) / float(scale)
+            dbz = np.where(valid, np.clip(dbz, -35.0, 95.0), np.nan).astype(np.float32)
+            refl = dbz
+            gate_count = count
+            if first_gate_m > 0:
+                first_gate_km = first_gate_m / 1000.0
+            if gate_width_m > 0:
+                gate_width_km = gate_width_m / 1000.0
+            break
+        if refl is None or not np.any(np.isfinite(refl)):
+            return None
+        return {
+            "azimuth": float(azimuth) % 360.0,
+            "elevation": float(elevation),
+            "gate_spacing_km": float(gate_width_km),
+            "first_gate_km": float(first_gate_km),
+            "gate_count": int(gate_count),
+            "reflectivity": refl,
+            "radial_status": int(radial_status),
+            "vcp": vcp_val,
+        }
+    except (struct.error, ValueError, IndexError):
+        return None
+
+
+def _decode_msg1(msg: bytes) -> dict | None:
+    """Decode a legacy Message 1 radial (DVIP reflectivity index)."""
+    if len(msg) < 12 + 28 + 460:
+        return None
+    try:
+        o = 12
+        azimuth = struct.unpack(">f", msg[o + 12:o + 16])[0]
+        radial_spacing = msg[o + 26]
+        radial_length = int.from_bytes(msg[o + 27:o + 29], "big")
+        # Message 1 data: 28-byte header then reflectivity 460 bytes (DVIP index).
+        data = msg[12 + 28:12 + 28 + 460]
+        if not data:
+            return None
+        raw = np.frombuffer(data, dtype=np.uint8).astype(np.float32)
+        # DVIP index is stored in the upper nibble; index 0 = below threshold.
+        dvip = (raw.astype(np.int32) >> 4).astype(np.float32)
+        dbz = -32.0 + 6.0 * dvip
+        dbz = np.where(dvip > 0, np.clip(dbz, -32.0, 60.0), np.nan).astype(np.float32)
+        if not np.any(np.isfinite(dbz)):
+            return None
+        return {
+            "azimuth": float(azimuth) % 360.0,
+            "elevation": 0.5,
+            "gate_spacing_km": 1.0 if radial_spacing in (0, 1) else 0.5,
+            "gate_count": 460,
+            "reflectivity": dbz,
+            "radial_status": 0,
+        }
+    except (struct.error, ValueError, IndexError):
+        return None
+
+
+def _parse_radials(data: bytes) -> list[dict]:
+    radials: list[dict] = []
+    for buf in _decompress_archive(data):
+        for msg in _split_messages(buf):
+            mtype = msg[3] if len(msg) > 3 else -1
+            if mtype == 31:
+                radial = _decode_msg31(msg)
+            elif mtype == 1:
+                radial = _decode_msg1(msg)
+            else:
+                radial = None
+            if radial is not None:
+                radial["message_time"] = _msg_datetime(msg)
+                radials.append(radial)
+    return radials
+
+
+def _beam_height_km(slant_km: float, elevation_deg: float, site_elevation_m: float) -> float:
+    """4/3-Earth beam-centre height in km MSL."""
+    re = 6371.0 * 4.0 / 3.0
+    elev = math.radians(elevation_deg)
+    h = math.sqrt(max(0.0, slant_km * slant_km + re * re + 2.0 * slant_km * re * math.sin(elev))) - re
+    return float(h + site_elevation_m / 1000.0)
+
+
+def _radials_to_volume(
+    radials: list[dict],
+    *,
+    station_id: str,
+    site: RadarSite,
+    scan_time: datetime,
+    is_live: bool,
+    station_name: str,
+    source_key: str,
+    source_url: str,
+    max_range_km: float,
+    nx: int,
+    ny: int,
+    nz: int,
+    z_min_km: float,
+    z_max_km: float,
+) -> LiveVolumeScan:
+    lat0, lon0 = float(site.lat), float(site.lon)
+    site_elev_m = float(site.elevation_m or 0.0)
+    half_lat = min(4.0, max_range_km / 111.32)
+    coslat = max(0.2, math.cos(math.radians(lat0)))
+    half_lon = min(8.0, max_range_km / (111.32 * coslat))
+    lat_min, lat_max = lat0 - half_lat, lat0 + half_lat
+    lon_min, lon_max = lon0 - half_lon, lon0 + half_lon
+    dx_km = max(0.25, (2.0 * max_range_km) / max(1, nx - 1))
+    dy_km = dx_km
+    dz_km = (z_max_km - z_min_km) / max(1, nz - 1)
+
+    dbz = np.full((nz, ny, nx), np.nan, dtype=np.float32)
+    quality = np.zeros((nz, ny, nx), dtype=np.uint8)
+    gate_az = np.full((nz, ny, nx), np.nan, dtype=np.float32)
+    gate_rng = np.full((nz, ny, nx), np.nan, dtype=np.float32)
+    gate_sw = np.full((nz, ny, nx), -1, dtype=np.int16)
+
+    # Group radials into sweeps by rounded tilt (real elevation angles vary by
+    # a few hundredths of a degree within one sweep).
+    elev_keys = sorted({round(float(r["elevation"]), 1) for r in radials})
+    sweep_index = {e: i for i, e in enumerate(elev_keys)}
+    sweeps: list[RadarSweep] = []
+    for key in elev_keys:
+        group = [r for r in radials if round(float(r["elevation"]), 1) == key]
+        sample = group[0]
+        mean_elev = sum(float(r["elevation"]) for r in group) / max(1, len(group))
+        gw = float(sample["gate_spacing_km"])
+        fg = float(sample.get("first_gate_km", 2.125))
+        sweeps.append(
+            RadarSweep(
+                index=sweep_index[key],
+                elevation_deg=mean_elev,
+                gate_width_km=gw,
+                first_gate_km=fg,
+                max_range_km=fg + gw * float(sample["gate_count"]),
+            )
+        )
+    vcp_val = next((r.get("vcp") for r in radials if r.get("vcp") is not None), None)
+
+    # Keep the strongest gate per voxel while splatting all radials.
+    for radial in radials:
+        az_deg = float(radial["azimuth"]) % 360.0
+        elev = float(radial["elevation"])
+        gw = float(radial["gate_spacing_km"])
+        vals = radial["reflectivity"]
+        si = sweep_index.get(round(elev, 1), 0)
+        az_rad = math.radians(az_deg)
+        # Vectorise over gates; gate 0 starts at the block's first_gate value.
+        first_km = float(radial.get("first_gate_km", 2.125))
+        ranges = first_km + np.arange(len(vals), dtype=np.float32) * gw
+        valid = np.isfinite(vals) & (ranges <= max_range_km + gw)
+        if not np.any(valid):
+            continue
+        g_range = ranges[valid]
+        g_val = vals[valid]
+        ground = g_range * math.cos(math.radians(elev))
+        dlat = ground * math.cos(az_rad) / 111.32
+        dlon = ground * math.sin(az_rad) / (111.32 * coslat)
+        glat = lat0 + dlat
+        glon = lon0 + dlon
+        gh = np.array([_beam_height_km(float(r), elev, site_elev_m) for r in g_range], dtype=np.float32)
+        ix = np.rint((glon - lon_min) / (lon_max - lon_min) * (nx - 1)).astype(np.int32)
+        iy = np.rint((glat - lat_min) / (lat_max - lat_min) * (ny - 1)).astype(np.int32)
+        iz = np.rint((gh - z_min_km) / dz_km).astype(np.int32)
+        ok = (ix >= 0) & (ix < nx) & (iy >= 0) & (iy < ny) & (iz >= 0) & (iz < nz)
+        if not np.any(ok):
+            continue
+        ix, iy, iz = ix[ok], iy[ok], iz[ok]
+        g_val = g_val[ok]
+        g_range = g_range[ok]
+        # Equal-coordinate duplicates within one radial: keep the strongest.
+        order = np.argsort(g_val)
+        ix, iy, iz = ix[order], iy[order], iz[order]
+        g_val, g_range = g_val[order], g_range[order]
+        for x, y, z, v, r in zip(ix.tolist(), iy.tolist(), iz.tolist(), g_val.tolist(), g_range.tolist()):
+            if quality[z, y, x] == QUALITY_GATE and dbz[z, y, x] >= v:
+                continue
+            dbz[z, y, x] = v
+            quality[z, y, x] = QUALITY_GATE
+            gate_az[z, y, x] = az_deg
+            gate_rng[z, y, x] = r
+            gate_sw[z, y, x] = si
+
+    if not np.any(quality == QUALITY_GATE):
+        raise LiveNexradDecodeError(
+            f"{station_id} volume has no reflectivity gates in coverage (clear air, maintenance or unsupported encoding).",
+            kind="clear_air",
+            station_id=station_id,
+        )
+
+    # Column-maximum composite; keep the strongest gate's sweep.
+    safe = np.where(quality == QUALITY_GATE, dbz, -np.inf)
+    best_z = np.argmax(safe, axis=0)
+    any_gate = np.any(quality == QUALITY_GATE, axis=0)
+    comp = np.full((ny, nx), np.nan, dtype=np.float32)
+    comp_q = np.zeros((ny, nx), dtype=np.uint8)
+    comp_s = np.full((ny, nx), -1, dtype=np.int16)
+    ys, xs = np.nonzero(any_gate)
+    for y, x in zip(ys.tolist(), xs.tolist()):
+        z = int(best_z[y, x])
+        comp[y, x] = dbz[z, y, x]
+        comp_q[y, x] = QUALITY_GATE
+        comp_s[y, x] = gate_sw[z, y, x]
+
+    frame_id = f"live-{station_id}-{scan_time:%Y%m%d%H%M%S}"
+    scan = RadarScan(
+        frame_id=frame_id,
+        station=station_id,
+        lat=lat0,
+        lon=lon0,
+        elevation_m=site_elev_m,
+        scan_time=scan_time,
+        volume_id=f"{station_id}-{scan_time:%Y%m%d%H%M%S}",
+        product="reflectivity",
+        mode="live" if is_live else "replay",
+        sweeps=sweeps,
+        source_ids=[source_key or frame_id],
+        provenance=DataProvenance(
+            source_id=source_key or source_url or frame_id,
+            source="NOAA NEXRAD Level II (Unidata public S3 mirror)",
+            product="Super-resolution reflectivity (digital, V06)",
+            coverage=f"{station_name or station_id} live volume, {max_range_km:.0f} km box",
+            units="dBZ",
+            valid_time=scan_time,
+            fetch_time=datetime.now(timezone.utc),
+            mode="live" if is_live else "replay",
+            url=source_url,
+            attribution="NOAA NEXRAD Level II archive via Unidata public S3 mirror",
+            notes="Pure-Python decoder; gate splat onto regular lat/lon/height grid; 4/3-Earth beam height.",
+        ),
+        vcp=vcp_val,
+        is_live=is_live,
+    )
+    volume = DerivedVolume(
+        scan=scan,
+        frame_id=frame_id,
+        lat_min=lat_min, lat_max=lat_max,
+        lon_min=lon_min, lon_max=lon_max,
+        z_min_km=z_min_km, z_max_km=z_max_km,
+        nx=nx, ny=ny, nz=nz,
+        dx_km=dx_km, dy_km=dy_km, dz_km=dz_km,
+        dbz=dbz, quality=quality,
+        gate_azimuth_deg=gate_az, gate_range_km=gate_rng, gate_sweep=gate_sw,
+        composite_dbz=comp, composite_quality=comp_q, composite_source_sweep=comp_s,
+        method="pure-Python Level II radial gate splat onto regular lat/lon/height grid",
+    )
+    return LiveVolumeScan(
+        volume=volume,
+        station_id=station_id,
+        vcp=vcp_val,
+        scan_time=scan_time,
+        is_live=is_live,
+        site_name=station_name or station_id,
+        source_key=source_key,
+        source_url=source_url,
+        is_fallback_composite=False,
+        status="ok",
+        detail=f"{len(radials)} radials · {len(sweeps)} elevation sweeps · {int(np.sum(quality == QUALITY_GATE))} measured voxels",
+    )
+
+
+def decode_level2_bytes(
+    data: bytes,
+    station_id: str = "KTLX",
+    *,
+    site: RadarSite | None = None,
+    is_live: bool = True,
+    station_name: str = "",
+    source_key: str = "",
+    source_url: str = "",
+    scan_time: datetime | None = None,
+    now: datetime | None = None,
+    max_range_km: float = 120.0,
+    nx: int = 96,
+    ny: int = 96,
+    nz: int = 28,
+    z_min_km: float = 0.5,
+    z_max_km: float = 18.0,
+) -> LiveVolumeScan:
+    """Decode raw Level II bytes into a LiveVolumeScan (or raise a typed error)."""
+    station = (station_id or "").strip().upper()
+    site = site or RadarSite(station, station, 35.333, -97.278, 369.0, "OK")
+    try:
+        radials = _parse_radials(data)
+    except LiveNexradDecodeError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise LiveNexradDecodeError(f"Could not decode {station} Level II volume: {exc}", station_id=station) from exc
+    if not radials:
+        raise LiveNexradDecodeError(
+            f"{station} volume contained no supported reflectivity radials (clear air, maintenance or unsupported format).",
+            kind="clear_air",
+            station_id=station,
+        )
+    # Scan time: prefer the requested/key time, else newest radial timestamp, else now.
+    times = [r.get("message_time") for r in radials if r.get("message_time") is not None]
+    final_time = scan_time or (max(times) if times else None) or now or datetime.now(timezone.utc)
+    if final_time.tzinfo is None:
+        final_time = final_time.replace(tzinfo=timezone.utc)
+    return _radials_to_volume(
+        radials,
+        station_id=station,
+        site=site,
+        scan_time=final_time.astimezone(timezone.utc),
+        is_live=is_live,
+        station_name=station_name or site.name,
+        source_key=source_key,
+        source_url=source_url,
+        max_range_km=max_range_km,
+        nx=nx, ny=ny, nz=nz,
+        z_min_km=z_min_km, z_max_km=z_max_km,
+    )
+
+
+def decode_level2_file(path: str | Path, station_id: str = "KTLX", **kwargs: Any) -> LiveVolumeScan:
+    data = Path(path).read_bytes()
+    return decode_level2_bytes(data, station_id, **kwargs)
+
+
+def fetch_live_volume(
+    station_id: str,
+    *,
+    cache_dir: str | Path | None = None,
+    session: Any = None,
+    timeout: float = 20.0,
+    now: datetime | None = None,
+    site: RadarSite | None = None,
+    **decode_kwargs: Any,
+) -> LiveVolumeScan:
+    """Fetch, cache and decode the latest live volume for a station."""
+    path, key, url, scan_time = fetch_latest_level2_file(
+        station_id, cache_dir=cache_dir, session=session, timeout=timeout, now=now,
+    )
+    return decode_level2_file(
+        path, station_id.upper(), site=site, is_live=True, source_key=key, source_url=url,
+        scan_time=scan_time, **decode_kwargs,
+    )
+
+
+def make_test_volume(
+    station_id: str = "KTLX",
+    *,
+    scan_time: datetime | None = None,
+    is_live: bool = True,
+    site: RadarSite | None = None,
+    vcp: int | None = 212,
+    nx: int = 56,
+    ny: int = 56,
+    nz: int = 20,
+    max_range_km: float = 120.0,
+) -> LiveVolumeScan:
+    """Build a deterministic synthetic volume using the live grid contract.
+
+    Used by tests and offline UI injection; this is synthetic data and is only
+    returned when a caller explicitly asks for it, never as a live fallback.
+    """
+    station = (station_id or "KTLX").strip().upper()
+    site = site or RadarSite(station, station, 35.333, -97.278, 369.0, "OK")
+    when = scan_time or datetime(2026, 6, 19, 12, 0, tzinfo=timezone.utc)
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    radials: list[dict] = []
+    gw = 1.0
+    gate_count = int(max_range_km / gw)
+    ranges = 2.125 + np.arange(gate_count, dtype=np.float32) * gw
+    for elev in (0.5, 1.5, 2.4):
+        for az in range(0, 360, 5):
+            # A compact storm cell north-east of the radar plus weaker ring echo.
+            d_az = ((az - 55.0 + 180.0) % 360.0) - 180.0
+            dbz = np.full(gate_count, np.nan, dtype=np.float32)
+            core = np.exp(-((ranges - 48.0) / 18.0) ** 2) * np.exp(-(d_az / 22.0) ** 2)
+            ring = 0.35 * np.exp(-((ranges - 85.0) / 8.0) ** 2)
+            val = -8.0 + 64.0 * core + 22.0 * ring - (elev - 0.5) * 5.0
+            probe = np.exp(-((ranges - 48.0) / 18.0) ** 2) * np.exp(-(d_az / 22.0) ** 2)
+            echo = (probe > 0.08) | (ring > 0.2)
+            dbz[echo] = np.clip(val[echo], 5.0, 72.0).astype(np.float32)
+            radials.append({
+                "azimuth": float(az % 360),
+                "elevation": float(elev),
+                "gate_spacing_km": gw,
+                "gate_count": gate_count,
+                "reflectivity": dbz,
+                "radial_status": 0,
+                "message_time": when,
+            })
+    scan = _radials_to_volume(
+        radials, station_id=station, site=site, scan_time=when, is_live=is_live,
+        station_name=site.name, source_key=f"TEST-{station}-{when:%Y%m%d%H%M%S}",
+        source_url="", max_range_km=max_range_km, nx=nx, ny=ny, nz=nz,
+        z_min_km=0.5, z_max_km=18.0,
+    )
+    scan.vcp = vcp
+    scan.volume.scan.vcp = vcp
+    scan.detail = "synthetic test volume (not live data)"
+    return scan
+
+
+def next_nearest_site(
+    current_station: str,
+    lat: float,
+    lon: float,
+    sites: Iterable[RadarSite],
+) -> RadarSite | None:
+    """Return the closest candidate site other than the current one."""
+    from .live_tiles import haversine_km
+
+    cur = (current_station or "").upper()
+    candidates = [s for s in sites if (s.station_id or "").upper() != cur]
+    if not candidates:
+        return None
+    return min(candidates, key=lambda s: haversine_km(lat, lon, s.lat, s.lon))
+
+
+__all__ = [
+    "LiveNexradDecodeError",
+    "LiveNexradError",
+    "S3_BUCKET_URL",
+    "decode_level2_bytes",
+    "decode_level2_file",
+    "fetch_latest_level2_file",
+    "fetch_live_volume",
+    "find_latest_level2_key",
+    "make_test_volume",
+    "next_nearest_site",
+]

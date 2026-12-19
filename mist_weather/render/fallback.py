@@ -7,6 +7,9 @@ click-to-inspect and slice dragging.
 from __future__ import annotations
 
 import math
+import statistics
+import time
+from collections import deque
 
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
@@ -23,7 +26,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QWidget
 
-from ..contracts import DerivedVolume
+from ..contracts import DerivedVolume, QUALITY_GATE, QUALITY_GRIDDED, QUALITY_NONE
 from ..radar.colormap import legend_entries
 from . import (
     AMBER,
@@ -42,6 +45,41 @@ from . import (
 
 def _f(v: float) -> QPointF:
     return QPointF(float(v))
+
+
+def slice_rgba_axis(volume: DerivedVolume, fraction: float, *, axis: str = "lat",
+                    cinematic: bool = False, threshold_dbz: float | None = None) -> np.ndarray:
+    """RGBA8 image of a vertical cut plane. Row 0 is the lowest height level.
+
+    ``lat`` cuts east-west at a latitude fraction (default, historical slice).
+    ``lon`` cuts north-south at a longitude fraction (RHI-style cross-section).
+    Unknown space stays alpha 0; an optional dBZ threshold masks weak echoes.
+    """
+    frac = clamp_slice_fraction(fraction)
+    if str(axis).lower().startswith("lon"):
+        ix = int(round(frac * (volume.nx - 1)))
+        dbz = np.asarray(volume.dbz[:, :, ix], dtype=np.float32)
+        quality = np.asarray(volume.quality[:, :, ix], dtype=np.uint8)
+    else:
+        iy = int(round(frac * (volume.ny - 1)))
+        dbz = np.asarray(volume.dbz[:, iy, :], dtype=np.float32)
+        quality = np.asarray(volume.quality[:, iy, :], dtype=np.uint8)
+    from ..radar.colormap import dbz_to_rgb
+
+    rgb = dbz_to_rgb(dbz, accessible=False)
+    rgba = np.zeros(dbz.shape + (4,), dtype=np.uint8)
+    rgba[..., :3] = rgb
+    strength = np.clip((np.nan_to_num(dbz, nan=-30.0) + 5.0) / 18.0, 0.30, 1.0)
+    alpha = np.where(quality == QUALITY_GATE, 0.95, np.where(quality == QUALITY_GRIDDED, 0.66, 0.0)) * strength
+    rgba[..., 3] = np.clip(alpha * 255.0, 0, 255).astype(np.uint8)
+    if cinematic:
+        lift = rgba[..., :3].astype(np.float32) * np.array([1.08, 1.02, 0.94], dtype=np.float32)
+        rgba[..., :3] = np.clip(lift, 0, 255).astype(np.uint8)
+    rgba[quality == QUALITY_NONE, :] = 0
+    if threshold_dbz is not None and threshold_dbz > -900.0:
+        below = np.isfinite(dbz) & (dbz < float(threshold_dbz))
+        rgba[below, 3] = 0
+    return np.ascontiguousarray(rgba)
 
 
 class FallbackSliceWidget(QWidget):
@@ -68,8 +106,16 @@ class FallbackSliceWidget(QWidget):
         self._rgba_cache: np.ndarray | None = None
         self._rgba_key: tuple | None = None
         self._slice_fraction = 0.5
+        self._slice_axis = "lat"
+        self._threshold_dbz = -999.0
+        self._elevation_km: float | None = None
+        self._mode_label = "HISTORICAL REPLAY"
         self._cinematic = False
         self._selected: tuple[float, float, float] | None = None
+        self._frame_intervals: deque[float] = deque(maxlen=30)
+        self._last_frame_ts: float | None = None
+        self._fps = 0.0
+        self._paint_samples: deque[float] = deque(maxlen=30)
         self._camera = CameraState()
         self._drag_mode: str | None = None
         self._press_pos = QPointF()
@@ -107,6 +153,58 @@ class FallbackSliceWidget(QWidget):
 
     def slice_fraction(self) -> float:
         return self._slice_fraction
+
+    def set_slice_axis(self, axis: str) -> None:
+        axis = "lon" if str(axis).lower().startswith("lon") else "lat"
+        if axis != self._slice_axis:
+            self._slice_axis = axis
+            self._rebuild_slice()
+            self.update()
+
+    def slice_axis(self) -> str:
+        return self._slice_axis
+
+    def set_threshold_dbz(self, value: float) -> None:
+        try:
+            val = float(value)
+        except (TypeError, ValueError):
+            val = -999.0
+        if abs(val - self._threshold_dbz) > 1e-6:
+            self._threshold_dbz = val
+            self._rebuild_slice()
+            self.update()
+
+    def threshold_dbz(self) -> float:
+        return self._threshold_dbz
+
+    def set_elevation_km(self, km: float | None) -> None:
+        try:
+            val = None if km is None else float(km)
+        except (TypeError, ValueError):
+            val = None
+        if self._volume is not None and val is not None:
+            val = max(self._volume.z_min_km, min(self._volume.z_max_km, val))
+        self._elevation_km = val
+        self.update()
+
+    def elevation_km(self) -> float | None:
+        return self._elevation_km
+
+    def set_mode_label(self, label: str) -> None:
+        self._mode_label = str(label or "HISTORICAL REPLAY")
+        self.update()
+
+    def telemetry(self) -> dict:
+        return {
+            "renderer": "QPainter 2D fallback",
+            "adapter": "QPainter 2D fallback",
+            "version": "n/a",
+            "fallback": True,
+            "is_gpu": False,
+            "fps": self._fps,
+            "paint_ms_median": statistics.median(self._paint_samples) if self._paint_samples else self.last_frame_ms,
+            "last_frame_ms": self.last_frame_ms,
+        }
 
     def set_cinematic(self, enabled: bool) -> None:
         self._cinematic = bool(enabled)
@@ -157,10 +255,18 @@ class FallbackSliceWidget(QWidget):
             self._rgba = None
             self._rgba_key = None
             return
-        key = (vol.frame_id, slice_index(vol, self._slice_fraction), self._cinematic)
-        if key == self._rgba_key and self._rgba is not None:
-            return
-        self._rgba = slice_rgba(vol, self._slice_fraction, cinematic=self._cinematic)
+        if self._slice_axis == "lat" and self._threshold_dbz <= -900.0:
+            key = (vol.frame_id, slice_index(vol, self._slice_fraction), self._cinematic, self._slice_axis)
+            if key == self._rgba_key and self._rgba is not None:
+                return
+            self._rgba = slice_rgba(vol, self._slice_fraction, cinematic=self._cinematic)
+        else:
+            key = (vol.frame_id, self._slice_axis, round(self._slice_fraction, 6), self._cinematic,
+                   round(self._threshold_dbz, 3))
+            if key == self._rgba_key and self._rgba is not None:
+                return
+            self._rgba = slice_rgba_axis(vol, self._slice_fraction, axis=self._slice_axis,
+                                       cinematic=self._cinematic, threshold_dbz=self._threshold_dbz)
         self._rgba_key = key
 
     def pick_at(self, x: float, y: float) -> tuple[float, float, float] | None:
@@ -172,6 +278,11 @@ class FallbackSliceWidget(QWidget):
             return None
         xf = (x - rect.left()) / rect.width()
         yf = 1.0 - (y - rect.top()) / rect.height()
+        if self._slice_axis == "lon":
+            lat = vol.lat_min + xf * (vol.lat_max - vol.lat_min)
+            lon = vol.lon_min + self._slice_fraction * (vol.lon_max - vol.lon_min)
+            z = vol.z_min_km + yf * (vol.z_max_km - vol.z_min_km)
+            return float(lat), float(lon), float(z)
         lat, lon, z = data_fracs_to_latlonz(vol, xf, yf, self._slice_fraction)
         return lat, lon, z
 
@@ -270,10 +381,18 @@ class FallbackSliceWidget(QWidget):
         p.drawRect(rect)
         p.setPen(QColor(AMBER))
         small = QFont(); small.setPointSize(8); small.setBold(True); p.setFont(small)
-        lat0 = slice_latitude(vol, self._slice_fraction)
-        p.drawText(rect.left() + 8, rect.top() + 16, f"SLICE  {lat0:.3f}°N   ·   EAST–WEST VERTICAL PLANE")
+        lon_axis = self._slice_axis == "lon"
+        if lon_axis:
+            lon0 = vol.lon_min + self._slice_fraction * (vol.lon_max - vol.lon_min)
+            plane_txt = f"SLICE  {abs(lon0):.3f}°W   ·   NORTH–SOUTH VERTICAL PLANE"
+        else:
+            lat0 = slice_latitude(vol, self._slice_fraction)
+            plane_txt = f"SLICE  {lat0:.3f}°N   ·   EAST–WEST VERTICAL PLANE"
+        if self._threshold_dbz > -900.0:
+            plane_txt += f"   ·   ≥ {self._threshold_dbz:g} dBZ"
+        p.drawText(rect.left() + 8, rect.top() + 16, plane_txt)
 
-        # Axes: height MSL and longitude.
+        # Axes: height MSL and horizontal coordinate.
         axis = QFont(); axis.setPointSize(8); p.setFont(axis)
         p.setPen(QColor(MUTED))
         for i in range(7):
@@ -283,16 +402,36 @@ class FallbackSliceWidget(QWidget):
             p.drawText(QRectF(8, yy - 9, rect.left() - 16, 18), Qt.AlignRight | Qt.AlignVCenter, f"{km:.0f} km")
         for i in range(5):
             xf = i / 4.0
-            lon = vol.lon_min + xf * (vol.lon_max - vol.lon_min)
             xx = rect.left() + xf * rect.width()
             p.drawLine(QPointF(xx, rect.bottom()), QPointF(xx, rect.bottom() + 5))
-            p.drawText(QRectF(xx - 34, rect.bottom() + 7, 68, 16), Qt.AlignHCenter, f"{abs(lon):.2f}°W")
-        p.drawText(QRectF(rect.left(), rect.bottom() + 24, rect.width(), 16), Qt.AlignHCenter, "longitude, east →")
+            if lon_axis:
+                latv = vol.lat_min + xf * (vol.lat_max - vol.lat_min)
+                p.drawText(QRectF(xx - 34, rect.bottom() + 7, 68, 16), Qt.AlignHCenter, f"{latv:.2f}°N")
+            else:
+                lonv = vol.lon_min + xf * (vol.lon_max - vol.lon_min)
+                p.drawText(QRectF(xx - 34, rect.bottom() + 7, 68, 16), Qt.AlignHCenter, f"{abs(lonv):.2f}°W")
+        p.drawText(QRectF(rect.left(), rect.bottom() + 24, rect.width(), 16), Qt.AlignHCenter,
+                   "latitude, north →" if lon_axis else "longitude, east →")
+
+        # Elevation slice lock line (horizontal plane marker).
+        if self._elevation_km is not None:
+            zf = (self._elevation_km - vol.z_min_km) / max(1e-6, vol.z_max_km - vol.z_min_km)
+            zf = max(0.0, min(1.0, zf))
+            ey = rect.bottom() - zf * rect.height()
+            p.setPen(QPen(QColor(AMBER), 1.4, Qt.DashLine))
+            p.drawLine(QPointF(rect.left(), ey), QPointF(rect.right(), ey))
+            p.setPen(QColor(AMBER))
+            p.drawText(QRectF(rect.right() - 170, ey - 16, 166, 14), Qt.AlignRight | Qt.AlignVCenter,
+                       f"ELEVATION LOCK {self._elevation_km:.1f} km MSL")
 
         # Selected point marker.
         if self._selected is not None and self._selected[2] is not None:
             lat_s, lon_s, z_s = self._selected
-            xf, yf, _ = world_to_data_fracs(vol, lat_s, lon_s, z_s)
+            if lon_axis:
+                xf = (lat_s - vol.lat_min) / max(1e-9, vol.lat_max - vol.lat_min)
+                yf = (z_s - vol.z_min_km) / max(1e-9, vol.z_max_km - vol.z_min_km)
+            else:
+                xf, yf, _ = world_to_data_fracs(vol, lat_s, lon_s, z_s)
             px = rect.left() + xf * rect.width()
             py = rect.bottom() - yf * rect.height()
             if rect.contains(QPointF(px, py)):
@@ -307,17 +446,29 @@ class FallbackSliceWidget(QWidget):
 
         self._paint_legend(p, w, h)
         p.end()
-        self.last_frame_ms = (time.perf_counter() - t0) * 1000.0
+        now_ts = time.perf_counter()
+        self.last_frame_ms = (now_ts - t0) * 1000.0
+        self._paint_samples.append(self.last_frame_ms)
+        if self._last_frame_ts is not None and now_ts > self._last_frame_ts:
+            self._frame_intervals.append(now_ts - self._last_frame_ts)
+            recent = list(self._frame_intervals)[-12:]
+            if recent:
+                avg = sum(recent) / len(recent)
+                self._fps = (1.0 / avg) if avg > 0 else 0.0
+        self._last_frame_ts = now_ts
         self.frameRendered.emit(self.last_frame_ms)
 
     def _paint_chrome(self, p: QPainter, w: int, h: int) -> None:
         f = QFont(); f.setPointSize(9); f.setBold(True); p.setFont(f)
         p.setPen(QColor(AMBER))
-        label = "HISTORICAL REPLAY  ·  DATA VIEW (2D FALLBACK)" if not self._cinematic else "HISTORICAL REPLAY  ·  CINEMATIC VIEW (2D FALLBACK)"
+        view = "CINEMATIC VIEW" if self._cinematic else "DATA VIEW"
+        label = f"{self._mode_label}  ·  {view} (2D FALLBACK)"
         p.drawText(18, 28, label)
         f2 = QFont(); f2.setPointSize(8); p.setFont(f2)
         p.setPen(QColor(MUTED))
-        p.drawText(18, 46, "KTLX reflectivity · dBZ · click the slice to inspect · drag the amber slice base to move it")
+        vol = self._volume
+        station = (vol.scan.station if vol is not None else "KTLX")
+        p.drawText(18, 46, f"{station} reflectivity · dBZ · click the slice to inspect · drag the amber slice base to move it")
 
     def _paint_cinematic_clouds(self, p: QPainter, rect: QRectF) -> None:
         p.save()

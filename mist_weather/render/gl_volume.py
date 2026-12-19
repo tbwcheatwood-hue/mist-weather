@@ -13,7 +13,9 @@ once and the caller should switch to ``FallbackSliceWidget``.
 from __future__ import annotations
 
 import math
+import statistics
 import time
+from collections import deque
 
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
@@ -78,6 +80,7 @@ uniform float uTanHalfFov;
 uniform float uAspect;
 uniform float uFloorY;
 uniform float uSliceZ;
+uniform float uSliceAxis;
 uniform float uTime;
 uniform float uCinematic;
 uniform float uVolumeGain;
@@ -197,14 +200,17 @@ void main() {
         }
     }
 
-    // Crisp vertical slice: fixed north coordinate, sampled from its own 2D texture.
-    if (uHasSlice == 1 && uHasVolume == 1 && abs(rd.z) > 1e-6) {
-        float ts = (uSliceZ - ro.z) / rd.z;
+    // Crisp vertical slice: north coordinate (axis 0) or east coordinate (axis 1).
+    float sliceCoord = mix(rd.z, rd.x, uSliceAxis);
+    float sliceOrigin = mix(ro.z, ro.x, uSliceAxis);
+    if (uHasSlice == 1 && uHasVolume == 1 && abs(sliceCoord) > 1e-6) {
+        float ts = (uSliceZ - sliceOrigin) / sliceCoord;
         if (ts > 0.0) {
             vec3 p = ro + rd * ts;
             vec3 uvw = (p - uBoxMin) / (uBoxMax - uBoxMin);
-            if (uvw.x >= 0.0 && uvw.x <= 1.0 && uvw.y >= 0.0 && uvw.y <= 1.0) {
-                vec4 sc = texture(uSlice, vec2(uvw.x, uvw.y));
+            float hcoord = mix(uvw.x, uvw.z, uSliceAxis);
+            if (hcoord >= 0.0 && hcoord <= 1.0 && uvw.y >= 0.0 && uvw.y <= 1.0) {
+                vec4 sc = texture(uSlice, mix(vec2(uvw.x, uvw.y), vec2(uvw.z, uvw.y), uSliceAxis));
                 float sa = sc.a * uSliceAlpha;
                 if (sa > 0.004) {
                     vec3 scz = sc.rgb;
@@ -279,8 +285,16 @@ class VolumeRenderWidget(QOpenGLWidget):
         self._tex_volume_dims: tuple | None = None
         self._tex_slice_dims: tuple | None = None
         self._slice_fraction = 0.5
+        self._slice_axis = "lat"
+        self._threshold_dbz = -999.0
+        self._elevation_km: float | None = None
+        self._mode_label = ""
         self._cinematic = False
         self._camera = CameraState()
+        self._frame_intervals: deque[float] = deque(maxlen=30)
+        self._paint_samples: deque[float] = deque(maxlen=30)
+        self._last_frame_ts: float | None = None
+        self._fps = 0.0
         self._selected: tuple[float, float, float] | None = None
         self._gl_ready = False
         self._failed: str | None = None
@@ -342,6 +356,62 @@ class VolumeRenderWidget(QOpenGLWidget):
 
     def slice_fraction(self) -> float:
         return self._slice_fraction
+
+    def set_slice_axis(self, axis: str) -> None:
+        axis = "lon" if str(axis).lower().startswith("lon") else "lat"
+        if axis != self._slice_axis:
+            self._slice_axis = axis
+            self._tex_slice_key = None
+            self.update()
+            self.sliceFractionChanged.emit(self._slice_fraction)
+
+    def slice_axis(self) -> str:
+        return self._slice_axis
+
+    def set_threshold_dbz(self, value: float) -> None:
+        try:
+            val = float(value)
+        except (TypeError, ValueError):
+            val = -999.0
+        if abs(val - self._threshold_dbz) > 1e-6:
+            self._threshold_dbz = val
+            self._tex_volume_key = None
+            self._tex_slice_key = None
+            self.update()
+
+    def threshold_dbz(self) -> float:
+        return self._threshold_dbz
+
+    def set_elevation_km(self, km: float | None) -> None:
+        try:
+            val = None if km is None else float(km)
+        except (TypeError, ValueError):
+            val = None
+        if self._volume is not None and val is not None:
+            val = max(self._volume.z_min_km, min(self._volume.z_max_km, val))
+        self._elevation_km = val
+        self.update()
+
+    def elevation_km(self) -> float | None:
+        return self._elevation_km
+
+    def set_mode_label(self, label: str) -> None:
+        self._mode_label = str(label or "")
+        self.update()
+
+    def telemetry(self) -> dict:
+        info = dict(self.gl_info or {})
+        info.update({
+            "fallback": False,
+            "fps": self._fps,
+            "paint_ms_median": statistics.median(self._paint_samples) if self._paint_samples else self.last_frame_ms,
+            "last_frame_ms": self.last_frame_ms,
+            "frame_count": self.frame_count,
+            "slice_axis": self._slice_axis,
+            "threshold_dbz": self._threshold_dbz,
+            "elevation_km": self._elevation_km,
+        })
+        return info
 
     def set_cinematic(self, enabled: bool) -> None:
         enabled = bool(enabled)
@@ -444,6 +514,8 @@ class VolumeRenderWidget(QOpenGLWidget):
 
     def slice_world_z(self) -> float:
         bmin, bmax = self._box()
+        if self._slice_axis == "lon":
+            return bmin[0] + clamp_slice_fraction(self._slice_fraction) * (bmax[0] - bmin[0])
         return bmin[2] + clamp_slice_fraction(self._slice_fraction) * (bmax[2] - bmin[2])
 
     def pick_data_point(self, x: float, y: float) -> tuple[float, float, float] | None:
@@ -452,14 +524,29 @@ class VolumeRenderWidget(QOpenGLWidget):
         if vol is None:
             return None
         origin, direction = self._ray(x, y)
+        bmin, bmax = self._box()
+        plane = self.slice_world_z()
+        if self._slice_axis == "lon":
+            if abs(direction[0]) < 1e-6:
+                return None
+            t = (plane - origin[0]) / direction[0]
+            if t <= 0.0:
+                return None
+            p = (plane, origin[1] + direction[1] * t, origin[2] + direction[2] * t)
+            mx = 0.03 * (bmax[0] - bmin[0])
+            my = 0.03 * (bmax[1] - bmin[1])
+            mz = 0.03 * (bmax[2] - bmin[2])
+            if not (bmin[1] - my <= p[1] <= bmax[1] + my and bmin[2] - mz <= p[2] <= bmax[2] + mz):
+                return None
+            yf = max(0.0, min(1.0, (p[1] - bmin[1]) / (bmax[1] - bmin[1])))
+            zf = max(0.0, min(1.0, (p[2] - bmin[2]) / (bmax[2] - bmin[2])))
+            return data_fracs_to_latlonz(vol, self._slice_fraction, yf, zf)
         if abs(direction[2]) < 1e-6:
             return None
-        slice_z = self.slice_world_z()
-        t = (slice_z - origin[2]) / direction[2]
+        t = (plane - origin[2]) / direction[2]
         if t <= 0.0:
             return None
-        p = (origin[0] + direction[0] * t, origin[1] + direction[1] * t, slice_z)
-        bmin, bmax = self._box()
+        p = (origin[0] + direction[0] * t, origin[1] + direction[1] * t, plane)
         mx = 0.03 * (bmax[0] - bmin[0])
         my = 0.03 * (bmax[1] - bmin[1])
         if not (bmin[0] - mx <= p[0] <= bmax[0] + mx and bmin[1] - my <= p[1] <= bmax[1] + my):
@@ -519,7 +606,7 @@ class VolumeRenderWidget(QOpenGLWidget):
             self._uniform_locs = {
                 name: program.uniformLocation(name) for name in (
                     "uVolume", "uSlice", "uCamPos", "uCamRight", "uCamUp", "uCamForward",
-                    "uBoxMin", "uBoxMax", "uTanHalfFov", "uAspect", "uFloorY", "uSliceZ",
+                    "uBoxMin", "uBoxMax", "uTanHalfFov", "uAspect", "uFloorY", "uSliceZ", "uSliceAxis",
                     "uTime", "uCinematic", "uVolumeGain", "uSliceAlpha", "uSteps", "uHasVolume", "uHasSlice",
                 )
             }
@@ -586,18 +673,29 @@ class VolumeRenderWidget(QOpenGLWidget):
         vol = self._volume
         if vol is None:
             return
-        vkey = (vol.frame_id, self._cinematic)
+        vkey = (vol.frame_id, self._cinematic, round(self._threshold_dbz, 3))
         if vkey != self._tex_volume_key or self._rgba_volume is None:
             # Texture memory layout: depth=north (y), height=up (z), width=east (x).
             rgba = dbz_to_rgba_volume(vol.dbz, vol.quality, accessible=False)
+            if self._threshold_dbz > -900.0:
+                below = np.isfinite(vol.dbz) & (vol.dbz < float(self._threshold_dbz))
+                rgba = rgba.copy()
+                rgba[below, 3] = 0
             self._rgba_volume = np.ascontiguousarray(np.transpose(rgba, (1, 0, 2, 3)))
             self._tex_volume_key = vkey
             self._tex_slice_key = None
         self._ensure_volume_texture(self._rgba_volume)
 
-        skey = (vol.frame_id, slice_index(vol, self._slice_fraction), self._cinematic)
+        axis = self._slice_axis
+        skey = (vol.frame_id, axis, round(self._slice_fraction, 6), self._cinematic, round(self._threshold_dbz, 3))
         if skey != self._tex_slice_key or self._rgba_slice is None:
-            self._rgba_slice = slice_rgba(vol, self._slice_fraction, cinematic=self._cinematic)
+            if axis == "lat" and self._threshold_dbz <= -900.0:
+                self._rgba_slice = slice_rgba(vol, self._slice_fraction, cinematic=self._cinematic)
+            else:
+                from .fallback import slice_rgba_axis
+
+                self._rgba_slice = slice_rgba_axis(vol, self._slice_fraction, axis=axis,
+                                                   cinematic=self._cinematic, threshold_dbz=self._threshold_dbz)
             self._tex_slice_key = skey
         self._ensure_slice_texture(self._rgba_slice)
 
@@ -635,6 +733,7 @@ class VolumeRenderWidget(QOpenGLWidget):
             pos, right, up, forward, bmin, bmax = self._camera_basis()
             floor_y = bmin[1] - 0.6
             slice_z = self.slice_world_z()
+            slice_axis_flag = 1.0 if self._slice_axis == "lon" else 0.0
             program = self._program
             program.bind()
             locs = self._uniform_locs
@@ -664,6 +763,7 @@ class VolumeRenderWidget(QOpenGLWidget):
             setu("uAspect", float(self.width() / max(1, self.height())))
             setu("uFloorY", float(floor_y))
             setu("uSliceZ", float(slice_z))
+            setu("uSliceAxis", float(slice_axis_flag))
             setu("uTime", float(time.monotonic() % 1000.0))
             setu("uCinematic", 1.0 if self._cinematic else 0.0)
             setu("uVolumeGain", 0.031 if self._cinematic else 0.022)
@@ -696,6 +796,14 @@ class VolumeRenderWidget(QOpenGLWidget):
         now = time.perf_counter()
         frame_ms = (now - paint_t0) * 1000.0
         self.last_frame_ms = frame_ms
+        self._paint_samples.append(frame_ms)
+        if self._last_frame_ts is not None and now > self._last_frame_ts:
+            self._frame_intervals.append(now - self._last_frame_ts)
+            recent = list(self._frame_intervals)[-12:]
+            if recent:
+                avg = sum(recent) / len(recent)
+                self._fps = (1.0 / avg) if avg > 0 else 0.0
+        self._last_frame_ts = now
         self.frame_count += 1
         if self._first_frame_pending and self._first_frame_started is not None:
             self._first_frame_pending = False
@@ -723,25 +831,51 @@ class VolumeRenderWidget(QOpenGLWidget):
             if pa is not None and pb is not None:
                 p.drawLine(pa, pb)
 
-        # Selected vertical slice outline.
-        sp = [
-            (bmin[0], bmin[1], slice_z), (bmax[0], bmin[1], slice_z),
-            (bmax[0], bmax[1], slice_z), (bmin[0], bmax[1], slice_z),
-        ]
+        # Selected vertical slice outline (lat axis: north const; lon axis: east const).
+        if self._slice_axis == "lon":
+            sp = [
+                (slice_z, bmin[1], bmin[2]), (slice_z, bmin[1], bmax[2]),
+                (slice_z, bmax[1], bmax[2]), (slice_z, bmax[1], bmin[2]),
+            ]
+            base_mid = self._project((slice_z, bmin[1], 0.0))
+            top_mid = self._project((slice_z, bmax[1], 0.0))
+        else:
+            sp = [
+                (bmin[0], bmin[1], slice_z), (bmax[0], bmin[1], slice_z),
+                (bmax[0], bmax[1], slice_z), (bmin[0], bmax[1], slice_z),
+            ]
+            base_mid = self._project((0.0, bmin[1], slice_z))
+            top_mid = self._project((0.0, bmax[1], slice_z))
         pp = [self._project(q) for q in sp]
         if all(q is not None for q in pp):
             p.setPen(QPen(QColor(AMBER), 1.8))
             for i in range(4):
                 p.drawLine(pp[i], pp[(i + 1) % 4])
-            base_mid = self._project((0.0, bmin[1], slice_z))
-            top_mid = self._project((0.0, bmax[1], slice_z))
             if base_mid is not None and top_mid is not None:
-                # Handles on the base line signal that the slice can be dragged vertically.
+                # Handles on the base line signal that the slice can be dragged.
                 p.setBrush(QColor(AMBER))
                 p.setPen(Qt.NoPen)
                 handle2 = QPointF((base_mid.x() + top_mid.x()) / 2.0, (base_mid.y() + top_mid.y()) / 2.0)
                 for pt in (base_mid, handle2):
                     p.drawEllipse(pt, 3.2, 3.2)
+
+        # Horizontal elevation lock plane (amber dashed outline).
+        if self._elevation_km is not None and self._volume is not None:
+            v = self._volume
+            yf = (self._elevation_km - v.z_min_km) / max(1e-6, v.z_max_km - v.z_min_km)
+            ey = bmin[1] + max(0.0, min(1.0, yf)) * (bmax[1] - bmin[1])
+            ep = [
+                (bmin[0], ey, bmin[2]), (bmax[0], ey, bmin[2]),
+                (bmax[0], ey, bmax[2]), (bmin[0], ey, bmax[2]),
+            ]
+            epp = [self._project(q) for q in ep]
+            if all(q is not None for q in epp):
+                pen = QPen(QColor(AMBER), 1.2, Qt.DashLine)
+                p.setPen(pen)
+                for i in range(4):
+                    p.drawLine(epp[i], epp[(i + 1) % 4])
+                p.drawText(int(epp[0].x()) + 4, int(epp[0].y()) - 4,
+                           f"ELEVATION LOCK {self._elevation_km:.1f} km MSL")
 
         # Selected data point marker.
         if self._selected is not None and self._volume is not None:
@@ -781,11 +915,23 @@ class VolumeRenderWidget(QOpenGLWidget):
         small = QFont(); small.setPointSize(8); small.setBold(True); p.setFont(small)
         p.setPen(QColor(AMBER))
         view = "CINEMATIC VIEW" if self._cinematic else "DATA VIEW"
-        p.drawText(16, 24, f"HISTORICAL REPLAY  ·  {view}")
+        vol = self._volume
+        mode = self._mode_label or ("LIVE NEXRAD" if (vol is not None and getattr(vol.scan, "is_live", False)) else "HISTORICAL REPLAY")
+        p.drawText(16, 24, f"{mode}  ·  {view}")
         p.setPen(QColor(MUTED))
         f2 = QFont(); f2.setPointSize(8); p.setFont(f2)
-        lat0 = slice_latitude(self._volume, self._slice_fraction) if self._volume is not None else 0.0
-        p.drawText(16, 40, f"KTLX reflectivity · dBZ · slice {lat0:.3f}°N · height MSL")
+        station = vol.scan.station if vol is not None else "KTLX"
+        if vol is not None:
+            if self._slice_axis == "lon":
+                lon0 = vol.lon_min + clamp_slice_fraction(self._slice_fraction) * (vol.lon_max - vol.lon_min)
+                slice_txt = f"slice {abs(lon0):.3f}°W (N–S cut)"
+            else:
+                lat0 = slice_latitude(vol, self._slice_fraction)
+                slice_txt = f"slice {lat0:.3f}°N"
+        else:
+            slice_txt = "no slice"
+        thr = f" · ≥ {self._threshold_dbz:g} dBZ" if self._threshold_dbz > -900.0 else ""
+        p.drawText(16, 40, f"{station} reflectivity · dBZ · {slice_txt} · height MSL{thr}")
         if self._cinematic:
             p.setPen(QColor(AMBER))
             p.drawText(16, 58, "ILLUSTRATIVE CLOUDS — NOT MEASURED")

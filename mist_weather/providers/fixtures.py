@@ -1,7 +1,9 @@
 """Explicit sample data for the fictional Cedar Valley place.
 
-All records here are fixtures. They are returned only when the caller selects
-SAMPLE_PLACE, and every status and provenance object says ``sample``.
+REPLAY / DEMO ONLY. Every record here is a fixture. The live application must
+never call this module for a real place or in AppMode.LIVE; fixtures are used
+only for SAMPLE_PLACE or an explicit AppMode.REPLAY session. Every status and
+provenance object says ``sample``/``replay`` so sample data cannot look live.
 """
 from __future__ import annotations
 
@@ -20,6 +22,7 @@ from ..contracts import (
 from ..util import format_local, get_zone, iso_utc, to_utc, utcnow
 from .places import SAMPLE_PLACE
 
+REPLAY_ONLY = True
 SAMPLE_SOURCE = "MIST sample fixture"
 SAMPLE_ATTRIBUTION = "Fictional fixture data for layout and demo use. Not real weather and not an official alert source."
 
@@ -142,8 +145,14 @@ def sample_daily(now: datetime | None = None) -> list[DailyPeriod]:
     return out
 
 
-def sample_weather_bundle(now: datetime | None = None):
-    """Return a complete sample WeatherBundle-like object (snapshot + alerts)."""
+def sample_weather_bundle(now: datetime | None = None, *, mode: str = "replay"):
+    """Return a complete sample WeatherBundle-like object (snapshot + alerts).
+
+    ``mode`` must be replay/sample; passing "live" is rejected so fixture data
+    can never be labelled or requested as live weather.
+    """
+    if str(mode).lower() == "live":
+        raise ValueError("sample_weather_bundle is replay/demo only and cannot be used as live data")
     from .nws import WeatherBundle  # local import avoids a module cycle
 
     stamp = to_utc(now or utcnow())

@@ -54,7 +54,8 @@ from ..util import (
     utcnow,
 )
 from .cache import CacheEntry, MistCache
-from .fixtures import sample_weather_bundle
+from .fixtures import sample_alert_feed, sample_weather_bundle
+from .open_meteo import OpenMeteoProvider, merge_supplemental
 
 NWS_API = "https://api.weather.gov"
 DEFAULT_USER_AGENT = "(mist-weather, local development; contact: local user)"
@@ -70,6 +71,7 @@ TTL = {
     "alerts": 2 * 60,
 }
 MAX_CACHE_PER_KIND = 96
+MAX_RETRY_AFTER_SECONDS = 2.0
 
 
 class FeedError(Exception):
@@ -404,7 +406,14 @@ class NWSProvider:
                 status = int(getattr(response, "status_code", 200))
                 if status in (429, 500, 502, 503, 504) and attempt < attempts - 1:
                     last_error = f"HTTP {status} from {url}"
-                    self.sleep_fn(self.retry_delay)
+                    delay = self.retry_delay
+                    if status == 429:
+                        try:
+                            retry_after = float((getattr(response, "headers", {}) or {}).get("Retry-After", ""))
+                            delay = max(delay, min(retry_after, MAX_RETRY_AFTER_SECONDS))
+                        except (TypeError, ValueError):
+                            pass
+                    self.sleep_fn(delay)
                     continue
                 if status >= 400:
                     raise FeedError(f"HTTP {status} from {url}")
@@ -478,31 +487,21 @@ class NWSProvider:
         key = f"nws:points:{place.lat:.4f},{place.lon:.4f}"
         return self._cached_json(url, key, "points", TTL["points"], now, offline, validate=_validate_points)
 
-    def _station_candidates(
-        self, points: dict[str, Any], place: Place, now: datetime, offline: bool
+    def _parse_station_payload(
+        self, payload: Any, place: Place
     ) -> list[tuple[float, str, str, float | None, float | None]]:
-        base = str(points.get("forecastGridData") or "")
-        if not base:
-            hourly = str(points.get("forecastHourly") or "")
-            if "/forecast/hourly" in hourly:
-                base = hourly.split("/forecast/hourly", 1)[0]
-        if not base:
-            return []
-        url = base.rstrip("/") + "/stations"
-        try:
-            fetched = self._cached_json(url, f"nws:stations:{base}", "stations", TTL["stations"], now, offline)
-        except FeedError:
-            return []
-        payload = fetched.payload if isinstance(fetched.payload, dict) else {}
+        payload = payload if isinstance(payload, dict) else {}
         features = payload.get("features") if isinstance(payload.get("features"), list) else []
         candidates: list[tuple[float, str, str, float | None, float | None]] = []
+        seen: set[str] = set()
         for feat in features:
             if not isinstance(feat, dict):
                 continue
             props = feat.get("properties") or {}
             sid = str(props.get("stationIdentifier") or "").strip()
-            if not sid:
+            if not sid or sid in seen:
                 continue
+            seen.add(sid)
             name = str(props.get("name") or sid)
             geom = feat.get("geometry") or {}
             coords = geom.get("coordinates") if isinstance(geom, dict) else None
@@ -515,7 +514,39 @@ class NWSProvider:
             dist = haversine_km(place.lat, place.lon, lat, lon) if lat is not None and lon is not None else 99999.0
             candidates.append((dist, sid, name, lat, lon))
         candidates.sort(key=lambda row: (row[0], row[1]))
-        return candidates[:4]
+        return candidates
+
+    def _station_candidates(
+        self, points: dict[str, Any], place: Place, now: datetime, offline: bool
+    ) -> list[tuple[float, str, str, float | None, float | None]]:
+        urls: list[str] = []
+        base = str(points.get("forecastGridData") or "")
+        if not base:
+            hourly = str(points.get("forecastHourly") or "")
+            if "/forecast/hourly" in hourly:
+                base = hourly.split("/forecast/hourly", 1)[0]
+        if base:
+            urls.append(base.rstrip("/") + "/stations")
+        obs_stations = str(points.get("observationStations") or "")
+        if obs_stations and obs_stations not in urls:
+            urls.append(obs_stations)
+        candidates: list[tuple[float, str, str, float | None, float | None]] = []
+        for url in urls:
+            try:
+                fetched = self._cached_json(url, f"nws:stations:{url}", "stations", TTL["stations"], now, offline)
+            except FeedError:
+                continue
+            candidates.extend(self._parse_station_payload(fetched.payload, place))
+            if candidates:
+                break
+        # Deduplicate by station ID after combining fallback endpoints.
+        dedup: dict[str, tuple[float, str, str, float | None, float | None]] = {}
+        for row in candidates:
+            sid = row[1]
+            if sid not in dedup or row[0] < dedup[sid][0]:
+                dedup[sid] = row
+        ordered = sorted(dedup.values(), key=lambda row: (row[0], row[1]))
+        return ordered[:4]
 
     def _fetch_observation(
         self, place: Place, points: dict[str, Any], now: datetime, offline: bool
@@ -621,6 +652,41 @@ class NWSProvider:
             return unavailable_alert_feed(str(exc), fetched_at=now, url=url, coverage=coverage)
 
     # ---- public API ----------------------------------------------------
+    def fetch_alerts(self, place: Place, offline: bool | None = None) -> AlertFeed:
+        """Fetch only official alerts. Sample places never claim a live check."""
+        now = to_utc(self.now_fn())
+        if place.sample:
+            return sample_alert_feed(now)
+        off = self.offline if offline is None else bool(offline)
+        return self._fetch_alerts(place, now, off)
+
+    def _open_meteo(self, off: bool) -> OpenMeteoProvider:
+        return OpenMeteoProvider(
+            self.cache, session=self.session, offline=off, timeout=self.timeout,
+            user_agent=self.user_agent, now_fn=self.now_fn,
+        )
+
+    def _enrich_with_open_meteo(self, snapshot: WeatherSnapshot, place: Place, off: bool) -> None:
+        if place.sample:
+            return
+        try:
+            supplemental = self._open_meteo(off).fetch_supplemental(place, offline=off)
+            merge_supplemental(snapshot, supplemental, add_provenance=True)
+        except Exception:
+            # Enrichment is optional and must never break a working NWS snapshot.
+            pass
+
+    def _open_meteo_fallback(self, place: Place, off: bool):
+        """Return an Open-Meteo WeatherBundle if it has usable data, else None."""
+        try:
+            bundle = self._open_meteo(off).fetch_weather(place, offline=off)
+        except Exception:
+            return None
+        snap = bundle.snapshot
+        if snap.forecast_status.is_available or snap.current is not None or snap.hourly or snap.daily:
+            return bundle
+        return None
+
     def fetch_weather(self, place: Place, offline: bool | None = None) -> WeatherBundle:
         """Fetch a complete bundle for ``place``. Never raises for feed failures."""
         now = to_utc(self.now_fn())
@@ -635,6 +701,19 @@ class NWSProvider:
         try:
             pts = self._resolve_points(place, now, off)
         except FeedError as exc:
+            fallback = self._open_meteo_fallback(place, off)
+            if fallback is not None:
+                fb_snap = fallback.snapshot
+                fb_snap.forecast_status.detail = (
+                    f"NWS grid unavailable: could not resolve the NWS grid ({exc}). "
+                    f"Open-Meteo fallback: {fb_snap.forecast_status.detail}"
+                ).strip()
+                if not fb_snap.observation_status.is_available:
+                    fb_snap.observation_status.detail = (
+                        f"NWS grid unavailable ({exc}); " + fb_snap.observation_status.detail
+                    )
+                # Official NWS alerts are still the alert source for US points.
+                return WeatherBundle(snapshot=fb_snap, alerts=alerts, requested_place_id=place.id)
             status = FeedStatus(
                 state="unavailable", fetched_at=now,
                 detail=f"Forecast unavailable: could not resolve the NWS grid ({exc}).",
@@ -666,6 +745,19 @@ class NWSProvider:
         hourly, hourly_got, hourly_err, daily, daily_got, daily_err = self._fetch_forecasts(
             place, points, now, off
         )
+
+        # If NWS has neither hourly nor daily data, try the keyless Open-Meteo fallback.
+        if not hourly and not daily:
+            fallback = self._open_meteo_fallback(place, off)
+            if fallback is not None:
+                fb_snap = fallback.snapshot
+                fb_snap.forecast_status.detail = (
+                    f"NWS forecast unavailable (hourly: {hourly_err}; daily: {daily_err}). "
+                    f"Open-Meteo fallback: {fb_snap.forecast_status.detail}"
+                ).strip()
+                if fb_snap.timezone == "UTC" and place.timezone:
+                    fb_snap.timezone = place.timezone
+                return WeatherBundle(snapshot=fb_snap, alerts=alerts, requested_place_id=place.id)
 
         # --- observation ---
         observation: Observation | None = None
@@ -822,6 +914,7 @@ class NWSProvider:
             provenance=provenance,
             fetched_at=now,
         )
+        self._enrich_with_open_meteo(snapshot, place, off)
         return WeatherBundle(snapshot=snapshot, alerts=alerts, requested_place_id=place.id)
 
 
@@ -835,6 +928,7 @@ __all__ = [
     "NWSProvider",
     "TTL",
     "WeatherBundle",
+    "MAX_RETRY_AFTER_SECONDS",
     "parse_daily",
     "parse_hourly",
     "parse_observation",

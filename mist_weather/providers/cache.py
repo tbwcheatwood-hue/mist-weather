@@ -6,8 +6,10 @@ outside SQLite. The database path is ``$MIST_HOME/mist.db`` and defaults to
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import shutil
 import sqlite3
 import threading
 from dataclasses import dataclass
@@ -16,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from ..contracts import Place
-from ..util import parse_time, utcnow
+from ..util import parse_time, to_utc, utcnow
 
 
 def default_data_dir() -> Path:
@@ -24,6 +26,13 @@ def default_data_dir() -> Path:
     if override:
         return Path(override).expanduser()
     return Path.home() / ".local" / "share" / "mist-weather"
+
+
+def default_cache_dir() -> Path:
+    override = os.environ.get("MIST_CACHE_DIR")
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".cache" / "mist-weather"
 
 
 @dataclass
@@ -36,6 +45,33 @@ class CacheEntry:
     stored_bytes: int = 0
 
 
+@dataclass
+class CacheResult:
+    """Result of a persistent HTTP/disk cache get with explicit staleness."""
+
+    key: str
+    url: str
+    body: bytes | None
+    fetched_at: datetime | None
+    stale: bool = False
+    from_cache: bool = False
+    status: int = 0
+    error: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.body is not None
+
+    @property
+    def text(self) -> str:
+        if self.body is None:
+            return ""
+        return self.body.decode("utf-8", errors="replace")
+
+    def json(self) -> Any:
+        return json.loads(self.text)
+
+
 class MistCache:
     """Thread-safe SQLite store. A connection is opened per operation."""
 
@@ -44,12 +80,22 @@ class MistCache:
             base = Path(home).expanduser() if home is not None else default_data_dir()
             base.mkdir(parents=True, exist_ok=True)
             path = base / "mist.db"
+            if home is not None and not os.environ.get("MIST_CACHE_DIR"):
+                cache_root = base / "cache"
+            else:
+                cache_root = default_cache_dir()
         else:
             path = Path(path).expanduser()
             path.parent.mkdir(parents=True, exist_ok=True)
+            cache_root = path.parent / "cache"
         self.path = Path(path)
+        self._cache_root = Path(cache_root)
         self._lock = threading.RLock()
         self._init_schema()
+        self._cache_root.mkdir(parents=True, exist_ok=True)
+
+    def cache_dir(self) -> Path:
+        return self._cache_root
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, timeout=15.0)
@@ -85,6 +131,16 @@ class MistCache:
                     lon REAL NOT NULL,
                     timezone TEXT,
                     created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS http_cache (
+                    key TEXT PRIMARY KEY,
+                    url TEXT NOT NULL DEFAULT '',
+                    fetched_at TEXT NOT NULL,
+                    etag TEXT NOT NULL DEFAULT '',
+                    last_modified TEXT NOT NULL DEFAULT '',
+                    status INTEGER NOT NULL DEFAULT 200,
+                    content_type TEXT NOT NULL DEFAULT '',
+                    body_file TEXT NOT NULL DEFAULT ''
                 );
                 """
             )
@@ -138,6 +194,147 @@ class MistCache:
     def clear_cache(self) -> None:
         with self._lock, self._connect() as conn:
             conn.execute("DELETE FROM cache")
+            conn.execute("DELETE FROM http_cache")
+        http_dir = self._cache_root / "http"
+        if http_dir.is_dir():
+            shutil.rmtree(http_dir, ignore_errors=True)
+
+    # ---- persistent HTTP/disk cache ------------------------------------
+    def _http_body_path(self, key: str) -> Path:
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+        return self._cache_root / "http" / f"{digest}.bin"
+
+    def _http_row(self, key: str) -> sqlite3.Row | None:
+        with self._lock, self._connect() as conn:
+            return conn.execute("SELECT * FROM http_cache WHERE key = ?", (key,)).fetchone()
+
+    def cached_get(
+        self,
+        key: str,
+        url: str,
+        *,
+        ttl: float = 900.0,
+        session: Any = None,
+        offline: bool = False,
+        headers: dict[str, str] | None = None,
+        allow_stale: bool = True,
+        now: datetime | None = None,
+        timeout: float = 10.0,
+        params: dict[str, Any] | None = None,
+    ) -> CacheResult:
+        """Conditional HTTP GET with disk body cache, TTL metadata and stale fallback.
+
+        Online requests validate with ETag / If-Modified-Since. A 304 refreshes
+        the stored fetch time. Offline mode and failed refreshes return the
+        cached body with ``stale=True`` and the original fetch timestamp.
+        """
+        stamp = to_utc(now or utcnow())
+        row = self._http_row(key)
+        body: bytes | None = None
+        if row is not None:
+            body_path = Path(row["body_file"]) if row["body_file"] else self._http_body_path(key)
+            if not body_path.is_absolute():
+                body_path = self._cache_root / body_path
+            try:
+                if body_path.exists():
+                    body = body_path.read_bytes()
+            except OSError:
+                body = None
+        fetched_at = parse_time(row["fetched_at"]) if row is not None else None
+
+        def _cached_result(*, stale: bool, from_cache: bool, status: int, error: str = "") -> CacheResult:
+            return CacheResult(
+                key=key, url=url, body=body, fetched_at=fetched_at, stale=stale,
+                from_cache=from_cache, status=status, error=error,
+            )
+
+        if offline:
+            if body is not None:
+                return _cached_result(stale=True, from_cache=True, status=int(row["status"]) if row is not None else 200,
+                                      error="Offline mode")
+            return CacheResult(key=key, url=url, body=None, fetched_at=fetched_at, stale=True,
+                               from_cache=False, status=0,
+                               error="Offline mode and no cached copy is available")
+
+        sess = session
+        if sess is None:
+            import requests
+            sess = requests.Session()
+        req_headers: dict[str, str] = {"Accept": "*/*"}
+        if headers:
+            req_headers.update({str(k): str(v) for k, v in headers.items()})
+        if row is not None and body is not None:
+            if row["etag"]:
+                req_headers.setdefault("If-None-Match", row["etag"])
+            if row["last_modified"]:
+                req_headers.setdefault("If-Modified-Since", row["last_modified"])
+
+        error = ""
+        try:
+            response = sess.get(url, headers=req_headers, timeout=timeout, params=params)
+            status = int(getattr(response, "status_code", 200))
+            if status == 304 and body is not None and row is not None:
+                with self._lock, self._connect() as conn:
+                    conn.execute("UPDATE http_cache SET fetched_at = ? WHERE key = ?", (stamp.isoformat(), key))
+                fetched_at = stamp
+                return _cached_result(stale=False, from_cache=True, status=304)
+            if 200 <= status < 300:
+                raw = getattr(response, "content", None)
+                if raw is None:
+                    text = getattr(response, "text", None)
+                    raw = text.encode("utf-8") if isinstance(text, str) else json.dumps(
+                        response.json(), ensure_ascii=False
+                    ).encode("utf-8")
+                if not isinstance(raw, (bytes, bytearray)):
+                    raw = str(raw).encode("utf-8")
+                content_bytes = bytes(raw)
+                resp_headers = getattr(response, "headers", None) or {}
+                try:
+                    etag = str(resp_headers.get("ETag") or resp_headers.get("etag") or "")
+                    last_mod = str(resp_headers.get("Last-Modified") or resp_headers.get("last-modified") or "")
+                    content_type = str(resp_headers.get("Content-Type") or resp_headers.get("content-type") or "")
+                except Exception:
+                    etag = last_mod = content_type = ""
+                target = self._http_body_path(key)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                tmp = target.with_name(target.name + ".tmp")
+                tmp.write_bytes(content_bytes)
+                os.replace(tmp, target)
+                with self._lock, self._connect() as conn:
+                    conn.execute(
+                        "INSERT INTO http_cache(key, url, fetched_at, etag, last_modified, status, content_type, body_file) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET url=excluded.url, fetched_at=excluded.fetched_at, "
+                        "etag=excluded.etag, last_modified=excluded.last_modified, status=excluded.status, "
+                        "content_type=excluded.content_type, body_file=excluded.body_file",
+                        (key, url, stamp.isoformat(), etag, last_mod, status, content_type, str(target)),
+                    )
+                body = content_bytes
+                fetched_at = stamp
+                return _cached_result(stale=False, from_cache=False, status=status)
+            error = f"HTTP {status} from {url}"
+        except Exception as exc:  # noqa: BLE001 - network and fake-session errors
+            error = f"{type(exc).__name__}: {exc}"
+
+        if body is not None and allow_stale:
+            return _cached_result(stale=True, from_cache=True, status=int(row["status"]) if row is not None else 200,
+                                  error=error)
+        return CacheResult(key=key, url=url, body=None, fetched_at=fetched_at, stale=True,
+                           from_cache=False, status=0, error=error)
+
+    def http_cache_stats(self) -> dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT COUNT(*) AS n FROM http_cache").fetchone()
+        total_bytes = 0
+        http_dir = self._cache_root / "http"
+        if http_dir.is_dir():
+            for path in http_dir.glob("*.bin"):
+                try:
+                    total_bytes += path.stat().st_size
+                except OSError:
+                    pass
+        return {"entries": int(row["n"] if row is not None else 0), "bytes": total_bytes,
+                "cache_dir": str(self._cache_root)}
 
     def cache_stats(self) -> dict[str, Any]:
         with self._lock, self._connect() as conn:

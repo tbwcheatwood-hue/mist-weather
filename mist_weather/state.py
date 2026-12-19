@@ -2,23 +2,49 @@
 from __future__ import annotations
 
 import os
+import threading
 from datetime import datetime
 from pathlib import Path
+from typing import Any, Callable
 
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Signal
 
+from . import config as config_mod
 from .ai.base import DeskAnswer, DeskRequest
 from .ai.desk import WeatherDesk
 from .ai.lmstudio import LMStudioAdapter
 from .ai.ollama import OllamaAdapter
-from .contracts import AlertFeed, DerivedVolume, Place, TimelineCursor, WeatherSnapshot
+from .contracts import (
+    AIEndpointConfig,
+    AlertFeed,
+    AppConfig,
+    AppMode,
+    DerivedVolume,
+    OfficialAlert,
+    Place,
+    RadarSite,
+    SavedLocation,
+    SupplementalMetrics,
+    TimelineCursor,
+    WeatherSnapshot,
+    default_ai_base_url,
+    normalize_ai_provider,
+)
 from .providers.cache import MistCache
 from .providers.nws import NWSProvider, WeatherBundle
-from .providers.places import ALL_PLACES, list_places
+from .providers.places import (
+    ALL_PLACES,
+    SAMPLE_PLACE,
+    GeocodeError,
+    list_places,
+    nearest_radar_sites,
+    search_places as _geocode_search_places,
+)
 from .radar.pack import StormPack
-from .util import iso_utc, utcnow
+from .util import format_age, utcnow
 
 WORKSPACES = ("today", "radar", "storm")
+_UNCONFIGURED_PLACE = Place("unconfigured", "No location selected", "", 0.0, 0.0, "UTC")
 
 
 class _WorkerSignals(QObject):
@@ -45,6 +71,7 @@ class AppState(QObject):
     """UI-independent state for the main window and all four workspaces."""
 
     snapshotChanged = Signal()
+    supplementalChanged = Signal()
     alertsChanged = Signal()
     cursorChanged = Signal()
     selectionChanged = Signal()
@@ -62,36 +89,96 @@ class AppState(QObject):
     periodFocusChanged = Signal(str)
     statusMessage = Signal(str)
     settingsChanged = Signal()
+    # ---- frozen live-upgrade signals ----
+    locationsChanged = Signal()
+    configChanged = Signal()
+    appModeChanged = Signal(object)
+    liveRadarChanged = Signal()
+    liveVolumeChanged = Signal()
+    pollingStatus = Signal(str)
+    alertNotification = Signal(object, str)
 
     PLAY_INTERVAL_MS = 750
 
     def __init__(self, *, home: str | Path | None = None, offline: bool | None = None,
-                 place_id: str | None = None, parent=None):
+                 place_id: str | None = None, parent=None, config_path: str | Path | None = None,
+                 mode: AppMode | str | None = None, replay: bool = False):
         super().__init__(parent)
+        self._home = Path(home).expanduser() if home is not None else None
         self.cache = MistCache(home=home)
+        self._config_lock = threading.RLock()
+        if config_path is not None:
+            self.config_path: Path | None = Path(config_path).expanduser()
+        elif self._home is not None:
+            # Tests and isolated runs keep config next to their temp home.
+            self.config_path = self._home / "config.json"
+        else:
+            self.config_path = None
+        self.config: AppConfig = config_mod.load_config(self.config_path)
+        self.saved_locations: list[SavedLocation] = list(self.config.saved_locations)
         self.places: list[Place] = list_places(self.cache)
+        self._merge_saved_into_places()
+
         if offline is None:
             env_off = os.environ.get("MIST_OFFLINE", "").strip().lower() in {"1", "true", "yes", "on"}
-            saved = self.cache.get_setting("offline", False)
+            saved = bool(self.config.offline) or bool(self.cache.get_setting("offline", False))
             offline = bool(env_off or saved)
         self.offline = bool(offline)
+        self.config.offline = self.offline
         self.provider = NWSProvider(self.cache, offline=self.offline)
         self.pack = StormPack(max_cached=6)
         self.cursor: TimelineCursor = self.pack.make_cursor()
-        self.place: Place = self._initial_place(place_id)
+        self.place, self.location_configured = self._initial_place(place_id)
+        saved_mode = self.cache.get_setting("app_mode", AppMode.LIVE.value)
+        env_mode = os.environ.get("MIST_MODE", "").strip()
+        env_replay = os.environ.get("MIST_REPLAY", "").strip().lower() in {"1", "true", "yes", "on"}
+        if replay or env_replay:
+            chosen_mode = AppMode.REPLAY
+        elif mode is not None:
+            chosen_mode = AppMode.from_value(mode)
+        elif env_mode:
+            chosen_mode = AppMode.from_value(env_mode)
+        elif self.place.sample:
+            # Explicit sample place selections are replay/sample sessions.
+            chosen_mode = AppMode.REPLAY
+        elif self.config.saved_locations and not self.config.offline:
+            chosen_mode = AppMode.LIVE
+        else:
+            chosen_mode = AppMode.from_value(saved_mode)
+        self.app_mode: AppMode = chosen_mode
+        self.radar_sites: list[RadarSite] = []
+        if self.location_configured:
+            self.radar_sites = nearest_radar_sites(self.place.lat, self.place.lon, limit=3)
+
         self.snapshot: WeatherSnapshot | None = None
+        self.supplemental: SupplementalMetrics | None = None
         self.alerts: AlertFeed | None = None
         self.weather_loading = False
         self.weather_error = ""
         self._weather_token = 0
+        self._alerts_token = 0
+        self._radar_token = 0
         self._ai_token = 0
         self._workers: set[_Worker] = set()
         self._desk: WeatherDesk | None = None
+        self._seen_alerts: dict[str, list[OfficialAlert]] = {}
 
-        self.ai_enabled = bool(self.cache.get_setting("ai_enabled", False))
-        self.ai_provider = str(self.cache.get_setting("ai_provider", "ollama") or "ollama")
-        self.ai_model = str(self.cache.get_setting("ai_model", "") or "")
-        self.ai_timeout = 30.0
+        # Live radar / volume placeholders; radar modules populate via refresh_radar().
+        self.live_radar_frames: list[Any] = []
+        self.live_radar_status = "Not fetched"
+        self.live_volume: Any | None = None
+        self.live_volume_status = "Not fetched"
+
+        self.ai_enabled = bool(self.config.ai_enabled or self.cache.get_setting("ai_enabled", False))
+        self.ai_provider = normalize_ai_provider(self.config.ai_provider or self.cache.get_setting("ai_provider", "ollama"))
+        self.ai_base_url = str(self.config.ai_base_url or self.cache.get_setting("ai_base_url", "") or "")
+        self.ai_model = str(self.config.ai_model or self.cache.get_setting("ai_model", "") or "")
+        self.ai_timeout = float(self.config.ai_timeout or 30.0)
+        self.config.ai_enabled = self.ai_enabled
+        self.config.ai_provider = self.ai_provider
+        self.config.ai_base_url = self.ai_base_url
+        self.config.ai_model = self.ai_model
+        self.config.ai_timeout = self.ai_timeout
         self.last_answer: DeskAnswer | None = None
         self.highlight_period_keys: set[str] = set()
         self.selected_period_key: str = ""
@@ -112,15 +199,41 @@ class AppState(QObject):
         self._play_timer = QTimer(self)
         self._play_timer.setInterval(self.PLAY_INTERVAL_MS)
         self._play_timer.timeout.connect(self._advance_playback)
+        self._persist_config(emit=False)
         self._warm_pack()
 
     # ---- setup helpers ------------------------------------------------
-    def _initial_place(self, place_id: str | None) -> Place:
-        wanted = place_id or os.environ.get("MIST_PLACE") or self.cache.get_setting("last_place_id", "denver-co")
-        for p in self.places:
-            if p.id == wanted:
-                return p
-        return self.places[0]
+    def _merge_saved_into_places(self) -> None:
+        seen = {p.id for p in self.places}
+        for loc in self.saved_locations:
+            if loc.id not in seen:
+                self.places.append(loc.to_place())
+                seen.add(loc.id)
+
+    def _place_from_saved(self, loc: SavedLocation) -> Place:
+        return loc.to_place()
+
+    def _initial_place(self, place_id: str | None) -> tuple[Place, bool]:
+        explicit = place_id or os.environ.get("MIST_PLACE")
+        if explicit:
+            for p in self.places:
+                if p.id == explicit:
+                    return p, True
+            for loc in self.saved_locations:
+                if loc.id == explicit:
+                    return self._place_from_saved(loc), True
+            # Unknown explicit ID falls back to the first built-in place.
+            if self.places:
+                return self.places[0], True
+            return _UNCONFIGURED_PLACE, False
+        if not self.saved_locations:
+            return _UNCONFIGURED_PLACE, False
+        by_id = {loc.id: loc for loc in self.saved_locations}
+        wanted = self.config.active_location_id or self.config.home_location_id or self.config.last_place_id
+        if wanted in by_id:
+            return self._place_from_saved(by_id[wanted]), True
+        home = next((loc for loc in self.saved_locations if loc.is_home), None)
+        return self._place_from_saved(home or self.saved_locations[0]), True
 
     def _run(self, fn, on_done, on_error=None) -> None:
         worker = _Worker(fn)
@@ -149,24 +262,85 @@ class AppState(QObject):
             return True
         self._run(work, lambda _res: None, lambda _msg: None)
 
+    # ---- config persistence -------------------------------------------
+    def _persist_config(self, *, emit: bool = True) -> None:
+        self.config.saved_locations = list(self.saved_locations)
+        with self._config_lock:
+            try:
+                config_mod.save_config(self.config, self.config_path)
+            except OSError as exc:
+                if emit:
+                    self.statusMessage.emit(f"Could not save settings: {exc}")
+                return
+        if emit:
+            self.configChanged.emit()
+
+    def persist_config(self) -> None:
+        """Public helper for UI settings and window geometry saves."""
+        self._persist_config(emit=True)
+
     # ---- weather loading ---------------------------------------------
     def start(self) -> None:
+        if not self.location_configured:
+            self.weatherBusy.emit(False, "")
+            self.statusMessage.emit("No saved location yet. Search for a city or US ZIP code to begin.")
+            self.locationsChanged.emit()
+            return
         self.load_place(self.place)
+
+    def _ensure_saved_location(self, place: Place) -> None:
+        if place.sample or not place.id:
+            return
+        if any(loc.id == place.id for loc in self.saved_locations):
+            self._set_config_active(place.id)
+            return
+        loc = SavedLocation.from_place(place, order=len(self.saved_locations))
+        loc.nearest_radars = nearest_radar_sites(place.lat, place.lon, limit=3)
+        if not loc.timezone and place.timezone:
+            loc.timezone = place.timezone
+        if not self.config.home_location_id and not self.saved_locations:
+            loc.is_home = True
+            self.config.home_location_id = loc.id
+        self.saved_locations.append(loc)
+        self.places.append(place)
+        self._set_config_active(place.id)
+        self._persist_config(emit=True)
+        self.locationsChanged.emit()
+
+    def _set_config_active(self, location_id: str) -> None:
+        self.config.active_location_id = location_id
+        self.config.last_place_id = location_id
+        for loc in self.saved_locations:
+            if loc.id == location_id and loc.is_home is False and self.config.home_location_id == location_id:
+                loc.is_home = True
+        self.cache.set_setting("last_place_id", location_id)
 
     def load_place(self, place: Place) -> None:
         """Load one location. Previous location data is cleared before loading."""
         self._weather_token += 1
         token = self._weather_token
         self.place = place
+        self.location_configured = bool(place.id) and place.id != "unconfigured"
         self.snapshot = None
+        self.supplemental = None
         self.alerts = None
+        self.live_volume = None
+        self.live_volume_status = "Not fetched"
         self.weather_error = ""
         self.weather_loading = True
         self.last_answer = None
         self.highlight_period_keys = set()
         self.selected_period_key = ""
+        self.radar_sites = nearest_radar_sites(place.lat, place.lon, limit=3) if self.location_configured else []
+        if self.location_configured and not place.sample:
+            was_active = self.config.active_location_id
+            self._ensure_saved_location(place)
+            self._set_config_active(place.id)
+            if was_active != place.id:
+                self._persist_config(emit=False)
         self.cache.set_setting("last_place_id", place.id)
         self.snapshotChanged.emit()
+        self.supplementalChanged.emit()
         self.alertsChanged.emit()
         self.weatherBusy.emit(True, f"Loading {place.label}…")
 
@@ -182,11 +356,14 @@ class AppState(QObject):
             return
         self.snapshot = bundle.snapshot
         self.alerts = bundle.alerts
+        self.supplemental = getattr(bundle.snapshot, "supplemental", None)
         self.weather_loading = False
         self.weather_error = ""
         self.weatherBusy.emit(False, "")
         self.snapshotChanged.emit()
+        self.supplementalChanged.emit()
         self.alertsChanged.emit()
+        self._process_alert_lifecycle(place, bundle.alerts)
         if bundle.snapshot.mode == "sample":
             self.statusMessage.emit("Sample data loaded — not live weather.")
         else:
@@ -196,11 +373,13 @@ class AppState(QObject):
         if token != self._weather_token or place.id != self.place.id:
             return
         self.snapshot = None
+        self.supplemental = None
         self.alerts = None
         self.weather_loading = False
         self.weather_error = message
         self.weatherBusy.emit(False, "")
         self.snapshotChanged.emit()
+        self.supplementalChanged.emit()
         self.alertsChanged.emit()
         self.statusMessage.emit(f"Could not load {place.label}: {message}")
 
@@ -213,12 +392,304 @@ class AppState(QObject):
             return
         self.offline = offline
         self.provider.offline = offline
+        self.config.offline = offline
         self.cache.set_setting("offline", offline)
+        self._persist_config(emit=True)
         self.offlineChanged.emit(offline)
         self.statusMessage.emit("Offline mode on — cached weather and the offline storm pack only." if offline
                                 else "Online mode on — refreshing weather feeds.")
         # Reload so feed state and age are honest for the new mode.
-        self.load_place(self.place)
+        if self.location_configured:
+            self.load_place(self.place)
+
+    # ---- saved locations CRUD and mode switching ---------------------
+    def search_places(self, query: str, callback: Callable[[list[SavedLocation], str], None]) -> None:
+        """Search live geocoding off the UI thread; callback(results, error)."""
+        def done(results):
+            try:
+                callback(list(results), "")
+            except Exception:
+                pass
+
+        def fail(message):
+            try:
+                callback([], str(message))
+            except Exception:
+                pass
+
+        self._run(
+            lambda: _geocode_search_places(query, cache=self.cache),
+            done, fail,
+        )
+
+    def _normalize_saved_location(self, loc: SavedLocation | Place) -> SavedLocation:
+        if isinstance(loc, SavedLocation):
+            saved = loc
+        else:
+            saved = SavedLocation.from_place(loc, order=len(self.saved_locations))
+        if saved.is_sample:
+            raise ValueError("A sample place cannot be saved as a home location.")
+        if not saved.nearest_radars:
+            saved.nearest_radars = nearest_radar_sites(saved.lat, saved.lon, limit=3)
+        if not saved.timezone:
+            saved.timezone = ""
+        return saved
+
+    def add_saved_location(self, loc: SavedLocation | Place) -> SavedLocation:
+        saved = self._normalize_saved_location(loc)
+        existing = next((i for i, item in enumerate(self.saved_locations) if item.id == saved.id), None)
+        if existing is None:
+            saved.order = len(self.saved_locations)
+            self.saved_locations.append(saved)
+        else:
+            saved.order = self.saved_locations[existing].order
+            self.saved_locations[existing] = saved
+        if not self.config.home_location_id:
+            self.config.home_location_id = saved.id
+            for item in self.saved_locations:
+                item.is_home = item.id == saved.id
+        self._merge_saved_into_places()
+        self._persist_config(emit=True)
+        self.locationsChanged.emit()
+        return saved
+
+    def remove_saved_location(self, location_id: str) -> None:
+        before = len(self.saved_locations)
+        self.saved_locations = [loc for loc in self.saved_locations if loc.id != location_id]
+        if len(self.saved_locations) == before:
+            return
+        for i, loc in enumerate(self.saved_locations):
+            loc.order = i
+        if self.config.home_location_id == location_id:
+            self.config.home_location_id = self.saved_locations[0].id if self.saved_locations else ""
+            for loc in self.saved_locations:
+                loc.is_home = loc.id == self.config.home_location_id
+        if self.config.active_location_id == location_id or self.place.id == location_id:
+            if self.saved_locations:
+                target = self.saved_locations[0]
+                self.config.active_location_id = target.id
+                self.config.last_place_id = target.id
+                self._persist_config(emit=True)
+                self.locationsChanged.emit()
+                self.switch_location(target.id)
+                return
+            # No saved locations left: explicit unconfigured first-run state.
+            self._weather_token += 1
+            self.place = _UNCONFIGURED_PLACE
+            self.location_configured = False
+            self.snapshot = None
+            self.supplemental = None
+            self.alerts = None
+            self.radar_sites = []
+            self.weather_loading = False
+            self.live_volume = None
+            self.weather_error = ""
+            self.config.active_location_id = ""
+            self.config.last_place_id = ""
+            self.cache.set_setting("last_place_id", "")
+            self.snapshotChanged.emit()
+            self.alertsChanged.emit()
+            self.weatherBusy.emit(False, "")
+        self._persist_config(emit=True)
+        self.locationsChanged.emit()
+
+    def switch_location(self, location_id: str) -> None:
+        loc = next((item for item in self.saved_locations if item.id == location_id), None)
+        if loc is None:
+            self.statusMessage.emit("That saved location no longer exists.")
+            return
+        if self.app_mode != AppMode.LIVE:
+            self.app_mode = AppMode.LIVE
+            self.cache.set_setting("app_mode", AppMode.LIVE.value)
+            self.appModeChanged.emit(self.app_mode)
+        self.config.active_location_id = loc.id
+        self.config.last_place_id = loc.id
+        self.load_place(loc.to_place())
+
+    def set_home_location(self, location_id: str) -> None:
+        if not any(loc.id == location_id for loc in self.saved_locations):
+            return
+        self.config.home_location_id = location_id
+        for loc in self.saved_locations:
+            loc.is_home = loc.id == location_id
+        self._persist_config(emit=True)
+        self.locationsChanged.emit()
+
+    def pin_location(self, location_id: str, pinned: bool = True) -> None:
+        for loc in self.saved_locations:
+            if loc.id == location_id:
+                loc.pinned = bool(pinned)
+                break
+        else:
+            return
+        self.saved_locations.sort(key=lambda loc: (not loc.pinned, loc.order))
+        for i, loc in enumerate(self.saved_locations):
+            loc.order = i
+        self._persist_config(emit=True)
+        self.locationsChanged.emit()
+
+    def reorder_locations(self, location_ids: list[str]) -> None:
+        order = {loc_id: i for i, loc_id in enumerate(location_ids)}
+        self.saved_locations.sort(key=lambda loc: (order.get(loc.id, len(order)), loc.order))
+        for i, loc in enumerate(self.saved_locations):
+            loc.order = i
+        self._persist_config(emit=True)
+        self.locationsChanged.emit()
+
+    def set_app_mode(self, mode: AppMode | str) -> None:
+        new_mode = AppMode.from_value(mode)
+        if new_mode == self.app_mode:
+            return
+        self.app_mode = new_mode
+        self.cache.set_setting("app_mode", new_mode.value)
+        self.appModeChanged.emit(new_mode)
+        if new_mode == AppMode.REPLAY:
+            sample = SAMPLE_PLACE
+            self.statusMessage.emit("Replay mode: fictional sample data, not live weather.")
+            self.load_place(sample)
+            return
+        # LIVE: restore an active saved location; never keep the fixture city.
+        by_id = {loc.id: loc for loc in self.saved_locations}
+        target = by_id.get(self.config.active_location_id) or by_id.get(self.config.home_location_id)
+        if target is None and self.saved_locations:
+            target = self.saved_locations[0]
+        if target is None:
+            self._weather_token += 1
+            self.place = _UNCONFIGURED_PLACE
+            self.location_configured = False
+            self.snapshot = None
+            self.alerts = None
+            self.supplemental = None
+            self.weather_loading = False
+            self.radar_sites = []
+            self.snapshotChanged.emit()
+            self.alertsChanged.emit()
+            self.weatherBusy.emit(False, "")
+            self.statusMessage.emit("Live mode — choose a location to load real weather.")
+            return
+        self.statusMessage.emit(f"Live mode: {target.label}.")
+        self.load_place(target.to_place())
+
+    # ---- background refresh + alert lifecycle ------------------------
+    def refresh_alerts(self) -> None:
+        if not self.location_configured:
+            return
+        self._alerts_token += 1
+        token = self._alerts_token
+        place = self.place
+        offline = self.offline
+        self.pollingStatus.emit(f"Refreshing alerts for {place.label}…")
+        self._run(
+            lambda: self.provider.fetch_alerts(place, offline=offline),
+            lambda feed: self._alerts_done(token, place, feed),
+            lambda message: self._alerts_failed(token, place, message),
+        )
+
+    def _alerts_done(self, token: int, place: Place, feed: AlertFeed) -> None:
+        if token != self._alerts_token or place.id != self.place.id:
+            return
+        self.alerts = feed
+        self.alertsChanged.emit()
+        self._process_alert_lifecycle(place, feed)
+        self.pollingStatus.emit(f"Alerts refreshed for {place.label} ({feed.state}).")
+
+    def _alerts_failed(self, token: int, place: Place, message: str) -> None:
+        if token != self._alerts_token or place.id != self.place.id:
+            return
+        self.pollingStatus.emit(f"Alert refresh failed for {place.label}: {message}")
+
+    def _process_alert_lifecycle(self, place: Place, feed: AlertFeed | None) -> None:
+        """Emit alertNotification(alert, kind) only for fresh LIVE alerts."""
+        if feed is None or feed.state != "active":
+            return
+        if place.sample or place.id != self.place.id:
+            return
+        if self.app_mode != AppMode.LIVE or self.offline:
+            return
+        if feed.provenance is not None and feed.provenance.mode == "cached":
+            return
+        current = list(feed.current_alerts())
+        previous = self._seen_alerts.get(place.id, [])
+        changes: list[tuple[OfficialAlert, str]]
+        try:
+            from .analysis.alerts import diff_alert_lifecycles  # type: ignore
+            changes = list(diff_alert_lifecycles(previous, current))
+        except Exception:
+            prev_by_id = {a.id: a for a in previous}
+            cur_ids = {a.id for a in current}
+            changes = [(a, "new") for a in current if a.id not in prev_by_id]
+            changes += [(a, "cancelled") for a in previous if a.id not in cur_ids]
+            for a in current:
+                old = prev_by_id.get(a.id)
+                if old is not None and old.severity != a.severity:
+                    changes.append((a, "upgraded"))
+        self._seen_alerts[place.id] = current
+        for alert, kind in changes:
+            self.alertNotification.emit(alert, str(kind))
+
+    def refresh_radar(self) -> None:
+        """Refresh live 2D radar frames and the nearest station's live volume."""
+        if not self.location_configured:
+            return
+        self._radar_token += 1
+        token = self._radar_token
+        place = self.place
+        site = self.radar_sites[0].station_id if self.radar_sites else ""
+        cache = self.cache
+
+        def work_frames():
+            from .radar import live_tiles  # lazy: added by the radar module
+            return live_tiles.fetch_live_radar_frames(cache=cache)
+
+        def frames_done(frames):
+            if token != self._radar_token:
+                return
+            self.live_radar_frames = list(frames or [])
+            self.live_radar_status = (f"{len(self.live_radar_frames)} frames" if self.live_radar_frames
+                                      else "No live radar frames returned")
+            self.liveRadarChanged.emit()
+            self.pollingStatus.emit(f"Live radar refreshed for {place.label}: {self.live_radar_status}.")
+
+        def frames_failed(message):
+            if token != self._radar_token:
+                return
+            self.live_radar_frames = []
+            self.live_radar_status = f"Live radar unavailable: {message}"
+            self.liveRadarChanged.emit()
+            self.pollingStatus.emit(self.live_radar_status)
+
+        try:
+            from .radar import live_tiles  # noqa: F401
+        except Exception as exc:  # noqa: BLE001
+            frames_failed(str(exc))
+        else:
+            self._run(work_frames, frames_done, frames_failed)
+
+        if site:
+            def work_volume():
+                from .radar import live_nexrad
+                return live_nexrad.fetch_live_volume(site, cache_dir=cache.cache_dir())
+
+            def volume_done(volume):
+                if token != self._radar_token:
+                    return
+                self.live_volume = volume
+                self.live_volume_status = getattr(volume, "detail", "") or getattr(volume, "status", "ok") or "ok"
+                self.liveVolumeChanged.emit()
+
+            def volume_failed(message):
+                if token != self._radar_token:
+                    return
+                self.live_volume = None
+                self.live_volume_status = f"Live volume unavailable ({site}): {message}"
+                self.liveVolumeChanged.emit()
+
+            try:
+                from .radar import live_nexrad  # noqa: F401
+            except Exception as exc:  # noqa: BLE001
+                volume_failed(str(exc))
+            else:
+                self._run(work_volume, volume_done, volume_failed)
 
     # ---- AI desk ------------------------------------------------------
     def ask(self, question: str) -> None:
@@ -232,7 +703,7 @@ class AppState(QObject):
         cursor = TimelineCursor(mode=self.cursor.mode, frames=list(self.cursor.frames), index=self.cursor.index)
         selection = dict(self.selection) if self.selection else None
         pack = self.pack
-        known = [p.label for p in self.places]
+        known = [loc.label for loc in self.saved_locations] or [p.label for p in self.places]
         provider = self.ai_provider if self.ai_enabled else "none"
         model = self.ai_model if self.ai_enabled else ""
         now = utcnow()
@@ -245,6 +716,10 @@ class AppState(QObject):
             selection=selection, now=now, provider=provider, model=model,
             timeout=self.ai_timeout, known_places=known,
         )
+        try:
+            setattr(request, "base_url", self._ai_base_url(provider))
+        except Exception:
+            pass
         self._run(
             lambda: desk.answer(request),
             lambda answer: self._answer_done(token, answer),
@@ -282,36 +757,67 @@ class AppState(QObject):
         self.aiBusy.emit(False)
         self.statusMessage.emit("Model request cancelled; deterministic data remains available.")
 
-    def set_ai_config(self, enabled: bool, provider: str, model: str) -> None:
+    def _ai_base_url(self, provider: str | None = None) -> str:
+        prov = normalize_ai_provider(provider or self.ai_provider)
+        if self.ai_base_url:
+            return self.ai_base_url.rstrip("/")
+        if prov == "ollama":
+            return os.environ.get("MIST_OLLAMA_URL", default_ai_base_url("ollama")).rstrip("/")
+        if prov == "lm_studio":
+            return os.environ.get("MIST_LMSTUDIO_URL", default_ai_base_url("lm_studio")).rstrip("/")
+        return default_ai_base_url(prov)
+
+    def set_ai_config(self, enabled: bool, provider: str, model: str, base_url: str | None = None) -> None:
         self.ai_enabled = bool(enabled)
-        self.ai_provider = provider if provider in {"ollama", "lm_studio"} else "ollama"
+        self.ai_provider = normalize_ai_provider(provider)
         self.ai_model = (model or "").strip()
+        if base_url is not None:
+            self.ai_base_url = (base_url or "").strip().rstrip("/")
+        self.config.ai_enabled = self.ai_enabled
+        self.config.ai_provider = self.ai_provider
+        self.config.ai_model = self.ai_model
+        self.config.ai_base_url = self.ai_base_url
         self.cache.set_setting("ai_enabled", self.ai_enabled)
         self.cache.set_setting("ai_provider", self.ai_provider)
         self.cache.set_setting("ai_model", self.ai_model)
+        self.cache.set_setting("ai_base_url", self.ai_base_url)
+        self._persist_config(emit=True)
         self.aiConfigChanged.emit()
         self.statusMessage.emit(
             f"Local guide model on: {self.ai_provider} / {self.ai_model}" if self.ai_enabled
             else "Local guide model off — deterministic answers with sources."
         )
 
-    def test_ai_connection(self, provider: str, model: str) -> None:
+    def set_ai_endpoint(self, endpoint: AIEndpointConfig) -> None:
+        self.set_ai_config(self.ai_enabled, endpoint.normalized_provider, endpoint.model,
+                           endpoint.base_url or "")
+        self.ai_timeout = float(endpoint.timeout or 30.0)
+        self.config.ai_timeout = self.ai_timeout
+        self._persist_config(emit=True)
+
+    def test_ai_connection(self, provider: str, model: str, base_url: str = "") -> None:
+        prov = normalize_ai_provider(provider)
+        url = (base_url or self._ai_base_url(prov)).rstrip("/")
+
         def work():
-            if provider == "lm_studio":
-                adapter = LMStudioAdapter(os.environ.get("MIST_LMSTUDIO_URL", "http://127.0.0.1:1234/v1"), model, timeout=4.0)
+            if prov == "ollama":
+                adapter = OllamaAdapter(url, model, timeout=4.0)
             else:
-                adapter = OllamaAdapter(os.environ.get("MIST_OLLAMA_URL", "http://127.0.0.1:11434"), model, timeout=4.0)
+                adapter = LMStudioAdapter(url, model, timeout=4.0)
             return adapter.test_connection(timeout=4.0)
 
         self._run(lambda: work(), lambda result: self.aiTestResult.emit(bool(result[0]), str(result[1])),
                   lambda message: self.aiTestResult.emit(False, message))
 
-    def list_ai_models(self, provider: str, callback) -> None:
+    def list_ai_models(self, provider: str, callback, base_url: str = "") -> None:
+        prov = normalize_ai_provider(provider)
+        url = (base_url or self._ai_base_url(prov)).rstrip("/")
+
         def work():
-            if provider == "lm_studio":
-                adapter = LMStudioAdapter(os.environ.get("MIST_LMSTUDIO_URL", "http://127.0.0.1:1234/v1"), "", timeout=4.0)
+            if prov == "ollama":
+                adapter = OllamaAdapter(url, "", timeout=4.0)
             else:
-                adapter = OllamaAdapter(os.environ.get("MIST_OLLAMA_URL", "http://127.0.0.1:11434"), "", timeout=4.0)
+                adapter = LMStudioAdapter(url, "", timeout=4.0)
             return adapter.list_models(timeout=4.0)
 
         def done(models):
@@ -320,7 +826,13 @@ class AppState(QObject):
             except Exception:
                 pass
 
-        self._run(work, done, lambda message: callback([], message))
+        def fail(message):
+            try:
+                callback([], message)
+            except Exception:
+                pass
+
+        self._run(work, done, fail)
 
     # ---- shared timeline cursor --------------------------------------
     def set_cursor_index(self, index: int, *, keep_selection: bool = False) -> None:
@@ -438,17 +950,29 @@ class AppState(QObject):
                 self.set_playing(False)
         elif key == "accessible_palette":
             self.accessible_palette = bool(value)
+        if hasattr(self.config, key):
+            try:
+                setattr(self.config, key, value)
+                self._persist_config(emit=False)
+            except Exception:
+                pass
         self.cache.set_setting(key, value)
         self.settingsChanged.emit()
 
     # ---- descriptions used in the header -----------------------------
     def mode_label(self) -> str:
         if self.snapshot is None:
-            return "LOADING" if self.weather_loading else "NO DATA"
+            if self.weather_loading:
+                return "LOADING"
+            if self.app_mode == AppMode.REPLAY:
+                return "REPLAY MODE"
+            return "NO DATA"
         if self.weather_error:
             return "ERROR"
         if self.snapshot.mode == "sample":
             return "SAMPLE DATA"
+        if self.app_mode == AppMode.REPLAY:
+            return "REPLAY MODE"
         if self.snapshot.mode == "cached" or self.offline:
             return "CACHED"
         return "LIVE"
@@ -459,7 +983,6 @@ class AppState(QObject):
         if self.snapshot is not None:
             age = self.snapshot.forecast_status.detail
             if self.snapshot.forecast_status.fetched_at is not None:
-                from .util import format_age
                 age = f"forecast {format_age(self.snapshot.forecast_status.fetched_at)}"
             else:
                 age = self.snapshot.forecast_status.state

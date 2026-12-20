@@ -69,6 +69,13 @@ _COMPARE_RE = re.compile(
     r"\bcompare\b.*\b(cities|city|locations|location|saved|places)\b|\b(saved|other) (cities|locations)\b.*\bcompare\b",
     re.I,
 )
+_WEEKLY_RE = re.compile(
+    r"\bweekly (severe[- ]weather )?(summary|review|recap|report|outlook)\b"
+    r"|\b(this|past|last) week'?s? (severe[- ]weather|weather)\b"
+    r"|\bweek in review\b|\bsevere[- ]weather (week|weekly) (summary|review|recap)\b"
+    r"|\bweekly severe weather\b",
+    re.I,
+)
 _OPENAI_COMPATIBLE_PROVIDERS = {"lm_studio", "llama_server", "vllm", "openai_compatible"}
 _PROVIDER_ALIASES = {
     "lmstudio": "lm_studio",
@@ -80,8 +87,10 @@ _PROVIDER_ALIASES = {
 
 
 def classify_intent(question: str) -> str:
-    """Classify a question into alerts, gap, dry_window, morning_brief, storm_threat, compare_locations or general."""
+    """Classify a question into alerts, gap, dry_window, morning_brief, storm_threat, compare_locations, weekly_summary or general."""
     q = (question or "").strip()
+    if _WEEKLY_RE.search(q):
+        return "weekly_summary"
     if _ALERT_RE.search(q):
         return "alerts"
     if _GAP_RE.search(q):
@@ -423,6 +432,9 @@ class WeatherDesk:
             radar_summary=request.radar_summary,
             storm_cells=list(getattr(request, "storm_cells", None) or []),
             spc_risk=getattr(request, "spc_risk", None),
+            spc_polygons=list(getattr(request, "spc_polygons", None) or []),
+            alert_history=list(getattr(request, "alert_history", None) or []),
+            weekly_summary=getattr(request, "weekly_summary", None),
             lightning_count=int(getattr(request, "lightning_count", 0) or 0),
             preset=request.preset,
             app_mode=request.app_mode,
@@ -475,6 +487,8 @@ class WeatherDesk:
             draft = self._storm_threat_answer(request, tools, now)
         elif kind == "compare_locations":
             draft = self._compare_locations_answer(request, tools, now)
+        elif kind == "weekly_summary":
+            draft = self._weekly_summary_answer(request, tools, now)
         else:
             draft = self._general_answer(request, tools, now)
         return kind, draft
@@ -489,6 +503,8 @@ class WeatherDesk:
 
         if kind == "alerts":
             return replace(draft, elapsed_ms=_ms(start), kind="alerts")
+        if kind == "weekly_summary":
+            return replace(draft, elapsed_ms=_ms(start), kind="weekly_summary")
 
         raw_provider = (request.provider or "none").strip().lower()
         provider = self._provider(request)
@@ -624,6 +640,8 @@ class WeatherDesk:
 
         if kind == "alerts":
             return finish(replace(draft, elapsed_ms=_ms(start), kind="alerts", streamed=False))
+        if kind == "weekly_summary":
+            return finish(replace(draft, elapsed_ms=_ms(start), kind="weekly_summary", streamed=False))
 
         raw_provider = (request.provider or "none").strip().lower()
         provider = self._provider(request)
@@ -1386,6 +1404,61 @@ class WeatherDesk:
             text=(disclosure + "".join(parts)).strip(),
             citations=citations,
             answer_source="deterministic", kind="storm_threat", tool_trace=trace,
+            disclosure=disclosure.strip(),
+        )
+
+    def _weekly_summary_answer(self, request: DeskRequest, tools: WeatherTools, now: datetime) -> DeskAnswer:
+        disclosure = self._disclosure(request)
+        trace = ["get_weekly_severe_summary"]
+        try:
+            data = tools.get_weekly_severe_summary()
+        except Exception as exc:  # noqa: BLE001 - deterministic answer must not crash
+            loc = request.snapshot.location.label if request.snapshot is not None else "the active location"
+            return DeskAnswer(
+                headline=f"Weekly severe-weather summary — {loc}",
+                text=(disclosure + f"Weekly summary is unavailable: {exc}"),
+                answer_source="deterministic", kind="weekly_summary", tool_trace=trace,
+                disclosure=disclosure.strip(),
+            )
+        loc = data.get("location") or (request.snapshot.location.label if request.snapshot is not None else "active location")
+        narrative = data.get("narrative") or "No weekly summary data is available."
+        citations: list[Citation] = []
+        sources = list(data.get("sources") or [])
+        if any("SPC" in s for s in sources):
+            citations.append(Citation(
+                id="spc_weekly_outlook", label="NOAA SPC convective outlook",
+                url="https://www.spc.noaa.gov/", action="open_url",
+            ))
+        if any("NWS" in s or "alert" in s.lower() for s in sources):
+            citations.append(Citation(
+                id="nws_weekly_alerts", label="NOAA NWS alerts",
+                url=DEFAULT_ALERTS_URL, action="open_url",
+            ))
+        if any("storm-cell" in s for s in sources):
+            citations.append(Citation(
+                id="mist_weekly_cells", label="NOAA NEXRAD / MIST storm-cell tracker",
+                url="https://www.weather.gov/", action="open_url",
+            ))
+        warnings = int(data.get("warnings_count") or 0)
+        watches = int(data.get("watches_count") or 0)
+        headline = (
+            f"Weekly severe-weather summary — {loc}"
+            if data.get("has_data")
+            else f"Weekly severe-weather summary — {loc} (no recorded events)"
+        )
+        detail = narrative
+        if data.get("has_data") and (warnings or watches or data.get("advisories_count")):
+            detail += (
+                f" Totals: {warnings} warning(s), {watches} watch(es), "
+                f"{int(data.get('advisories_count') or 0)} advisory(ies); "
+                f"{int(data.get('storm_cells_tracked') or 0)} tracked storm cell(s)."
+            )
+        citations = _dedupe_citations(citations)
+        return DeskAnswer(
+            headline=headline,
+            text=(disclosure + detail).strip(),
+            citations=citations,
+            answer_source="deterministic", kind="weekly_summary", tool_trace=trace,
             disclosure=disclosure.strip(),
         )
 

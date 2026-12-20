@@ -327,24 +327,73 @@ def pick_font_family(stack: list[str] | None = None, fallback: str = "DejaVu San
     return fallback
 
 
-def apply_theme(app) -> None:
+# Selectable appearance themes. Each maps the frozen obsidian token names to
+# a small override set, then swaps them in the generated QSS.
+THEME_NAMES: dict[str, str] = {
+    "obsidian": "Obsidian Teal (default)",
+    "high_contrast": "High Contrast",
+    "ocean": "Deep Ocean Blue",
+    "amber": "Severe Amber",
+}
+_THEME_OVERRIDES: dict[str, dict[str, str]] = {
+    "obsidian": {},
+    "high_contrast": {
+        "#090d14": "#000000", "#0b111a": "#000000", "#101722": "#070b12",
+        "#16202e": "#0d1622", "#eef4fb": "#ffffff", "#94a8c0": "#d8e4f2",
+        "#647992": "#b9c8d9", "#2dd4bf": "#ffd400", "#5eead4": "#ffe566",
+    },
+    "ocean": {
+        "#2dd4bf": "#38bdf8", "#5eead4": "#7dd3fc", "#1f6f66": "#1e5f86",
+        "#102a2a": "#0e2438", "#041614": "#04121f",
+    },
+    "amber": {
+        "#2dd4bf": "#f59e0b", "#5eead4": "#fbbf24", "#1f6f66": "#7a5a18",
+        "#102a2a": "#2a2110", "#041614": "#1a1204",
+    },
+}
+
+
+def normalize_theme(name: str | None) -> str:
+    key = str(name or "obsidian").strip().lower().replace("-", "_")
+    if key in {"contrast", "black"}:
+        key = "high_contrast"
+    return key if key in _THEME_OVERRIDES else "obsidian"
+
+
+def theme_qss(name: str | None = None) -> str:
+    key = normalize_theme(name)
+    overrides = _THEME_OVERRIDES.get(key) or {}
+    if not overrides:
+        return QSS
+    out = QSS
+    for old, new in overrides.items():
+        out = out.replace(old, new)
+        out = out.replace(old.upper(), new.upper())
+    return out
+
+
+def apply_theme(app, theme: str | None = None) -> None:
+    key = normalize_theme(theme)
+    overrides = _THEME_OVERRIDES.get(key) or {}
+    def col(token: str) -> str:
+        return overrides.get(token, token)
     app.setStyle("Fusion")
     palette = QPalette()
-    palette.setColor(QPalette.Window, QColor(CANVAS))
-    palette.setColor(QPalette.WindowText, QColor(TEXT_PRIMARY))
+    palette.setColor(QPalette.Window, QColor(col(CANVAS)))
+    palette.setColor(QPalette.WindowText, QColor(col(TEXT_PRIMARY)))
     palette.setColor(QPalette.Base, QColor("#0d1622"))
-    palette.setColor(QPalette.AlternateBase, QColor(PANEL))
-    palette.setColor(QPalette.Text, QColor(TEXT_PRIMARY))
-    palette.setColor(QPalette.Button, QColor(INPUT_SURFACE))
-    palette.setColor(QPalette.ButtonText, QColor(TEXT_PRIMARY))
-    palette.setColor(QPalette.Highlight, QColor(ACCENT))
-    palette.setColor(QPalette.HighlightedText, QColor("#041614"))
+    palette.setColor(QPalette.AlternateBase, QColor(col(PANEL)))
+    palette.setColor(QPalette.Text, QColor(col(TEXT_PRIMARY)))
+    palette.setColor(QPalette.Button, QColor(col(INPUT_SURFACE)))
+    palette.setColor(QPalette.ButtonText, QColor(col(TEXT_PRIMARY)))
+    palette.setColor(QPalette.Highlight, QColor(col(ACCENT)))
+    palette.setColor(QPalette.HighlightedText, QColor(col("#041614")))
     palette.setColor(QPalette.ToolTipBase, QColor("#132235"))
-    palette.setColor(QPalette.ToolTipText, QColor(TEXT_PRIMARY))
-    palette.setColor(QPalette.PlaceholderText, QColor(DIM))
+    palette.setColor(QPalette.ToolTipText, QColor(col(TEXT_PRIMARY)))
+    palette.setColor(QPalette.PlaceholderText, QColor(col(DIM)))
     app.setPalette(palette)
     app.setFont(QFont(pick_font_family(), 10))
-    app.setStyleSheet(QSS)
+    app.setStyleSheet(theme_qss(key))
 
 
 def role(widget, value: str) -> None:

@@ -153,6 +153,9 @@ class DeskRequest:
     radar_summary: dict | None = None
     storm_cells: list[Any] = field(default_factory=list)
     spc_risk: Any = None
+    spc_polygons: list[Any] = field(default_factory=list)
+    alert_history: list[Any] = field(default_factory=list)
+    weekly_summary: dict | None = None
     lightning_count: int = 0
     app_mode: str = AppMode.LIVE.value
     preset: DryWindowPreset | None = None
@@ -170,7 +173,7 @@ class DeskAnswer:
     highlight_frame_id: str = ""
     answer_source: str = "deterministic"    # deterministic | ollama | lm_studio | deterministic_fallback | local provider
     fallback_reason: str = ""
-    kind: str = ""                          # dry_window | alerts | gap | general | morning_brief | storm_threat | compare_locations
+    kind: str = ""                          # dry_window | alerts | gap | general | morning_brief | storm_threat | compare_locations | weekly_summary
     tool_trace: list[str] = field(default_factory=list)
     elapsed_ms: int = 0
     raw_model_text: str = ""

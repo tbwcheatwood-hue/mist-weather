@@ -179,6 +179,17 @@ _SPECS: list[dict] = [
             "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_weekly_severe_summary",
+            "description": (
+                "Read a deterministic 7-day severe-weather summary: alert history counts, SPC outlook "
+                "flags and tracked storm-cell totals. Reports missing history honestly. Read-only."
+            ),
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+    },
 ]
 
 
@@ -219,6 +230,7 @@ class WeatherTools:
         "summarize_live_radar",
         "get_tracked_storm_cells",
         "get_spc_outlook",
+        "get_weekly_severe_summary",
     }
 
     def __init__(
@@ -235,6 +247,9 @@ class WeatherTools:
         radar_summary: dict | None = None,
         storm_cells: list[Any] | None = None,
         spc_risk: Any = None,
+        spc_polygons: list[Any] | None = None,
+        alert_history: list[Any] | None = None,
+        weekly_summary: dict | None = None,
         lightning_count: int = 0,
         preset: DryWindowPreset | None = None,
         app_mode: str = "live",
@@ -252,6 +267,9 @@ class WeatherTools:
         self.radar_summary = dict(radar_summary) if isinstance(radar_summary, dict) else radar_summary
         self.storm_cells = list(storm_cells or [])
         self.spc_risk = spc_risk
+        self.spc_polygons = list(spc_polygons or [])
+        self.alert_history = list(alert_history or [])
+        self.weekly_summary = weekly_summary
         self.lightning_count = int(lightning_count or 0)
         self.preset = preset
         self.app_mode = str(app_mode or "live")
@@ -350,6 +368,8 @@ class WeatherTools:
                 return self.get_tracked_storm_cells()
             if name == "get_spc_outlook":
                 return self.get_spc_outlook()
+            if name == "get_weekly_severe_summary":
+                return self.get_weekly_severe_summary()
         except TypeError as exc:
             raise ToolError(f"Invalid arguments for {name}: {exc}") from exc
         raise ToolError(f"Unknown tool: {name!r}")
@@ -620,6 +640,24 @@ class WeatherTools:
             "source": "NOAA SPC convective outlook (spc.noaa.gov)",
             "disclosure": disclosure,
         }
+
+    def get_weekly_severe_summary(self) -> dict:
+        """Deterministic 7-day severe-weather summary (read-only)."""
+        from ..analysis.weekly_summary import build_weekly_summary
+
+        location = self.snapshot.location.label if self.snapshot is not None else ""
+        summary = build_weekly_summary(
+            alert_history=self.alert_history,
+            spc_polygons=self.spc_polygons,
+            storm_cells=self.storm_cells,
+            location_label=location,
+            now=self.now,
+        )
+        disclosure = _mode_note(self.snapshot, self.app_mode)
+        out = {"available": True, **summary, "disclosure": disclosure}
+        if not summary.get("has_data"):
+            out["reason"] = "No alert history, SPC flags or tracked storm cells are stored for the last 7 days."
+        return out
 
     def dry_window(self, preset: DryWindowPreset | None = None):
         if self.snapshot is None:

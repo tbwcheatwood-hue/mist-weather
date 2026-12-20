@@ -122,6 +122,8 @@ class AppState(QObject):
     stormCellsChanged = Signal()
     lightningChanged = Signal()
     spcChanged = Signal()
+    alertHistoryChanged = Signal()
+    autoLocationChanged = Signal()
     # Internal: worker completions are emitted from pool threads and delivered
     # to AppState's main thread before user callbacks touch state or widgets.
     _workerDone = Signal(object, object)
@@ -145,7 +147,8 @@ class AppState(QObject):
             self.config_path = None
         self.config: AppConfig = config_mod.load_config(self.config_path)
         self.saved_locations: list[SavedLocation] = list(self.config.saved_locations)
-        self.places: list[Place] = list_places(self.cache)
+        # No built-in/sample city list: only saved and active locations exist.
+        self.places: list[Place] = []
         self._merge_saved_into_places()
 
         saved_offline = bool(self.config.offline) or bool(self.cache.get_setting("offline", False))
@@ -162,6 +165,12 @@ class AppState(QObject):
         self.pack = StormPack(max_cached=6)
         self.cursor: TimelineCursor = self.pack.make_cursor()
         self.place, self.location_configured = self._initial_place(place_id)
+        self._explicit_place = bool(place_id or os.environ.get("MIST_PLACE"))
+        from .analysis.alert_history import load_history, summarize_history
+        self._history_path = self.cache.cache_dir() / "alert_history.json"
+        self.alert_history: list[dict] = load_history(self._history_path)
+        self.alert_trends: dict = summarize_history(self.alert_history)
+        self.auto_location_status = ""
         saved_mode = self.cache.get_setting("app_mode", AppMode.LIVE.value)
         env_mode = os.environ.get("MIST_MODE", "").strip()
         env_replay = os.environ.get("MIST_REPLAY", "").strip().lower() in {"1", "true", "yes", "on"}
@@ -290,9 +299,9 @@ class AppState(QObject):
             for loc in self.saved_locations:
                 if loc.id == explicit:
                     return self._place_from_saved(loc), True
-            # Unknown explicit ID falls back to the first built-in place.
-            if self.places:
-                return self.places[0], True
+            for p in ALL_PLACES:
+                if p.id == explicit:
+                    return p, True
             return _UNCONFIGURED_PLACE, False
         if not self.saved_locations:
             return _UNCONFIGURED_PLACE, False
@@ -361,7 +370,61 @@ class AppState(QObject):
         self._persist_config(emit=True)
 
     # ---- weather loading ---------------------------------------------
+    def _auto_locate_allowed(self) -> bool:
+        if bool(getattr(self.config, "auto_locate", True)) is False:
+            return False
+        if self.offline or self.app_mode != AppMode.LIVE or self._explicit_place:
+            return False
+        if _env_flag("MIST_DISABLE_POLLING") or _env_flag("MIST_DISABLE_GEOLOCATE"):
+            return False
+        if "PYTEST_CURRENT_TEST" in os.environ:
+            return False
+        return True
+
+    def redetect_location(self) -> None:
+        """Detect the current city from the public IP and switch to it."""
+        if self.offline:
+            self.statusMessage.emit("Current-location detection needs a network connection.")
+            return
+        self.auto_location_status = "detecting"
+        self.statusMessage.emit("Detecting current location…")
+        cache = self.cache
+
+        def work():
+            from .providers.geolocate import detect_current_location
+            return detect_current_location(cache=cache, timeout=5.0)
+
+        def done(loc):
+            self.auto_location_status = getattr(loc, "label", "found")
+            existing = next((x for x in self.saved_locations if x.id == getattr(loc, "id", "")), None)
+            try:
+                if existing is None:
+                    self.add_saved_location(loc)
+                lid = getattr(loc, "id", "")
+                if any(x.id == lid for x in self.saved_locations):
+                    self.switch_location(lid)
+                else:
+                    self.load_place(loc.to_place() if hasattr(loc, "to_place") else loc)
+                self.statusMessage.emit(f"Current location detected: {getattr(loc, 'label', loc)}.")
+                self.autoLocationChanged.emit()
+            except Exception:
+                pass
+
+        def failed(message):
+            self.auto_location_status = "unavailable"
+            self.autoLocationChanged.emit()
+            if self.location_configured:
+                self.load_place(self.place)
+            else:
+                self.weatherBusy.emit(False, "")
+                self.statusMessage.emit("Could not detect current location. Search for a city or US ZIP code.")
+
+        self._run(work, done, failed)
+
     def start(self) -> None:
+        if self._auto_locate_allowed():
+            self.redetect_location()
+            return
         if not self.location_configured:
             self.weatherBusy.emit(False, "")
             self.statusMessage.emit("No saved location yet. Search for a city or US ZIP code to begin.")
@@ -982,7 +1045,34 @@ class AppState(QObject):
                 if old is not None and old.severity != a.severity:
                     changes.append((a, "upgraded"))
         self._seen_alerts[place.id] = current
+        # Persist every lifecycle change in local alert history for trends and weekly recaps.
+        if changes:
+            try:
+                from .analysis.alert_history import append_events, save_history, summarize_history
+                self.alert_history = append_events(self.alert_history, self.alert_history, changes)
+                save_history(self._history_path, self.alert_history)
+                self.alert_trends = summarize_history(self.alert_history)
+                self.alertHistoryChanged.emit()
+            except Exception:
+                pass
+        try:
+            from .analysis.notify_rules import should_notify as _notify_rule
+        except Exception:
+            _notify_rule = None
+        cfg = self.config
         for alert, kind in changes:
+            if _notify_rule is not None and str(kind) != "cancelled":
+                ok, _reason = _notify_rule(
+                    alert, str(kind),
+                    watch=bool(getattr(cfg, "notify_watch", True)),
+                    warning=bool(getattr(cfg, "notify_warning", True)),
+                    advisories=bool(getattr(cfg, "notify_advisories", False)),
+                    radius_miles=getattr(cfg, "notify_radius_miles", 25.0),
+                    place_lat=float(place.lat) if self.location_configured else None,
+                    place_lon=float(place.lon) if self.location_configured else None,
+                )
+                if not ok:
+                    continue
             self.alertNotification.emit(alert, str(kind))
 
     def refresh_radar(self) -> None:
@@ -1112,6 +1202,8 @@ class AppState(QObject):
             storm_cells=storm_cells,
             spc_risk=spc_risk,
             lightning_count=lightning_count,
+            alert_history=list(self.alert_history),
+            spc_polygons=list(self.spc_polygons),
             app_mode=self.app_mode.value,
             preset=preset,
             ai_base_url=self._ai_base_url(provider),

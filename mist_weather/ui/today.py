@@ -448,7 +448,7 @@ class TodayWorkspace(QWidget):
         self.place_combo.setObjectName("placeCombo")
         self.place_combo.setMinimumWidth(170)
         self.place_combo.setAccessibleName("Choose location")
-        self.place_combo.setToolTip("Choose a real U.S. city for live NWS data, or the clearly labeled sample city.")
+        self.place_combo.setToolTip("Current location. Use Manage to search for another place.")
         h.addWidget(self.place_combo)
 
         self.refresh_btn = QPushButton("Refresh")
@@ -484,7 +484,7 @@ class TodayWorkspace(QWidget):
         state.aiAnswer.connect(self._on_ai_answer)
         state.offlineChanged.connect(self.refresh)
         state.settingsChanged.connect(self._on_settings_changed)
-        for sig_name in ("locationsChanged", "configChanged", "appModeChanged"):
+        for sig_name in ("locationsChanged", "configChanged", "appModeChanged", "alertHistoryChanged"):
             sig = getattr(state, sig_name, None)
             if sig is not None and hasattr(sig, "connect"):
                 try:
@@ -662,8 +662,7 @@ class TodayWorkspace(QWidget):
                 label = getattr(getattr(self.state, "place", None), "label", "your location")
                 title = f"No weather loaded for {label}"
                 detail = (
-                    "Choose Refresh to request live weather data, or switch to REPLAY MODE explicitly "
-                    "for the labelled sample city."
+                    "Choose Refresh to request live weather data."
                 )
                 if self.compact:
                     self._build_compact_empty_state(title, detail, loading=False)
@@ -709,6 +708,7 @@ class TodayWorkspace(QWidget):
         right = QVBoxLayout()
         right.setSpacing(12)
         right.addWidget(self._build_alerts_card())
+        right.addWidget(self._build_alert_trends_card())
         right.addWidget(self._build_next_shift_card(snapshot))
         right.addWidget(self._build_dry_window_card(snapshot))
         right.addWidget(self._build_charts_card(snapshot))
@@ -1004,6 +1004,50 @@ class TodayWorkspace(QWidget):
             return None
         return cur_p - prev_p
 
+    def _build_alert_trends_card(self) -> QWidget:
+        """Show last-24-hour alert history changes from local state."""
+        card = Card()
+        card.setObjectName("alertTrendsCard")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(5)
+        sec = QLabel("ALERT HISTORY · LAST 24 HOURS")
+        sec.setObjectName("sectionTitle")
+        lay.addWidget(sec)
+        trends = getattr(self.state, "alert_trends", None) or {}
+        total = int(trends.get("total", 0) or 0)
+        if total <= 0:
+            text = "No alert changes recorded in the last 24 hours."
+            if not trends.get("has_data"):
+                text = "No alert history recorded yet for this location."
+            color = TEXT_SECONDARY
+        else:
+            new = int(trends.get("new", 0) or 0)
+            up = int(trends.get("upgraded", 0) or 0)
+            cancelled = int(trends.get("cancelled", 0) or 0)
+            active = int(trends.get("active", 0) or 0)
+            text = (f"{total} change(s): {new} new · {up} upgraded · {cancelled} cancelled · "
+                    f"{active} currently active")
+            by_event = trends.get("by_event") or {}
+            if by_event:
+                top = sorted(by_event.items(), key=lambda kv: (-int(kv[1]), str(kv[0])))[:3]
+                text += " — " + ", ".join(f"{name} x{count}" for name, count in top)
+            color = SEVERE_AMBER if (up or new) else TEXT_SECONDARY
+        label = QLabel(text)
+        label.setObjectName("alertTrendsText")
+        label.setWordWrap(True)
+        label.setStyleSheet(f"color: {color}; font-size: 12px;")
+        lay.addWidget(label)
+        items = trends.get("items") or []
+        if items:
+            latest = items[0]
+            line = QLabel(f"Latest: {latest.get('event', 'Alert')} — {latest.get('lifecycle', '')}")
+            line.setObjectName("alertTrendsLatest")
+            line.setStyleSheet("color: #b7c8d9; font-size: 11px;")
+            line.setWordWrap(True)
+            lay.addWidget(line)
+        return card
+
     def _build_compact_alert_card(self, snapshot: WeatherSnapshot) -> QWidget:
         feed: AlertFeed | None = self.state.alerts
         state_name = feed.state if feed is not None else "unavailable"
@@ -1173,12 +1217,6 @@ class TodayWorkspace(QWidget):
             retry.setProperty("role", "primary")
             retry.clicked.connect(self.state.refresh)
             row.addWidget(retry)
-            sample_place = next((p for p in self.state.places if getattr(p, "sample", False)), None)
-            if sample_place is not None and sample_place.id != self.state.place.id:
-                sample_btn = QPushButton(f"Open sample: {sample_place.name}")
-                sample_btn.setProperty("role", "ghost")
-                sample_btn.clicked.connect(lambda _=False, p=sample_place: self._load_sample_place(p))
-                row.addWidget(sample_btn)
             row.addStretch(1)
             cl.addLayout(row)
         lay.addWidget(card, 0, Qt.AlignHCenter)

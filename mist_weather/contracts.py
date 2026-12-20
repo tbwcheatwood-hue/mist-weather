@@ -605,6 +605,10 @@ class AppConfig:
     window_y: int = -1
     window_maximized: bool = False
     last_place_id: str = ""
+    auto_locate: bool = True
+    notify_radius_miles: float = 25.0
+    theme: str = "obsidian"
+    radar_loop_speed: float = 1.0
 
     def ai_endpoint(self) -> AIEndpointConfig:
         return AIEndpointConfig(

@@ -298,7 +298,7 @@ def test_live_tile_index_rainviewer_nowcast_filter_and_iem_fallback(tmp_path):
     assert fallback[0].is_forecast is False and "{z}" in fallback[0].url_template
     # Both feeds dead -> explicit empty list, never a fake frame.
     dead = _MapSession([(RAINVIEWER_INDEX_URL, _Resp(503)), ("iastate.edu", _Resp(503))])
-    assert fetch_live_radar_frames(session=dead, now=now, cache=_CacheStub(tmp_path)) == []
+    assert fetch_live_radar_frames(session=dead, now=now, cache=_CacheStub(tmp_path / "empty-cache")) == []
 
 
 def test_live_tile_fetch_cache_and_basemap_fallback(tmp_path):

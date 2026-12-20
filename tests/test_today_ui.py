@@ -114,11 +114,9 @@ def test_sample_today_shows_conditions_alerts_and_honest_missing_values(app, tmp
     assert "SAMPLE DATA — FICTIONAL CITY" in pills
     assert any("SAMPLE DATA" in text for text in pills)
 
-    # Sample place is clearly labeled in the location combo.
+    # Sample and built-in cities are no longer offered in the location combo.
     combo_texts = [workspace.place_combo.itemText(i) for i in range(workspace.place_combo.count())]
-    assert "Sample: Cedar Valley (fixture data)" in combo_texts
-    assert "Denver, CO" in combo_texts
-    assert workspace.place_combo.currentText() == "Sample: Cedar Valley (fixture data)"
+    assert combo_texts == []
 
     # Hourly rows include the afternoon windows, and missing rain chance is an
     # em dash, never 0%. The fixture has deliberate 5% at 2 PM and missing 4 PM.
@@ -223,9 +221,7 @@ def test_location_switch_clears_previous_place_before_loading(app, tmp_path):
     state._run = lambda fn, on_done, on_error=None: started.append(fn)  # type: ignore[method-assign]
 
     target = PLACES[0]  # Denver, CO
-    idx = workspace.place_combo.findData(target.id)
-    assert idx >= 0
-    workspace.place_combo.setCurrentIndex(idx)
+    state.load_place(target)
     flush(app)
 
     assert state.place.id == target.id
@@ -265,7 +261,7 @@ def test_direct_load_place_also_clears_old_data_and_error_state(app, tmp_path):
     assert "Could not load Seattle, WA" in title
     assert "HTTP 503" in detail
     buttons = [b.text() for b in workspace.findChildren(QPushButton)]
-    assert any("Open sample: Cedar Valley" in text for text in buttons)
+    assert not any("Open sample" in text for text in buttons)
     assert workspace.findChild(QLabel, "currentTemp") is None
 
 
@@ -667,23 +663,12 @@ def test_unconfigured_live_state_shows_setup_not_fixture(app, tmp_path):
     assert requested == [True]
 
 
-def test_today_selecting_unsaved_builtin_place_loads_it(app, tmp_path, monkeypatch):
+def test_today_location_combo_shows_only_current_location(app, tmp_path, monkeypatch):
     state = make_sample_state(tmp_path)
     workspace = make_workspace(app, state)
-    target = next(p for p in PLACES if p.id not in {getattr(x, "id", "") for x in state.saved_locations or []})
-    switched = []
-    loaded = []
-    state.switch_location = lambda lid: switched.append(lid)
-    state.load_place = lambda place: loaded.append(place)
-    state.place = state.snapshot.location
-    state.places = list(state.places or []) + ([target] if all(p.id != target.id for p in state.places or []) else [])
     workspace._populate_places()
-    idx = workspace.place_combo.findData(target.id)
-    assert idx >= 0
-    workspace.place_combo.setCurrentIndex(idx)
-    flush(app)
-    assert switched == []
-    assert loaded and loaded[0].id == target.id
+    assert workspace.place_combo.count() == 0
+    assert all(workspace.place_combo.itemData(i) is None for i in range(workspace.place_combo.count()))
 
 
 def test_settings_unit_choices_change_today_displays(app, tmp_path):

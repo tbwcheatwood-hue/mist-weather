@@ -101,9 +101,9 @@ def test_dry_window_demo_highlights_two_periods_and_links_source(qapp, tmp_path)
         assert wait_until(lambda: state.snapshot is not None and not state.weather_loading)
         assert state.snapshot.location.sample is True
         assert state.mode_label() == "SAMPLE DATA"
-        # The clearly labeled sample city is in the selector.
+        # Sample cities and built-in city lists no longer appear in the selector.
         labels = [window.today.place_combo.itemText(i) for i in range(window.today.place_combo.count())]
-        assert any("Sample: Cedar Valley" in text and "fixture" in text for text in labels)
+        assert not any("Sample" in text or "Cedar Valley" in text or "Denver" in text for text in labels)
 
         window.ai_pane.submit_question("What's the driest two-hour window this afternoon?")
         assert wait_until(lambda: state.last_answer is not None and not window.ai_pane.busy_row.isVisible())
@@ -477,7 +477,7 @@ def test_header_search_button_and_polling_and_mode_pills(qapp, tmp_path, monkeyp
     try:
         assert wait_until(lambda: state.snapshot is not None and not state.weather_loading)
         assert window._tray_allowed() is False  # offscreen / disabled tray never crashes
-        assert window.location_combo.count() >= 1
+        assert window.location_combo.count() == 0
         # Header locations button opens the manage dialog non-modally (no blocking exec).
         dialog = window.open_locations()
         assert isinstance(dialog, LocationDialog) and dialog.isVisible()
@@ -857,24 +857,19 @@ def test_location_switchers_stay_in_sync_across_tabs(qapp, tmp_path, monkeypatch
             window.radar.location_combo,
             window.storm.location_combo,
         )
-        assert all(combo.currentData() == "denver-co" for combo in combos)
-        # Change from Radar Room: every tab and the header follow at once.
-        idx = window.radar.location_combo.findData("dallas-ga")
-        assert idx >= 0
-        window.radar.location_combo.setCurrentIndex(idx)
+        assert all(combo.count() == 1 and combo.currentData() == "denver-co" for combo in combos)
+        # Switch locations through state: every selector shows only the current one.
+        state.switch_location("dallas-ga")
         pump(80)
         assert state.place.id == "dallas-ga"
-        assert all(combo.currentData() == "dallas-ga" for combo in combos)
+        assert all(combo.count() == 1 and combo.currentData() == "dallas-ga" for combo in combos)
         assert window.radar.map_view._place()[2] == "Dallas, GA"
         site_texts = [window.storm.site_combo.itemText(i) for i in range(window.storm.site_combo.count())]
         assert any("KFFC" in text for text in site_texts)
-        # Change from Storm Lab: all other views follow back.
-        idx = window.storm.location_combo.findData("denver-co")
-        assert idx >= 0
-        window.storm.location_combo.setCurrentIndex(idx)
+        state.switch_location("denver-co")
         pump(80)
         assert state.place.id == "denver-co"
-        assert all(combo.currentData() == "denver-co" for combo in combos)
+        assert all(combo.count() == 1 and combo.currentData() == "denver-co" for combo in combos)
         site_texts = [window.storm.site_combo.itemText(i) for i in range(window.storm.site_combo.count())]
         assert any("KFTG" in text for text in site_texts)
     finally:
@@ -920,8 +915,7 @@ def test_workstation_shell_command_header_three_pane_and_footer(qapp, tmp_path, 
         # Header pills and rich location status line.
         assert window.version_pill.text().startswith("v")
         assert window.mode_pill.text() == "SAMPLE DATA"
-        text = window.location_combo.currentText()
-        assert "SAMPLE: Cedar Valley" in text and "°N" in text and "°W" in text
+        assert window.location_combo.count() == 0 and window.location_combo.currentText() == ""
         status = window.location_status_label.text()
         assert "SAMPLE" in status or "REPLAY" in status or "OFFLINE" in status
         assert "Updated" in window.updated_label.text()

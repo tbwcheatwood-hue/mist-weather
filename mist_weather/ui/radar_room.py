@@ -90,6 +90,7 @@ from .theme import (
     role,
     tone,
 )
+from .cell_detail import CellDetailCard
 from .widgets import HLine, Pill, populate_location_combo, select_state_location
 
 # Moore / south Oklahoma City area. Coordinates are approximate town centres,
@@ -360,15 +361,16 @@ class _LiveFrameSignals(QObject):
 
 
 class _LiveFramesRunnable(QRunnable):
-    def __init__(self):
+    def __init__(self, cache=None):
         super().__init__()
+        self.cache = cache
         self.signals = _LiveFrameSignals()
 
     def run(self) -> None:
         from ..radar.live_tiles import fetch_live_radar_frames
 
         try:
-            frames = fetch_live_radar_frames()
+            frames = fetch_live_radar_frames(cache=self.cache)
         except Exception as exc:  # noqa: BLE001
             try:
                 self.signals.failed.emit(str(exc))
@@ -989,6 +991,10 @@ class RadarMapView(QWidget):
                     elif self.alert_card_at_screen(pos.x(), pos.y()):
                         pass
                     else:
+                        if self.selected_cell is not None:
+                            self.selected_cell = None
+                            self.cellSelected.emit(None)
+                            self.update()
                         alert = None
                         feed = self.state.alerts
                         if self.show_alerts and feed is not None:
@@ -2595,6 +2601,9 @@ class RadarRoomWorkspace(QWidget):
         self.cell_card.setVisible(False)
         side.addWidget(self.cell_card, 0)
 
+        self.cell_detail = CellDetailCard()
+        side.addWidget(self.cell_detail, 0)
+
         self.inspector = InspectorPanel()
         side.addWidget(self.inspector, 0)
         side.addStretch(1)
@@ -2640,13 +2649,13 @@ class RadarRoomWorkspace(QWidget):
         self.btn_next.clicked.connect(lambda: self._on_transport("next"))
         self.btn_play.clicked.connect(lambda: self._on_transport("play"))
         self.btn_latest.clicked.connect(lambda: self._on_transport("latest"))
-        self.speed_buttons: dict[int, QPushButton] = {}
-        for label, factor in (("1x", 1), ("2x", 2), ("5x", 5)):
+        self.speed_buttons: dict[float, QPushButton] = {}
+        for label, factor in (("0.5x", 0.5), ("1x", 1.0), ("2x", 2.0)):
             sp = QPushButton(label)
             sp.setProperty("role", "seg")
             sp.setCheckable(True)
-            sp.setChecked(factor == 1)
-            sp.setProperty("active", factor == 1)
+            sp.setChecked(factor == 1.0)
+            sp.setProperty("active", factor == 1.0)
             sp.setFixedHeight(24)
             sp.setToolTip("Playback speed multiplier for the radar loop")
             sp.clicked.connect(lambda _=False, f=factor: self._set_speed(f))
@@ -2912,11 +2921,17 @@ class RadarRoomWorkspace(QWidget):
         self.cell_card.setVisible(True)
 
     def _on_cell_selected(self, cell) -> None:
-        if cell is None:
-            return
-        self.map_view.select_cell(cell)
         place = getattr(self.state, "place", None)
         label = getattr(place, "label", "") if place is not None else ""
+        if cell is None:
+            self.map_view.select_cell(None)
+            if hasattr(self, "cell_detail"):
+                self.cell_detail.clear()
+            self.inspector.set_hint("Live radar: click the map to inspect a location, a storm cell, or an alert polygon.")
+            return
+        self.map_view.select_cell(cell)
+        if hasattr(self, "cell_detail"):
+            self.cell_detail.set_cell(cell, label)
         self.inspector.set_storm_cell(cell, label)
 
     # ---- SPC outlook fetching --------------------------------------
@@ -2987,23 +3002,24 @@ class RadarRoomWorkspace(QWidget):
                             "count": len(parsed)}
         self.set_spc_polygons(parsed)
 
-    def _set_speed(self, factor: int) -> None:
-        self._speed = max(1, int(factor))
+    def _set_speed(self, factor: float) -> None:
+        self._speed = max(0.25, float(factor))
         for mult, btn in self.speed_buttons.items():
-            btn.setChecked(mult == self._speed)
-            _set_active(btn, mult == self._speed)
+            btn.setChecked(float(mult) == self._speed)
+            _set_active(btn, float(mult) == self._speed)
         self._apply_play_timer_speed()
 
     def _apply_play_timer_speed(self) -> None:
         timer = getattr(self.state, "_play_timer", None)
         base = int(getattr(self.state, "PLAY_INTERVAL_MS", 700) or 700)
+        speed = max(0.25, float(self._speed or 1.0))
         if timer is not None:
             try:
-                timer.setInterval(max(80, int(base / max(1, self._speed))))
+                timer.setInterval(max(80, int(base / speed)))
             except Exception:
                 pass
         try:
-            self._live_timer.setInterval(max(120, int(750 / max(1, self._speed))))
+            self._live_timer.setInterval(max(120, int(750 / speed)))
         except Exception:
             pass
 
@@ -3093,10 +3109,24 @@ class RadarRoomWorkspace(QWidget):
             )
             self.gap_pill.setVisible(False)
             if not self._is_live_app():
-                self._live_frames = []
-                self.map_view.set_live_frames([])
-                self.map_view.set_live_status(
-                    "Live radar needs online LIVE mode. Turn Offline off or choose a real location.", error=True)
+                self._stop_live_playback()
+                cached = []
+                try:
+                    from ..radar.live_tiles import load_cached_frames
+                    cached = load_cached_frames(getattr(self.state, "cache", None))
+                except Exception:
+                    cached = []
+                if cached:
+                    self._live_frames = list(cached)
+                    self._live_index = max(0, min(len(cached) - 1, self._live_index))
+                    self.map_view.set_live_frames(self._live_frames, self._live_index)
+                    self.map_view.set_live_status(
+                        "CACHED RADAR · offline copy. Live radar needs online LIVE mode.", error=False)
+                else:
+                    self._live_frames = []
+                    self.map_view.set_live_frames([])
+                    self.map_view.set_live_status(
+                        "Live radar needs online LIVE mode. Turn Offline off or choose a real location.", error=True)
             else:
                 frames = list(getattr(self.state, "live_radar_frames", None) or [])
                 if frames and not self._live_frames:
@@ -3175,12 +3205,20 @@ class RadarRoomWorkspace(QWidget):
         frame = self._current_live_frame()
         if frame is not None:
             tag = "NOWCAST (FORECAST)" if frame.is_forecast else "OBSERVED"
+            cached = ("cached" in (frame.label or "").lower()
+                      or "cached" in (frame.attribution or "").lower())
             self.live_time_label.setText(f"{frame.label or 'Live'} · {tag}")
-            self.live_status_label.setText(
-                f"LIVE RADAR · {tag} · {n} frame(s) · {n - self._live_index} to end · dBZ, not rainfall rate"
-            )
-            self.live_status_label.setStyleSheet(f"color: {AMBER if frame.is_forecast else MUTED}; font-size: 11px;")
-            self.live_retry_btn.setVisible(False)
+            if cached:
+                self.live_status_label.setText(
+                    f"CACHED RADAR · OFFLINE COPY · {tag} · {n} frame(s) · saved from the last live request · dBZ, not rainfall rate"
+                )
+                self.live_status_label.setStyleSheet(f"color: {SEVERE_AMBER}; font-size: 11px;")
+            else:
+                self.live_status_label.setText(
+                    f"LIVE RADAR · {tag} · {n} frame(s) · {n - self._live_index} to end · dBZ, not rainfall rate"
+                )
+                self.live_status_label.setStyleSheet(f"color: {AMBER if frame.is_forecast else MUTED}; font-size: 11px;")
+            self.live_retry_btn.setVisible(bool(cached))
         elif self._live_loading:
             self.live_time_label.setText("LIVE RADAR · loading")
             self.live_status_label.setStyleSheet(f"color: {MUTED}; font-size: 11px;")
@@ -3304,7 +3342,7 @@ class RadarRoomWorkspace(QWidget):
         self._live_loading = True
         self.map_view.set_live_status("Requesting live radar frames…", error=False)
         self._update_live_controls()
-        runnable = _LiveFramesRunnable()
+        runnable = _LiveFramesRunnable(cache=getattr(self.state, "cache", None))
         self._live_runnable = runnable
 
         def ok(frames):
@@ -3331,7 +3369,10 @@ class RadarRoomWorkspace(QWidget):
         if not frames:
             self._on_live_frames_failed("No live radar frames returned")
             return
-        self.map_view.set_live_status("", error=False)
+        cached = any("cached" in ((getattr(f, "label", "") or "").lower()
+                                  + (getattr(f, "attribution", "") or "").lower()) for f in frames)
+        self.map_view.set_live_status(
+            "CACHED RADAR · offline copy from the last live request." if cached else "", error=False)
         self.set_live_frames(list(frames))
         # Keep state's cached frame list in sync when available (no signal recursion).
         try:
@@ -3345,6 +3386,16 @@ class RadarRoomWorkspace(QWidget):
             return
         self._live_loading = False
         self._live_runnable = None
+        cached = []
+        try:
+            from ..radar.live_tiles import load_cached_frames
+            cached = load_cached_frames(getattr(self.state, "cache", None))
+        except Exception:
+            cached = []
+        if cached:
+            self.map_view.set_live_status(f"CACHED RADAR · offline copy ({message}).", error=False)
+            self.set_live_frames(cached)
+            return
         self._live_frames = []
         self.map_view.set_live_frames([])
         self.map_view.set_live_status(str(message), error=True)

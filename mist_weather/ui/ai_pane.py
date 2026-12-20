@@ -66,6 +66,7 @@ DESK_QUICK_ACTIONS = [
 QUICK_QUESTIONS = QUICK_ACTIONS + [
     ("Why is there a gap?", "Why is there a gap here?"),
     ("Official alerts", "Are there any official warnings for this location?"),
+    ("Weekly severe weather summary", "Give me the weekly severe weather summary"),
 ]
 
 PROVIDER_LABELS = {

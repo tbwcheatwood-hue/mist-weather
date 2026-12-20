@@ -188,6 +188,16 @@ class SettingsDialog(QDialog):
         ul.addRow("Pressure", self.pressure_combo)
         ul.addRow("Distance", self.distance_combo)
         ul.addRow("Precipitation", self.precip_combo)
+        self.theme_combo = QComboBox()
+        try:
+            from .theme import THEME_NAMES
+            for key, label in THEME_NAMES.items():
+                self.theme_combo.addItem(label, key)
+        except Exception:
+            self.theme_combo.addItem("Obsidian Teal (default)", "obsidian")
+        ul.addRow("Appearance theme", self.theme_combo)
+        self.auto_locate_check = QCheckBox("Detect my current location at launch (keyless IP lookup)")
+        ul.addRow(self.auto_locate_check)
         form.addWidget(units)
 
         # Polling
@@ -258,12 +268,21 @@ class SettingsDialog(QDialog):
         self.notify_warning_check = QCheckBox("Notify for new or upgraded Warnings")
         self.notify_watch_check = QCheckBox("Notify for new or upgraded Watches")
         self.notify_advisories_check = QCheckBox("Notify for new Advisories (off by default)")
+        self.notify_radius_spin = QDoubleSpinBox()
+        self.notify_radius_spin.setRange(0.0, 250.0)
+        self.notify_radius_spin.setDecimals(0)
+        self.notify_radius_spin.setSingleStep(5.0)
+        self.notify_radius_spin.setSuffix(" mi")
+        self.notify_radius_spin.setSpecialValueText("Any distance")
+        self.notify_radius_spin.setValue(25.0)
+        self.notify_radius_spin.setToolTip("Only notify when alert geometry is within this distance of the active location. 0 = any distance.")
         self.tray_enabled_check = QCheckBox("Show system tray icon when a tray is available")
         self.minimize_to_tray_check = QCheckBox("Minimize to tray instead of taskbar")
         self.close_to_tray_check = QCheckBox("Close button hides MIST to tray")
         self.notify_warning_check.setChecked(True)
         self.notify_watch_check.setChecked(True)
         self.tray_enabled_check.setChecked(True)
+        tl.addRow("Alert radius", self.notify_radius_spin)
         for w in (self.notify_warning_check, self.notify_watch_check, self.notify_advisories_check,
                   self.tray_enabled_check, self.minimize_to_tray_check, self.close_to_tray_check):
             tl.addRow(w)
@@ -314,6 +333,9 @@ class SettingsDialog(QDialog):
         self.notify_warning_check.setChecked(bool(attr("notify_warning", True)))
         self.notify_watch_check.setChecked(bool(attr("notify_watch", True)))
         self.notify_advisories_check.setChecked(bool(attr("notify_advisories", False)))
+        self.notify_radius_spin.setValue(float(attr("notify_radius_miles", 25.0) or 0.0))
+        self._set_combo_data(self.theme_combo, str(attr("theme", "obsidian") or "obsidian"))
+        self.auto_locate_check.setChecked(bool(attr("auto_locate", True)))
         self.tray_enabled_check.setChecked(bool(attr("tray_enabled", True)))
         self.minimize_to_tray_check.setChecked(bool(attr("minimize_to_tray", False)))
         self.close_to_tray_check.setChecked(bool(attr("close_to_tray", False)))
@@ -344,6 +366,9 @@ class SettingsDialog(QDialog):
             "notify_warning": bool(self.notify_warning_check.isChecked()),
             "notify_watch": bool(self.notify_watch_check.isChecked()),
             "notify_advisories": bool(self.notify_advisories_check.isChecked()),
+            "notify_radius_miles": float(self.notify_radius_spin.value()),
+            "theme": str(self.theme_combo.currentData() or "obsidian"),
+            "auto_locate": bool(self.auto_locate_check.isChecked()),
             "tray_enabled": bool(self.tray_enabled_check.isChecked()),
             "minimize_to_tray": bool(self.minimize_to_tray_check.isChecked()),
             "close_to_tray": bool(self.close_to_tray_check.isChecked()),
@@ -1756,6 +1781,8 @@ class MainWindow(QMainWindow):
         self._notified_alerts: set[tuple] = set()
         self._location_dialog: LocationDialog | None = None
         self._settings_dialog: SettingsDialog | None = None
+        self._watch_dialog = None
+        self._apply_current_theme()
         self._geo_jobs: set = set()
         self.setWindowTitle(f"{APP_NAME} — {APP_LONG_NAME}")
         self.setWindowIcon(logo_pixmap(128))
@@ -1854,6 +1881,13 @@ class MainWindow(QMainWindow):
         self.location_combo.setAccessibleName("Saved location switcher")
         self.location_combo.currentIndexChanged.connect(self._on_header_location_changed)
         loc_row.addWidget(self.location_combo)
+        self.watchlist_btn = QPushButton("Watch List")
+        self.watchlist_btn.setObjectName("watchListButton")
+        self.watchlist_btn.setProperty("role", "ghost")
+        self.watchlist_btn.setFixedHeight(28)
+        self.watchlist_btn.setToolTip("Compare saved locations side by side")
+        self.watchlist_btn.clicked.connect(self.open_watch_list)
+        loc_row.addWidget(self.watchlist_btn)
         self.locations_btn = QPushButton("Manage")
         self.locations_btn.setObjectName("locationsButton")
         self.locations_btn.setProperty("role", "ghost")
@@ -2626,6 +2660,27 @@ class MainWindow(QMainWindow):
         dialog.activateWindow()
         return dialog
 
+    def open_watch_list(self):
+        from .watch_list import WatchListDialog
+        dialog = WatchListDialog(self.state, self)
+        self._watch_dialog = dialog
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+        return dialog
+
+    def _apply_current_theme(self) -> None:
+        cfg = getattr(self.state, "config", None)
+        name = str(getattr(cfg, "theme", "obsidian") or "obsidian") if cfg is not None else "obsidian"
+        try:
+            from PySide6.QtWidgets import QApplication
+            from .theme import apply_theme
+            app = QApplication.instance()
+            if app is not None:
+                apply_theme(app, name)
+        except Exception:
+            pass
+
     def open_settings(self) -> SettingsDialog:
         cfg = getattr(self.state, "config", None)
         dialog = SettingsDialog(cfg, self)
@@ -2649,6 +2704,13 @@ class MainWindow(QMainWindow):
                 except Exception:
                     pass
             _safe_save_config(cfg)
+        self._apply_current_theme()
+        signals = getattr(self.state, "settingsChanged", None)
+        if signals is not None:
+            try:
+                signals.emit()
+            except Exception:
+                pass
         else:
             setter = getattr(self.state, "set_setting", None)
             if callable(setter):
@@ -2906,7 +2968,19 @@ class MainWindow(QMainWindow):
             temp = "No data"
         place = getattr(getattr(snap, "location", None), "label", None) or getattr(getattr(self.state, "place", None), "label", "")
         text = f" {place}" if place else ""
-        self.tray_icon.setToolTip(f"{APP_NAME} · {temp}{text} · {mode}")
+        cond = ""
+        if snap is not None and getattr(snap, "current", None) is not None:
+            cond = str(getattr(snap.current, "text_description", "") or "").strip()
+        alert_txt = ""
+        alerts = getattr(self.state, "alerts", None)
+        try:
+            current = list(alerts.current_alerts()) if alerts is not None else []
+        except Exception:
+            current = []
+        if current:
+            alert_txt = f" · {current[0].event}" + (f" (+{len(current) - 1})" if len(current) > 1 else "")
+        cond_txt = f" · {cond}" if cond else ""
+        self.tray_icon.setToolTip(f"{APP_NAME} · {temp}{cond_txt}{text} · {mode}{alert_txt}")
 
     # ---- alert notifications -------------------------------------------
     def _live_alerts_fresh(self) -> bool:

@@ -204,16 +204,101 @@ def _parse_rainviewer(payload: dict, *, now: datetime, limit: int) -> list[LiveR
     return frames
 
 
+def _frames_index_path(cache: Any = None) -> Path:
+    return cache_root(cache) / "live_frames_index.json"
+
+
+def save_cached_frames(frames: list[LiveRadarTileFrame], cache: Any = None) -> None:
+    """Persist the last successful live frame index for offline fallback."""
+    if not frames:
+        return
+    payload = {
+        "saved_at": datetime.now(timezone.utc).isoformat(),
+        "frames": [
+            {
+                "frame_id": f.frame_id,
+                "timestamp": f.timestamp.isoformat() if f.timestamp else None,
+                "url_template": f.url_template,
+                "source": f.source,
+                "label": f.label,
+                "layer": f.layer,
+                "is_forecast": f.is_forecast,
+                "host": f.host,
+                "tile_size": f.tile_size,
+                "attribution": f.attribution,
+            }
+            for f in frames
+        ],
+    }
+    path = _frames_index_path(cache)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _write_cache(path, json.dumps(payload).encode("utf-8"))
+    except Exception:
+        pass
+
+
+def load_cached_frames(cache: Any = None, *, limit: int = 0) -> list[LiveRadarTileFrame]:
+    """Load the last saved frame index and mark it explicitly as cached."""
+    path = _frames_index_path(cache)
+    raw = _read_cache(path, max_age_s=None)
+    if not raw:
+        return []
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return []
+    items = payload.get("frames") if isinstance(payload, dict) else None
+    if not isinstance(items, list):
+        return []
+    frames: list[LiveRadarTileFrame] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        try:
+            ts_raw = item.get("timestamp")
+            ts = datetime.fromisoformat(ts_raw) if ts_raw else None
+            if ts is not None and ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            frame = LiveRadarTileFrame(
+                frame_id=str(item.get("frame_id") or ""),
+                timestamp=ts,
+                url_template=str(item.get("url_template") or ""),
+                source=str(item.get("source") or "rainviewer"),
+                label=str(item.get("label") or "cached frame"),
+                layer=str(item.get("layer") or "reflectivity"),
+                is_forecast=bool(item.get("is_forecast", False)),
+                host=str(item.get("host") or ""),
+                tile_size=int(item.get("tile_size") or 256),
+                attribution=str(item.get("attribution") or "cached radar"),
+            )
+        except Exception:
+            continue
+        if not frame.frame_id:
+            continue
+        if "cached" not in frame.label.lower():
+            frame.label = f"{frame.label} · cached"
+        if "cached" not in frame.attribution.lower():
+            frame.attribution = f"{frame.attribution} (cached)"
+        frames.append(frame)
+    if limit and len(frames) > limit:
+        frames = frames[-limit:]
+    return frames
+
+
 def fetch_live_radar_frames(
     session: Any = None,
     now: datetime | None = None,
     cache: Any = None,
     limit: int = 18,
+    allow_cache: bool = True,
 ) -> list[LiveRadarTileFrame]:
     """Return live past + nowcast composite frames, or [] when unavailable.
 
     RainViewer is primary. If its index fails or has no frames, one IEM
-    composite frame is returned. Failures are explicit ([]), never fake data.
+    composite frame is returned. If the network is unavailable, the last
+    successful frame index is returned and labelled cached. Failures with no
+    cache are explicit ([]), never fake data.
     """
     now = now or datetime.now(timezone.utc)
     if now.tzinfo is None:
@@ -228,6 +313,7 @@ def fetch_live_radar_frames(
     except Exception:
         frames = []
     if frames:
+        save_cached_frames(frames, cache)
         return frames
 
     # IEM fallback: one current NEXRAD base-reflectivity composite frame.
@@ -242,7 +328,7 @@ def fetch_live_radar_frames(
         )
         if getattr(probe, "ok", False) or getattr(probe, "status_code", 0) == 200:
             when = now.replace(minute=(now.minute // 5) * 5, second=0, microsecond=0)
-            return [
+            frames = [
                 LiveRadarTileFrame(
                     frame_id=f"iem-{int(when.timestamp())}",
                     timestamp=when,
@@ -254,8 +340,12 @@ def fetch_live_radar_frames(
                     attribution="Iowa Environmental Mesonet / NOAA NEXRAD",
                 )
             ]
+            save_cached_frames(frames, cache)
+            return frames
     except Exception:
         pass
+    if allow_cache:
+        return load_cached_frames(cache, limit=limit)
     return []
 
 
@@ -310,7 +400,37 @@ def fetch_radar_tile_bytes(
             return content
     except Exception:
         pass
-    return b""
+    # Offline fallback: serve stale cached tile bytes rather than failing.
+    return _read_cache(path, max_age_s=None) or b""
+
+
+def cached_radar_tile_bytes(
+    frame: LiveRadarTileFrame,
+    x: int,
+    y: int,
+    z: int,
+    *,
+    cache: Any = None,
+) -> bytes:
+    """Read a cached radar tile without touching the network (b'' when absent)."""
+    url = _format_tile_url(frame.url_template, x, y, z)
+    digest = hashlib.sha1(url.encode("utf-8")).hexdigest()
+    path = (cache_root(cache) / "radar_tiles" / frame.source / f"{int(z)}" /
+            str(int(x)) / f"{int(y)}_{digest[:12]}.png")
+    return _read_cache(path, max_age_s=None) or b""
+
+
+def cached_basemap_tile_bytes(
+    x: int,
+    y: int,
+    z: int,
+    *,
+    style: str = "dark",
+    cache: Any = None,
+) -> bytes:
+    """Read a cached basemap tile without touching the network (b'' when absent)."""
+    root = cache_root(cache) / "basemap_tiles" / ("esri_dark" if style == "dark" else "osm") / f"{int(z)}" / str(int(x))
+    return _read_cache(root / f"{int(y)}.png", max_age_s=None) or b""
 
 
 def fetch_basemap_tile_bytes(
@@ -345,7 +465,8 @@ def fetch_basemap_tile_bytes(
                 return content
         except Exception:
             continue
-    return b""
+    # Offline fallback: serve any stale cached basemap tile.
+    return _read_cache(path, max_age_s=None) or b""
 
 
 # ---------------------------------------------------------------------------
@@ -520,8 +641,12 @@ __all__ = [
     "alert_severity_color",
     "bearing_deg",
     "cache_root",
+    "cached_basemap_tile_bytes",
+    "cached_radar_tile_bytes",
     "fetch_basemap_tile_bytes",
     "fetch_live_radar_frames",
+    "load_cached_frames",
+    "save_cached_frames",
     "fetch_radar_tile_bytes",
     "find_alert_at",
     "frames_to_json",

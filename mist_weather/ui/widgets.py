@@ -1792,23 +1792,11 @@ def _is_sample_location(loc) -> bool:
 
 
 def location_entries(state) -> list:
-    """Saved locations, built-in places and the active place, in one order."""
-    entries: list = []
-    seen: set[str] = set()
-    for loc in list(getattr(state, "saved_locations", []) or []):
-        lid = getattr(loc, "id", "")
-        if lid and lid not in seen:
-            entries.append(loc)
-            seen.add(lid)
-    for place in list(getattr(state, "places", []) or []):
-        pid = getattr(place, "id", "")
-        if pid and pid not in seen:
-            entries.append(place)
-            seen.add(pid)
+    """Only the active location; no built-in sample or saved-city list."""
     current = getattr(state, "place", None)
-    if current is not None and getattr(current, "id", "") not in seen:
-        entries.append(current)
-    return entries
+    if current is None or not getattr(current, "id", "") or _is_sample_location(current):
+        return []
+    return [current]
 
 
 def location_display(loc) -> tuple[str, str]:
@@ -1840,7 +1828,7 @@ def populate_location_combo(combo: QComboBox, state) -> None:
             combo.setItemData(i, tip, Qt.ToolTipRole)
             if lid == current_id:
                 wanted = i
-        if wanted < 0 and current is not None:
+        if wanted < 0 and current is not None and not _is_sample_location(current):
             text, tip = location_display(current)
             combo.addItem(text, current_id)
             combo.setItemData(combo.count() - 1, tip, Qt.ToolTipRole)

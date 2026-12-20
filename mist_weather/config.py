@@ -24,16 +24,17 @@ CONFIG_FILENAME = "config.json"
 _STR_FIELDS = {
     "home_location_id", "active_location_id", "units", "temperature_unit", "wind_unit",
     "pressure_unit", "distance_unit", "precip_unit", "ai_provider", "ai_base_url", "ai_model",
-    "active_dry_window_preset", "window_geometry", "last_place_id",
+    "active_dry_window_preset", "window_geometry", "last_place_id", "theme",
 }
 _INT_FIELDS = {
     "version", "poll_alerts_seconds", "poll_radar_seconds", "poll_forecast_seconds",
     "window_width", "window_height", "window_x", "window_y",
 }
-_FLOAT_FIELDS = {"ai_timeout"}
+_FLOAT_FIELDS = {"ai_timeout", "notify_radius_miles", "radar_loop_speed"}
 _BOOL_FIELDS = {
     "offline", "ai_enabled", "tray_enabled", "minimize_to_tray", "close_to_tray",
     "notify_watch", "notify_warning", "notify_advisories", "window_maximized",
+    "auto_locate",
 }
 
 

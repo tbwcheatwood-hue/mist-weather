@@ -316,14 +316,45 @@ def _gate_spacing_km(spacing_byte: int, mtype: int) -> float:
     return 1.0
 
 
-def _decode_msg31(msg: bytes) -> dict | None:
-    """Decode one Message 31 radial. Returns None if it has no reflectivity block.
+PRODUCT_REFLECTIVITY = "reflectivity"
+PRODUCT_VELOCITY = "velocity"
+_PRODUCT_BLOCKS = {
+    PRODUCT_REFLECTIVITY: (b"DREF", "reflectivity"),
+    PRODUCT_VELOCITY: (b"DVEL", "velocity"),
+}
+
+
+def normalize_radar_product(product: Any) -> str:
+    """Return ``reflectivity`` or ``velocity``; reject anything else."""
+    text = str(product or PRODUCT_REFLECTIVITY).strip().lower()
+    if text in {"reflectivity", "ref", "dbz"}:
+        return PRODUCT_REFLECTIVITY
+    if text in {"velocity", "vel", "base_velocity", "base velocity", "mps"}:
+        return PRODUCT_VELOCITY
+    raise ValueError(f"Unsupported radar product: {product!r} (use 'reflectivity' or 'velocity')")
+
+
+def _decode_msg31(msg: bytes, product: str = PRODUCT_REFLECTIVITY) -> dict | None:
+    """Decode one Message 31 radial for one product. Returns None if the block is absent.
 
     Layout (WSR-88D ICD / Archive II): 16-byte message header (12-byte common
     header + segment count/number), then the 32-byte Message 31 data header at
     offset 16, then ``num_data_blks`` 4-byte block pointers relative to offset
-    16. Digital reflectivity is the block whose 4-byte signature is ``DREF``.
+    16. Digital reflectivity uses the ``DREF`` block; digital base velocity
+    uses the ``DVEL`` block. Both blocks share the same header layout:
+    signature (+0), reserved (+4), gate count (+8, u16), first gate metres
+    (+10, u16), gate width metres (+12, u16), word size (+19, u8), scale
+    (+20, f32), offset (+24, f32), then gate data from +28 (8-bit or big-endian
+    16-bit). Raw 0 = below threshold/missing and raw 1 = range folded.
+    Reflectivity is calibrated to dBZ; velocity is calibrated to m/s.
     """
+    if len(msg) < 48:
+        return None
+    try:
+        product = normalize_radar_product(product)
+    except ValueError:
+        return None
+    block_sig, value_key = _PRODUCT_BLOCKS[product]
     if len(msg) < 48:
         return None
     try:
@@ -348,7 +379,7 @@ def _decode_msg31(msg: bytes) -> dict | None:
             ptr = int.from_bytes(msg[p:p + 4], "big")
             if ptr:
                 pointers.append(ptr)
-        refl: np.ndarray | None = None
+        values: np.ndarray | None = None
         gate_count = 0
         first_gate_km = 2.125
         gate_width_km = _gate_spacing_km(radial_spacing, 31)
@@ -366,7 +397,7 @@ def _decode_msg31(msg: bytes) -> dict | None:
                 except Exception:
                     pass
                 continue
-            if sig != b"DREF" or bstart + 28 > len(msg):
+            if sig != block_sig or bstart + 28 > len(msg):
                 continue
             gate_count = int.from_bytes(msg[bstart + 8:bstart + 10], "big")
             first_gate_m = int.from_bytes(msg[bstart + 10:bstart + 12], "big")
@@ -374,10 +405,8 @@ def _decode_msg31(msg: bytes) -> dict | None:
             word_size = msg[bstart + 19]
             scale = struct.unpack(">f", msg[bstart + 20:bstart + 24])[0]
             offset = struct.unpack(">f", msg[bstart + 24:bstart + 28])[0]
-            if not scale:
-                scale = 2.0
-            if not offset:
-                offset = 66.0
+            if not (math.isfinite(scale) and math.isfinite(offset)) or not scale:
+                return None
             if word_size not in (8, 16):
                 word_size = 8 if gate_count <= len(msg) - (bstart + 28) else 16
             start = bstart + 28
@@ -391,9 +420,13 @@ def _decode_msg31(msg: bytes) -> dict | None:
             if count <= 0:
                 continue
             valid = raw >= 2  # 0 = below threshold / missing, 1 = range folded
-            dbz = (raw - float(offset)) / float(scale)
-            dbz = np.where(valid, np.clip(dbz, -35.0, 95.0), np.nan).astype(np.float32)
-            refl = dbz
+            scaled = (raw - float(offset)) / float(scale)
+            if product == PRODUCT_VELOCITY:
+                # Base velocity is Nyquist-limited; keep the calibrated m/s value
+                # inside a generous physical range and mask below-threshold/folded gates.
+                values = np.where(valid, np.clip(scaled, -100.0, 100.0), np.nan).astype(np.float32)
+            else:
+                values = np.where(valid, np.clip(scaled, -35.0, 95.0), np.nan).astype(np.float32)
             gate_count = count
             if first_gate_m > 0:
                 first_gate_km = first_gate_m / 1000.0
@@ -402,7 +435,7 @@ def _decode_msg31(msg: bytes) -> dict | None:
             if not (math.isfinite(first_gate_km) and math.isfinite(gate_width_km)) or gate_width_km <= 0.0:
                 return None
             break
-        if refl is None or not np.any(np.isfinite(refl)):
+        if values is None or not np.any(np.isfinite(values)):
             return None
         return {
             "azimuth": float(azimuth) % 360.0,
@@ -410,7 +443,7 @@ def _decode_msg31(msg: bytes) -> dict | None:
             "gate_spacing_km": float(gate_width_km),
             "first_gate_km": float(first_gate_km),
             "gate_count": int(gate_count),
-            "reflectivity": refl,
+            value_key: values,
             "radial_status": int(radial_status),
             "vcp": vcp_val,
         }
@@ -450,14 +483,15 @@ def _decode_msg1(msg: bytes) -> dict | None:
         return None
 
 
-def _parse_radials(data: bytes) -> list[dict]:
+def _parse_radials(data: bytes, product: str = PRODUCT_REFLECTIVITY) -> list[dict]:
+    product = normalize_radar_product(product)
     radials: list[dict] = []
     for buf in _decompress_archive(data):
         for msg in _split_messages(buf):
             mtype = msg[3] if len(msg) > 3 else -1
             if mtype == 31:
-                radial = _decode_msg31(msg)
-            elif mtype == 1:
+                radial = _decode_msg31(msg, product)
+            elif mtype == 1 and product == PRODUCT_REFLECTIVITY:
                 radial = _decode_msg1(msg)
             else:
                 radial = None
@@ -491,7 +525,12 @@ def _radials_to_volume(
     nz: int,
     z_min_km: float,
     z_max_km: float,
+    product: str = PRODUCT_REFLECTIVITY,
 ) -> LiveVolumeScan:
+    product = normalize_radar_product(product)
+    value_key = "velocity" if product == PRODUCT_VELOCITY else "reflectivity"
+    product_label = "base velocity" if product == PRODUCT_VELOCITY else "reflectivity"
+    units = "m/s" if product == PRODUCT_VELOCITY else "dBZ"
     lat0, lon0 = float(site.lat), float(site.lon)
     site_elev_m = float(site.elevation_m or 0.0)
     half_lat = min(4.0, max_range_km / 111.32)
@@ -527,8 +566,8 @@ def _radials_to_volume(
     radials = valid_radials
     if not radials:
         raise LiveNexradDecodeError(
-            f"{station_id} volume has no usable reflectivity radials in coverage (clear air, maintenance or malformed data).",
-            kind="clear_air",
+            f"{station_id} volume has no usable {product_label} radials in coverage (clear air, maintenance or malformed data).",
+            kind="product_unavailable" if product == PRODUCT_VELOCITY else "clear_air",
             station_id=station_id,
         )
 
@@ -564,7 +603,9 @@ def _radials_to_volume(
         if not (-5.0 <= elev <= 90.0):
             continue
         az_deg %= 360.0
-        vals = np.asarray(radial["reflectivity"], dtype=np.float32)
+        if value_key not in radial:
+            continue
+        vals = np.asarray(radial.get(value_key), dtype=np.float32)
         if vals.ndim != 1 or vals.size == 0:
             continue
         si = sweep_index.get(round(elev, 1), 0)
@@ -594,12 +635,20 @@ def _radials_to_volume(
         ix, iy, iz = ix[ok], iy[ok], iz[ok]
         g_val = g_val[ok]
         g_range = g_range[ok]
-        # Equal-coordinate duplicates within one radial: keep the strongest.
+        # Equal-coordinate duplicates within one radial: keep the strongest
+        # reflectivity gate; velocity keeps the gate nearest the radar but
+        # the cross-radial write loop below decides where values collide.
         order = np.argsort(g_val)
         ix, iy, iz = ix[order], iy[order], iz[order]
         g_val, g_range = g_val[order], g_range[order]
         for x, y, z, v, r in zip(ix.tolist(), iy.tolist(), iz.tolist(), g_val.tolist(), g_range.tolist()):
-            if quality[z, y, x] == QUALITY_GATE and dbz[z, y, x] >= v:
+            if product == PRODUCT_VELOCITY:
+                # Velocity is not a "strongest echo" product: keep the first
+                # measured gate that lands on a voxel (lowest tilt is processed
+                # first) instead of letting the largest speed overwrite it.
+                if quality[z, y, x] == QUALITY_GATE:
+                    continue
+            elif quality[z, y, x] == QUALITY_GATE and dbz[z, y, x] >= v:
                 continue
             dbz[z, y, x] = v
             quality[z, y, x] = QUALITY_GATE
@@ -609,26 +658,41 @@ def _radials_to_volume(
 
     if not np.any(quality == QUALITY_GATE):
         raise LiveNexradDecodeError(
-            f"{station_id} volume has no reflectivity gates in coverage (clear air, maintenance or unsupported encoding).",
-            kind="clear_air",
+            f"{station_id} volume has no {product_label} gates in coverage (clear air, maintenance or unsupported encoding).",
+            kind="product_unavailable" if product == PRODUCT_VELOCITY else "clear_air",
             station_id=station_id,
         )
 
-    # Column-maximum composite; keep the strongest gate's sweep.
-    safe = np.where(quality == QUALITY_GATE, dbz, -np.inf)
-    best_z = np.argmax(safe, axis=0)
-    any_gate = np.any(quality == QUALITY_GATE, axis=0)
+    # Column composite: strongest gate for reflectivity; lowest-level gate for
+    # velocity so the map shows the value nearest the ground. Keep that gate's sweep.
+    if product == PRODUCT_VELOCITY:
+        gate_mask = quality == QUALITY_GATE
+        has_gate = np.any(gate_mask, axis=0)
+        best_z = np.where(has_gate, np.argmax(gate_mask, axis=0), 0)
+    else:
+        safe = np.where(quality == QUALITY_GATE, dbz, -np.inf)
+        best_z = np.argmax(safe, axis=0)
+        has_gate = np.any(quality == QUALITY_GATE, axis=0)
     comp = np.full((ny, nx), np.nan, dtype=np.float32)
     comp_q = np.zeros((ny, nx), dtype=np.uint8)
     comp_s = np.full((ny, nx), -1, dtype=np.int16)
-    ys, xs = np.nonzero(any_gate)
+    ys, xs = np.nonzero(has_gate)
     for y, x in zip(ys.tolist(), xs.tolist()):
         z = int(best_z[y, x])
         comp[y, x] = dbz[z, y, x]
         comp_q[y, x] = QUALITY_GATE
         comp_s[y, x] = gate_sw[z, y, x]
 
-    frame_id = f"live-{station_id}-{scan_time:%Y%m%d%H%M%S}"
+    if product == PRODUCT_VELOCITY:
+        frame_id = (f"live-{station_id}-{scan_time:%Y%m%d%H%M%S}" if is_live
+                    else f"archive-{station_id}-{scan_time:%Y%m%d%H%M%S}") + "-vel"
+        provenance_product = "Super-resolution base velocity (digital, V06)"
+        method = "pure-Python Level II DVEL radial gate splat onto regular lat/lon/height grid"
+    else:
+        frame_id = (f"live-{station_id}-{scan_time:%Y%m%d%H%M%S}" if is_live
+                    else f"archive-{station_id}-{scan_time:%Y%m%d%H%M%S}")
+        provenance_product = "Super-resolution reflectivity (digital, V06)"
+        method = "pure-Python Level II radial gate splat onto regular lat/lon/height grid"
     scan = RadarScan(
         frame_id=frame_id,
         station=station_id,
@@ -637,16 +701,16 @@ def _radials_to_volume(
         elevation_m=site_elev_m,
         scan_time=scan_time,
         volume_id=f"{station_id}-{scan_time:%Y%m%d%H%M%S}",
-        product="reflectivity",
+        product=product,
         mode="live" if is_live else "replay",
         sweeps=sweeps,
         source_ids=[source_key or frame_id],
         provenance=DataProvenance(
             source_id=source_key or source_url or frame_id,
             source="NOAA NEXRAD Level II (Unidata public S3 mirror)",
-            product="Super-resolution reflectivity (digital, V06)",
+            product=provenance_product,
             coverage=f"{station_name or station_id} live volume, {max_range_km:.0f} km box",
-            units="dBZ",
+            units=units,
             valid_time=scan_time,
             fetch_time=datetime.now(timezone.utc),
             mode="live" if is_live else "replay",
@@ -667,8 +731,8 @@ def _radials_to_volume(
         dx_km=dx_km, dy_km=dy_km, dz_km=dz_km,
         dbz=dbz, quality=quality,
         gate_azimuth_deg=gate_az, gate_range_km=gate_rng, gate_sweep=gate_sw,
-        composite_dbz=comp, composite_quality=comp_q, composite_source_sweep=comp_s,
-        method="pure-Python Level II radial gate splat onto regular lat/lon/height grid",
+        composite_dbz=comp,         composite_quality=comp_q, composite_source_sweep=comp_s,
+        method=method,
     )
     return LiveVolumeScan(
         volume=volume,
@@ -681,7 +745,8 @@ def _radials_to_volume(
         source_url=source_url,
         is_fallback_composite=False,
         status="ok",
-        detail=f"{len(radials)} radials · {len(sweeps)} elevation sweeps · {int(np.sum(quality == QUALITY_GATE))} measured voxels",
+        detail=(f"{len(radials)} radials · {len(sweeps)} elevation sweeps · "
+                f"{int(np.sum(quality == QUALITY_GATE))} measured voxels · {product} ({units})"),
     )
 
 
@@ -702,20 +767,31 @@ def decode_level2_bytes(
     nz: int = 28,
     z_min_km: float = 0.5,
     z_max_km: float = 18.0,
+    product: str = PRODUCT_REFLECTIVITY,
 ) -> LiveVolumeScan:
-    """Decode raw Level II bytes into a LiveVolumeScan (or raise a typed error)."""
+    """Decode raw Level II bytes into a LiveVolumeScan (or raise a typed error).
+
+    ``product`` selects ``reflectivity`` (DREF, dBZ) or ``velocity`` (DVEL, m/s).
+    A missing or empty product raises ``LiveNexradDecodeError``; the decoder
+    never substitutes one product for another.
+    """
     station = (station_id or "").strip().upper()
+    try:
+        product = normalize_radar_product(product)
+    except ValueError as exc:
+        raise LiveNexradDecodeError(str(exc), kind="unsupported_product", station_id=station) from exc
+    product_label = "base velocity" if product == PRODUCT_VELOCITY else "reflectivity"
     site = site or RadarSite(station, station, 35.333, -97.278, 369.0, "OK")
     try:
-        radials = _parse_radials(data)
+        radials = _parse_radials(data, product)
     except LiveNexradDecodeError:
         raise
     except Exception as exc:  # noqa: BLE001
         raise LiveNexradDecodeError(f"Could not decode {station} Level II volume: {exc}", station_id=station) from exc
     if not radials:
         raise LiveNexradDecodeError(
-            f"{station} volume contained no supported reflectivity radials (clear air, maintenance or unsupported format).",
-            kind="clear_air",
+            f"{station} volume contained no supported {product_label} radials (clear air, maintenance or unsupported format).",
+            kind="product_unavailable" if product == PRODUCT_VELOCITY else "clear_air",
             station_id=station,
         )
     # Scan time: prefer the requested/key time, else newest radial timestamp, else now.
@@ -735,6 +811,7 @@ def decode_level2_bytes(
         max_range_km=max_range_km,
         nx=nx, ny=ny, nz=nz,
         z_min_km=z_min_km, z_max_km=z_max_km,
+        product=product,
     )
 
 
@@ -751,15 +828,17 @@ def fetch_live_volume(
     timeout: float = 20.0,
     now: datetime | None = None,
     site: RadarSite | None = None,
+    product: str = PRODUCT_REFLECTIVITY,
     **decode_kwargs: Any,
 ) -> LiveVolumeScan:
-    """Fetch, cache and decode the latest live volume for a station."""
+    """Fetch, cache and decode the latest live volume for a station and product."""
+    product = normalize_radar_product(product)
     path, key, url, scan_time = fetch_latest_level2_file(
         station_id, cache_dir=cache_dir, session=session, timeout=timeout, now=now,
     )
     return decode_level2_file(
         path, station_id.upper(), site=site, is_live=True, source_key=key, source_url=url,
-        scan_time=scan_time, **decode_kwargs,
+        scan_time=scan_time, product=product, **decode_kwargs,
     )
 
 
@@ -774,12 +853,16 @@ def make_test_volume(
     ny: int = 56,
     nz: int = 20,
     max_range_km: float = 120.0,
+    product: str = PRODUCT_REFLECTIVITY,
 ) -> LiveVolumeScan:
     """Build a deterministic synthetic volume using the live grid contract.
 
     Used by tests and offline UI injection; this is synthetic data and is only
     returned when a caller explicitly asks for it, never as a live fallback.
+    With ``product="velocity"`` the synthetic storm has a realistic inbound /
+    outbound velocity couplet (values in m/s, negative inbound west of the core).
     """
+    product = normalize_radar_product(product)
     station = (station_id or "KTLX").strip().upper()
     site = site or RadarSite(station, station, 35.333, -97.278, 369.0, "OK")
     when = scan_time or datetime(2026, 6, 19, 12, 0, tzinfo=timezone.utc)
@@ -800,20 +883,31 @@ def make_test_volume(
             probe = np.exp(-((ranges - 48.0) / 18.0) ** 2) * np.exp(-(d_az / 22.0) ** 2)
             echo = (probe > 0.08) | (ring > 0.2)
             dbz[echo] = np.clip(val[echo], 5.0, 72.0).astype(np.float32)
-            radials.append({
+            radial = {
                 "azimuth": float(az % 360),
                 "elevation": float(elev),
                 "gate_spacing_km": gw,
                 "gate_count": gate_count,
-                "reflectivity": dbz,
                 "radial_status": 0,
                 "message_time": when,
-            })
+            }
+            if product == PRODUCT_VELOCITY:
+                # Inbound (negative) on the west side of the core, outbound
+                # (positive) on the east side: a classic rotating mesocyclone.
+                vel = np.full(gate_count, np.nan, dtype=np.float32)
+                couplet = np.exp(-((ranges - 48.0) / 16.0) ** 2) * np.exp(-((d_az + 2.0) / 20.0) ** 2)
+                sign = -np.tanh((d_az - 2.0) / 6.0)  # west (d_az<0) -> negative inbound
+                v = 34.0 * couplet * sign - (elev - 0.5) * 1.5
+                vel[echo] = np.clip(v[echo], -60.0, 60.0).astype(np.float32)
+                radial["velocity"] = vel
+            else:
+                radial["reflectivity"] = dbz
+            radials.append(radial)
     scan = _radials_to_volume(
         radials, station_id=station, site=site, scan_time=when, is_live=is_live,
         station_name=site.name, source_key=f"TEST-{station}-{when:%Y%m%d%H%M%S}",
         source_url="", max_range_km=max_range_km, nx=nx, ny=ny, nz=nz,
-        z_min_km=0.5, z_max_km=18.0,
+        z_min_km=0.5, z_max_km=18.0, product=product,
     )
     scan.vcp = vcp
     scan.volume.scan.vcp = vcp
@@ -840,6 +934,8 @@ def next_nearest_site(
 __all__ = [
     "LiveNexradDecodeError",
     "LiveNexradError",
+    "PRODUCT_REFLECTIVITY",
+    "PRODUCT_VELOCITY",
     "S3_BUCKET_URL",
     "decode_level2_bytes",
     "decode_level2_file",
@@ -848,4 +944,5 @@ __all__ = [
     "find_latest_level2_key",
     "make_test_volume",
     "next_nearest_site",
+    "normalize_radar_product",
 ]

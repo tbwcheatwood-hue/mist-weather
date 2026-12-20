@@ -37,7 +37,14 @@ from ..contracts import (
     QUALITY_NONE,
     StormCellTrack,
 )
-from ..radar.colormap import colorbar_stops_hex, legend_entries
+from ..radar.colormap import (
+    PRODUCT_VELOCITY,
+    colorbar_stops_for_product,
+    legend_ticks_for_product,
+    product_title_units,
+    radar_product,
+    velocity_to_rgb,
+)
 from ..radar.storm_cells import destination_point, format_cell_badge
 from . import (
     AMBER,
@@ -90,17 +97,26 @@ def slice_rgba_axis(volume: DerivedVolume, fraction: float, *, axis: str = "lat"
         quality = np.asarray(volume.quality[:, iy, :], dtype=np.uint8)
     from ..radar.colormap import dbz_to_rgb
 
-    rgb = dbz_to_rgb(dbz, accessible=False)
-    rgba = np.zeros(dbz.shape + (4,), dtype=np.uint8)
-    rgba[..., :3] = rgb
-    strength = np.clip((np.nan_to_num(dbz, nan=-30.0) + 5.0) / 18.0, 0.30, 1.0)
-    alpha = np.where(quality == QUALITY_GATE, 0.95, np.where(quality == QUALITY_GRIDDED, 0.66, 0.0)) * strength
+    product = radar_product(volume)
+    if product == PRODUCT_VELOCITY:
+        rgb = velocity_to_rgb(dbz)
+        rgba = np.zeros(dbz.shape + (4,), dtype=np.uint8)
+        rgba[..., :3] = rgb
+        strength = np.clip(0.55 + np.abs(np.nan_to_num(dbz, nan=0.0)) / 70.0, 0.55, 1.0)
+        alpha = np.where(quality == QUALITY_GATE, 0.94, np.where(quality == QUALITY_GRIDDED, 0.62, 0.0)) * strength
+    else:
+        rgb = dbz_to_rgb(dbz, accessible=False)
+        rgba = np.zeros(dbz.shape + (4,), dtype=np.uint8)
+        rgba[..., :3] = rgb
+        strength = np.clip((np.nan_to_num(dbz, nan=-30.0) + 5.0) / 18.0, 0.30, 1.0)
+        alpha = np.where(quality == QUALITY_GATE, 0.95, np.where(quality == QUALITY_GRIDDED, 0.66, 0.0)) * strength
     rgba[..., 3] = np.clip(alpha * 255.0, 0, 255).astype(np.uint8)
     if cinematic:
         lift = rgba[..., :3].astype(np.float32) * np.array([1.08, 1.02, 0.94], dtype=np.float32)
         rgba[..., :3] = np.clip(lift, 0, 255).astype(np.uint8)
     rgba[quality == QUALITY_NONE, :] = 0
-    if threshold_dbz is not None and threshold_dbz > -900.0:
+    # The dBZ threshold only applies to reflectivity; velocity is not a strength.
+    if product != PRODUCT_VELOCITY and threshold_dbz is not None and threshold_dbz > -900.0:
         below = np.isfinite(dbz) & (dbz < float(threshold_dbz))
         rgba[below, 3] = 0
     return np.ascontiguousarray(rgba)
@@ -611,7 +627,7 @@ class FallbackSliceWidget(QWidget):
         else:
             lat0 = slice_latitude(vol, self._slice_fraction)
             plane_txt = f"SLICE  {lat0:.3f}°N   ·   EAST–WEST VERTICAL PLANE"
-        if self._threshold_dbz > -900.0:
+        if self._threshold_dbz > -900.0 and radar_product(vol) != PRODUCT_VELOCITY:
             plane_txt += f"   ·   ≥ {self._threshold_dbz:g} dBZ"
         p.drawText(rect.left() + 8, rect.top() + 16, plane_txt)
         if self._rhi_clip:
@@ -702,7 +718,9 @@ class FallbackSliceWidget(QWidget):
         p.setPen(QColor(MUTED))
         vol = self._volume
         station = (vol.scan.station if vol is not None else "KTLX")
-        p.drawText(18, 46, f"{station} reflectivity · dBZ · click the slice to inspect · drag the amber slice base to move it")
+        product = radar_product(vol)
+        title, units = product_title_units(product)
+        p.drawText(18, 46, f"{station} {title.lower()} · {units} · click the slice to inspect · drag the amber slice base to move it")
         # Top status chips for lightning and tracked cells.
         chips: list[tuple[str, str]] = []
         if self._show_lightning and self._lightning_strikes:
@@ -741,21 +759,23 @@ class FallbackSliceWidget(QWidget):
         p.restore()
 
     def _paint_legend(self, p: QPainter, w: int, h: int) -> None:
-        # Matching 10-75 dBZ vertical dark-mode colorbar with smooth stops.
-        stops = colorbar_stops_hex()
+        # Product-aware vertical colorbar: dBZ reflectivity or m/s base velocity.
+        product = radar_product(self._volume)
+        title, units = product_title_units(product)
+        stops = colorbar_stops_for_product(product)
         bar_top = max(76.0, h * 0.2)
         bar_h = max(80.0, min(260.0, h - bar_top - 80.0))
         x = w - 80.0
         f = QFont(); f.setPointSize(8); f.setBold(True); p.setFont(f)
         p.setPen(QColor(TEXT))
-        p.drawText(int(x - 10), int(bar_top - 24), "Reflectivity")
+        p.drawText(int(x - 10), int(bar_top - 24), title)
         f2 = QFont(); f2.setPointSize(8); p.setFont(f2)
         p.setPen(QColor(MUTED))
-        p.drawText(int(x - 10), int(bar_top - 10), "dBZ")
+        p.drawText(int(x - 10), int(bar_top - 10), units)
         grad = QLinearGradient(0, bar_top, 0, bar_top + bar_h)
-        lo_dbz, hi_dbz = stops[0][0], stops[-1][0]
-        for dbz_value, hex_color in stops:
-            t = 1.0 - (dbz_value - lo_dbz) / max(1e-6, hi_dbz - lo_dbz)
+        lo_val, hi_val = stops[0][0], stops[-1][0]
+        for value, hex_color in stops:
+            t = 1.0 - (value - lo_val) / max(1e-6, hi_val - lo_val)
             grad.setColorAt(max(0.0, min(1.0, t)), QColor(hex_color))
         p.setPen(Qt.NoPen)
         p.setBrush(QBrush(grad))
@@ -764,8 +784,8 @@ class FallbackSliceWidget(QWidget):
         p.setPen(QPen(QColor(148, 178, 212, 80), 1.0))
         p.drawRoundedRect(QRectF(x, bar_top, 14.0, bar_h), 2.0, 2.0)
         p.setPen(QColor(TEXT))
-        for tick in (10, 20, 30, 40, 50, 60, 75):
-            t = 1.0 - (tick - lo_dbz) / max(1e-6, hi_dbz - lo_dbz)
+        for tick in legend_ticks_for_product(product):
+            t = 1.0 - (tick - lo_val) / max(1e-6, hi_val - lo_val)
             yy = bar_top + max(0.0, min(1.0, t)) * bar_h
             p.drawText(int(x + 20), int(yy + 3), str(tick))
 

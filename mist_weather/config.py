@@ -34,7 +34,8 @@ _FLOAT_FIELDS = {"ai_timeout", "notify_radius_miles", "radar_loop_speed"}
 _BOOL_FIELDS = {
     "offline", "ai_enabled", "tray_enabled", "minimize_to_tray", "close_to_tray",
     "notify_watch", "notify_warning", "notify_advisories", "window_maximized",
-    "auto_locate",
+    "auto_locate", "notify_forecast", "notify_forecast_rain", "notify_forecast_wind",
+    "notify_forecast_temp", "notify_forecast_storm",
 }
 
 

@@ -596,6 +596,11 @@ class AppConfig:
     notify_watch: bool = True
     notify_warning: bool = True
     notify_advisories: bool = False
+    notify_forecast: bool = True
+    notify_forecast_rain: bool = True
+    notify_forecast_wind: bool = True
+    notify_forecast_temp: bool = True
+    notify_forecast_storm: bool = True
     dry_window_presets: list[DryWindowPreset] = field(default_factory=default_dry_window_presets)
     active_dry_window_preset: str = "Yard / Mowing"
     window_geometry: str = ""           # base64 Qt saveGeometry() payload
@@ -615,6 +620,27 @@ class AppConfig:
             provider=self.ai_provider, base_url=self.ai_base_url, model=self.ai_model,
             timeout=self.ai_timeout,
         )
+
+
+@dataclass
+class ForecastNotice:
+    """One deterministic, forecast-derived heads-up notice for a saved place.
+
+    Forecast notices are not official NWS warnings. They come only from the
+    forecast periods MIST fetched; missing values never count as dry or calm.
+    """
+
+    key: str
+    kind: str                     # rain_onset | wind_shift | temperature_drop | storm_risk
+    headline: str
+    detail: str
+    severity: str = "info"        # info | caution | warning
+    place_id: str = ""
+    place_name: str = ""
+    valid_time: datetime | None = None
+    fetched_at: datetime | None = None
+    source: str = ""
+    mode: str = "live"
 
 
 # ---------------------------------------------------------------------------

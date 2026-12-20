@@ -233,65 +233,79 @@ def _dbz_qcolor(dbz: float, accessible: bool = False) -> QColor:
     return QColor("#38bdf8")
 
 
-def _geometry_points(geometry: dict | None) -> list[tuple[float, float]]:
-    """Return (lat, lon) points for GeoJSON Polygon / MultiPolygon geometry."""
-    if not isinstance(geometry, dict):
-        return []
-    gtype = geometry.get("type")
-    coords = geometry.get("coordinates")
-    if not isinstance(coords, list):
-        return []
+def _ring_latlon(ring: object) -> list[tuple[float, float]] | None:
+    """Convert one GeoJSON ring to finite (lat, lon) points, or None if invalid."""
+    if not isinstance(ring, list) or len(ring) < 3:
+        return None
     pts: list[tuple[float, float]] = []
-    try:
-        if gtype == "Polygon":
-            for ring in coords:
-                for lon, lat in ((p[0], p[1]) for p in ring):
-                    pts.append((float(lat), float(lon)))
-        elif gtype == "MultiPolygon":
-            for poly in coords:
-                for ring in poly:
-                    for lon, lat in ((p[0], p[1]) for p in ring):
-                        pts.append((float(lat), float(lon)))
-    except (TypeError, ValueError, IndexError):
-        return []
+    for pos in ring:
+        try:
+            lon, lat = float(pos[0]), float(pos[1])
+        except (TypeError, ValueError, IndexError):
+            return None
+        if not (math.isfinite(lat) and math.isfinite(lon)):
+            return None
+        pts.append((lat, lon))
     return pts
 
 
-def geometry_to_path(geometry: dict | None, project: Callable[[float, float], QPointF]) -> QPainterPath:
-    """Build a screen-space QPainterPath from GeoJSON Polygon/MultiPolygon.
-
-    ``project`` takes (lat, lon) and returns a QPointF. Unknown or empty geometry
-    returns an empty path. Rings are closed; holes use the odd-even fill rule.
-    """
-    path = QPainterPath()
-    path.setFillRule(Qt.OddEvenFill)
+def _geometry_rings(geometry: dict | None) -> list[list[tuple[float, float]]]:
+    """Valid (lat, lon) rings for GeoJSON Polygon / MultiPolygon geometry."""
     if not isinstance(geometry, dict):
-        return path
+        return []
     gtype = geometry.get("type")
     coords = geometry.get("coordinates")
     if not isinstance(coords, list):
-        return path
+        return []
     polygons: list = []
     if gtype == "Polygon":
         polygons = [coords]
     elif gtype == "MultiPolygon":
         polygons = coords
     else:
-        return path
+        return []
+    rings: list[list[tuple[float, float]]] = []
     for poly in polygons:
         if not isinstance(poly, list):
             continue
         for ring in poly:
-            if not isinstance(ring, list) or len(ring) < 3:
-                continue
-            try:
-                first = ring[0]
-                path.moveTo(project(float(first[1]), float(first[0])))
-                for pos in ring[1:]:
-                    path.lineTo(project(float(pos[1]), float(pos[0])))
-                path.closeSubpath()
-            except (TypeError, ValueError, IndexError):
-                continue
+            pts = _ring_latlon(ring)
+            if pts is not None:
+                rings.append(pts)
+    return rings
+
+
+def has_polygon_geometry(geometry: dict | None) -> bool:
+    """True only when the geometry can draw a polygon (not a Point or empty)."""
+    return bool(_geometry_rings(geometry))
+
+
+def _geometry_points(geometry: dict | None) -> list[tuple[float, float]]:
+    """Return (lat, lon) points for GeoJSON Polygon / MultiPolygon geometry."""
+    pts: list[tuple[float, float]] = []
+    for ring in _geometry_rings(geometry):
+        pts.extend(ring)
+    return pts
+
+
+def geometry_to_path(geometry: dict | None, project: Callable[[float, float], QPointF]) -> QPainterPath:
+    """Build a screen-space QPainterPath from GeoJSON Polygon/MultiPolygon.
+
+    ``project`` takes (lat, lon) and returns a QPointF. Unknown, empty or
+    non-finite geometry returns an empty path. Rings are closed; holes use the
+    odd-even fill rule. A malformed ring is skipped without dropping the rest.
+    """
+    path = QPainterPath()
+    path.setFillRule(Qt.OddEvenFill)
+    for pts in _geometry_rings(geometry):
+        try:
+            first = pts[0]
+            path.moveTo(project(float(first[0]), float(first[1])))
+            for lat, lon in pts[1:]:
+                path.lineTo(project(float(lat), float(lon)))
+            path.closeSubpath()
+        except (TypeError, ValueError, IndexError):
+            continue
     return path
 
 
@@ -981,9 +995,9 @@ class RadarMapView(QWidget):
             if self._split_drag:
                 self._dragged = True
             if not self._dragged:
-                if self.layer_mode == "live_radar":
+                if self.layer_mode in {"live_radar", "live"}:
                     lat, lon = self.screen_to_latlon(pos.x(), pos.y())
-                    cell = self.cell_at_screen(pos.x(), pos.y())
+                    cell = self.cell_at_screen(pos.x(), pos.y()) if self.layer_mode == "live_radar" else None
                     if cell is not None:
                         self.selected_cell = cell
                         self.cellSelected.emit(cell)
@@ -997,7 +1011,7 @@ class RadarMapView(QWidget):
                             self.update()
                         alert = None
                         feed = self.state.alerts
-                        if self.show_alerts and feed is not None:
+                        if (self.show_alerts or self.layer_mode == "live") and feed is not None:
                             try:
                                 from ..radar.live_tiles import find_alert_at
 
@@ -1433,9 +1447,10 @@ class RadarMapView(QWidget):
         # NOAA SPC convective outlook polygons sit below official alerts.
         self._draw_spc_polygons(p)
 
-        # Official NWS alert polygons, colour-coded by severity.
+        # Official NWS alert polygons, colour-coded by severity. In the live
+        # location (alerts-only) layer, alerts are always drawn.
         feed = self.state.alerts
-        if self.show_alerts and feed is not None:
+        if (self.show_alerts or self.layer_mode == "live") and feed is not None:
             from ..radar.live_tiles import alert_severity_color
 
             for alert in feed.current_alerts():
@@ -1808,7 +1823,8 @@ class RadarMapView(QWidget):
 
     def _draw_alert_inspection(self, p: QPainter) -> None:
         alert = self.current_alert
-        if alert is None or not self.show_alerts or self.layer_mode != "live_radar":
+        alerts_on = self.show_alerts or self.layer_mode == "live"
+        if alert is None or not alerts_on or self.layer_mode not in {"live", "live_radar"}:
             self._alert_card_rect = None
             return
         w, h = self.width(), self.height()
@@ -2012,6 +2028,7 @@ class RadarMapView(QWidget):
             self._draw_pin(p, lat, lon, label)
             self._draw_spc_legend(p)
             self._draw_cell_inspection(p)
+            self._draw_alert_inspection(p)
             self._draw_crosshair_readout(p)
             feed = self.state.alerts
             msg = ""
@@ -2021,7 +2038,7 @@ class RadarMapView(QWidget):
                 msg = feed.detail or ("No active alerts returned for this location."
                                       if feed.state == "none" else "Alert feed unavailable. This is not an all-clear.")
             else:
-                with_geom = sum(1 for a in feed.current_alerts() if a.geometry is not None)
+                with_geom = sum(1 for a in feed.current_alerts() if has_polygon_geometry(a.geometry))
                 no_geom = len(feed.current_alerts()) - with_geom
                 msg = f"{len(feed.current_alerts())} active official alert(s) · {with_geom} with geometry"
                 if no_geom:
@@ -2250,7 +2267,7 @@ class InspectorPanel(QFrame):
             for a in current:
                 head = f"{a.event} · {a.sender_name or 'issuing authority'}"
                 when = f"Expires {format_utc(a.expires or a.ends, '%a %b %d, %H:%M UTC')}"
-                geom = "polygon on map" if a.geometry is not None else "no geometry — see text alert"
+                geom = "polygon on map" if has_polygon_geometry(a.geometry) else "no geometry — see text alert"
                 instruction = (a.instruction or a.description or "Follow instructions from the issuing authority.").strip()
                 if len(instruction) > 360:
                     instruction = instruction[:357].rstrip() + "…"
@@ -2374,8 +2391,11 @@ class InspectorPanel(QFrame):
             msg = (feed.detail or "Alert feed unavailable.") + " This is not an all-clear."
         elif feed.state == "none":
             msg = "No active alerts returned for this location as of the feed time."
+        elif feed.state in {"sample", "replay", "loading"}:
+            msg = ("Alerts are not current in this mode. Archived or sample alerts are "
+                   "never shown as current warnings.")
         else:
-            with_geom = sum(1 for a in feed.current_alerts() if a.geometry is not None)
+            with_geom = sum(1 for a in feed.current_alerts() if has_polygon_geometry(a.geometry))
             no_geom = len(feed.current_alerts()) - with_geom
             msg = "No active alert polygon covers this point."
             if no_geom:
@@ -3432,7 +3452,11 @@ class RadarRoomWorkspace(QWidget):
             self.set_layer("replay")
 
     def _on_live_picked(self, lat: float, lon: float, alert) -> None:
-        if self.layer_mode != "live_radar":
+        if self.layer_mode not in {"live_radar", "live"}:
+            return
+        if self.layer_mode == "live" and alert is None:
+            # Alerts-only layer: clicking empty space restores the alert panel.
+            self.inspector.set_alerts(self.state.alerts)
             return
         place = getattr(self.state, "place", None)
         try:
@@ -3661,4 +3685,5 @@ __all__ = [
     "STORM_CENTER",
     "composite_rgba",
     "geometry_to_path",
+    "has_polygon_geometry",
 ]

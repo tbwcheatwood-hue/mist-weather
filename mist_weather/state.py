@@ -117,8 +117,10 @@ class AppState(QObject):
     appModeChanged = Signal(object)
     liveRadarChanged = Signal()
     liveVolumeChanged = Signal()
+    archiveVolumeChanged = Signal()
     pollingStatus = Signal(str)
     alertNotification = Signal(object, str)
+    forecastNotification = Signal(object, str)
     stormCellsChanged = Signal()
     lightningChanged = Signal()
     spcChanged = Signal()
@@ -211,12 +213,19 @@ class AppState(QObject):
         self._desk: WeatherDesk | None = None
         self._seen_alerts: dict[str, list[OfficialAlert]] = {}
         self._place_snapshots: dict[str, WeatherSnapshot] = {}
+        from .analysis.forecast_alerts import ForecastNoticeTracker
+        self._forecast_tracker = ForecastNoticeTracker()
+        self._saved_forecast_token = 0
 
         # Live radar / volume placeholders; radar modules populate via refresh_radar().
         self.live_radar_frames: list[Any] = []
         self.live_radar_status = "Not fetched"
         self.live_volume: Any | None = None
         self.live_volume_status = "Not fetched"
+        self.live_volume_product = "reflectivity"
+        self.archive_volume: Any | None = None
+        self.archive_status = "Not fetched"
+        self._archive_token = 0
 
         # Severe-tactical streams shared by Storm Lab, Radar Room, Today and AI.
         self.storm_cells: list[StormCellTrack] = []
@@ -694,6 +703,11 @@ class AppState(QObject):
             self.live_volume = None
             self.live_volume_status = "Not fetched"
             self.liveVolumeChanged.emit()
+        self._archive_token += 1
+        if self.archive_volume is not None or self.archive_status != "Not fetched":
+            self.archive_volume = None
+            self.archive_status = "Not fetched"
+            self.archiveVolumeChanged.emit()
 
     def load_place(self, place: Place) -> None:
         """Load one location. Previous location data is cleared before loading."""
@@ -760,12 +774,15 @@ class AppState(QObject):
         self.supplemental = getattr(bundle.snapshot, "supplemental", None)
         self.weather_loading = False
         self.weather_error = ""
+        self._saved_forecast_token += 1
         self.weatherBusy.emit(False, "")
         self.snapshotChanged.emit()
         self.supplementalChanged.emit()
         self.alertsChanged.emit()
         self._place_snapshots[place.id] = bundle.snapshot
         self._process_alert_lifecycle(place, bundle.alerts)
+        self._process_forecast_notices(bundle.snapshot, place)
+        self.refresh_saved_forecasts()
         if bundle.snapshot.mode == "sample":
             self.statusMessage.emit("Sample data loaded — not live weather.")
         else:
@@ -795,6 +812,7 @@ class AppState(QObject):
         self.offline = offline
         self.provider.offline = offline
         self.config.offline = offline
+        self._saved_forecast_token += 1
         self.cache.set_setting("offline", offline)
         self._persist_config(emit=True)
         self.offlineChanged.emit(offline)
@@ -860,6 +878,10 @@ class AppState(QObject):
         self.saved_locations = [loc for loc in self.saved_locations if loc.id != location_id]
         if len(self.saved_locations) == before:
             return
+        try:
+            self._forecast_tracker.forget_place(location_id)
+        except Exception:
+            pass
         for i, loc in enumerate(self.saved_locations):
             loc.order = i
         if self.config.home_location_id == location_id:
@@ -885,6 +907,10 @@ class AppState(QObject):
             self.radar_sites = []
             self.weather_loading = False
             self.live_volume = None
+            self._archive_token += 1
+            self.archive_volume = None
+            self.archive_status = "Not fetched"
+            self.archiveVolumeChanged.emit()
             self.weather_error = ""
             self.config.active_location_id = ""
             self.config.last_place_id = ""
@@ -943,6 +969,7 @@ class AppState(QObject):
         if new_mode == self.app_mode:
             return
         self.app_mode = new_mode
+        self._saved_forecast_token += 1
         self.cache.set_setting("app_mode", new_mode.value)
         feed = self._lightning_feed
         if feed is not None:
@@ -1075,15 +1102,114 @@ class AppState(QObject):
                     continue
             self.alertNotification.emit(alert, str(kind))
 
-    def refresh_radar(self) -> None:
-        """Refresh live 2D radar frames and the nearest station's live volume."""
+    # ---- forecast-based notices (not official warnings) ---------------
+    def _forecast_notifications_enabled(self) -> bool:
+        cfg = self.config
+        if not bool(getattr(cfg, "notify_forecast", True)):
+            return False
+        return any(bool(getattr(cfg, name, True)) for name in (
+            "notify_forecast_rain", "notify_forecast_wind", "notify_forecast_temp", "notify_forecast_storm",
+        ))
+
+    def _process_forecast_notices(self, snapshot: WeatherSnapshot | None, place: Place | None = None,
+                                  *, place_id: str = "") -> None:
+        """Emit forecastNotification for new notices from one LIVE snapshot.
+
+        Sample, replay, offline and cached-archive data never produce notices;
+        the engine also filters those modes. Duplicate notices are suppressed
+        by the tracker until they expire or the forecast hour passes.
+        """
+        if snapshot is None or self.app_mode != AppMode.LIVE or self.offline:
+            return
+        if not self._forecast_notifications_enabled():
+            return
+        pid = str(place_id or (place.id if place is not None else "")
+                  or getattr(getattr(snapshot, "location", None), "id", "") or "")
+        if not pid:
+            return
+        try:
+            from .analysis.forecast_alerts import forecast_notices
+            notices = forecast_notices(snapshot, config=self.config)
+            fresh = self._forecast_tracker.new_notices(notices)
+        except Exception:
+            return
+        if not fresh:
+            return
+        self._forecast_notices = list(getattr(self, "_forecast_notices", []) or []) + list(fresh)
+        for notice in fresh:
+            try:
+                self.forecastNotification.emit(notice, pid)
+            except RuntimeError:
+                pass
+
+    def refresh_saved_forecasts(self) -> None:
+        """Fetch forecasts for saved places off-thread so notices cover them all.
+
+        Only runs in online LIVE mode with forecast notices enabled. The active
+        place is skipped because its own snapshot already produces notices.
+        At most 8 saved places are checked per refresh. Failures for one place
+        are skipped; no sample or invented data is used.
+        """
+        if self.app_mode != AppMode.LIVE or self.offline or not self.location_configured:
+            return
+        if not self._forecast_notifications_enabled():
+            return
+        targets = [
+            loc for loc in self.saved_locations
+            if loc.id != self.place.id and not loc.is_sample
+        ][:8]
+        if not targets:
+            return
+        self._saved_forecast_token += 1
+        token = self._saved_forecast_token
+        provider = self.provider
+
+        def work():
+            out: list[tuple[str, WeatherSnapshot]] = []
+            for loc in targets:
+                try:
+                    bundle = provider.fetch_weather(loc.to_place(), offline=False)
+                    snap = getattr(bundle, "snapshot", None)
+                except Exception:
+                    snap = None
+                if snap is not None and getattr(snap, "mode", "") in {"live", "cached"}:
+                    out.append((loc.id, snap))
+            return out
+
+        self._run(work, lambda results: self._saved_forecasts_done(token, results), lambda _msg: None)
+
+    def _saved_forecasts_done(self, token: int, results: list[tuple[str, WeatherSnapshot]] | None) -> None:
+        if token != self._saved_forecast_token:
+            return
+        if self.app_mode != AppMode.LIVE or self.offline:
+            return
+        saved_ids = {loc.id for loc in self.saved_locations}
+        for loc_id, snap in results or []:
+            if loc_id not in saved_ids or loc_id == self.place.id:
+                continue
+            self._place_snapshots[loc_id] = snap
+            self._process_forecast_notices(snap, place_id=loc_id)
+
+    def refresh_radar(self, product: str | None = None) -> None:
+        """Refresh live 2D radar frames and the nearest station's live volume.
+
+        ``product`` selects ``reflectivity`` (default/current) or ``velocity``
+        for the live volume. Frames are always reflectivity tiles.
+        """
         if not self.location_configured:
             return
+        if product is not None:
+            try:
+                from .radar.live_nexrad import normalize_radar_product
+                self.live_volume_product = normalize_radar_product(product)
+            except Exception:
+                pass
         self._radar_token += 1
         token = self._radar_token
         place = self.place
         site = self.radar_sites[0].station_id if self.radar_sites else ""
         cache = self.cache
+        volume_product = self.live_volume_product
 
         def work_frames():
             from .radar import live_tiles  # lazy: added by the radar module
@@ -1116,10 +1242,13 @@ class AppState(QObject):
         if site:
             def work_volume():
                 from .radar import live_nexrad
-                return live_nexrad.fetch_live_volume(site, cache_dir=cache.cache_dir())
+                return live_nexrad.fetch_live_volume(
+                    site, cache_dir=cache.cache_dir(), product=volume_product,
+                )
 
             def volume_done(volume):
-                if token != self._radar_token or place.id != self.place.id:
+                if (token != self._radar_token or place.id != self.place.id
+                        or volume_product != self.live_volume_product):
                     return
                 self.live_volume = volume
                 self.live_volume_status = getattr(volume, "detail", "") or getattr(volume, "status", "ok") or "ok"
@@ -1132,10 +1261,12 @@ class AppState(QObject):
                 self.liveVolumeChanged.emit()
 
             def volume_failed(message):
-                if token != self._radar_token or place.id != self.place.id:
+                if (token != self._radar_token or place.id != self.place.id
+                        or volume_product != self.live_volume_product):
                     return
                 self.live_volume = None
-                self.live_volume_status = f"Live volume unavailable ({site}): {message}"
+                label = "velocity " if volume_product == "velocity" else ""
+                self.live_volume_status = f"Live {label}volume unavailable ({site}): {message}"
                 self.liveVolumeChanged.emit()
 
             try:
@@ -1144,6 +1275,64 @@ class AppState(QObject):
                 volume_failed(str(exc))
             else:
                 self._run(work_volume, volume_done, volume_failed)
+
+    def load_archive_volume(self, station_id: str, key: str) -> None:
+        """Load one historical Level II archive volume off the UI thread.
+
+        Archived volumes are always historical replay (never live). Results carry
+        their own token so stale station/key/place completions are discarded.
+        """
+        self._archive_token += 1
+        token = self._archive_token
+        station = str(station_id or "").strip().upper()
+        archive_key = str(key or "").strip()
+        place = self.place
+        cache = self.cache
+        site = next((s for s in self.radar_sites if s.station_id.upper() == station), None)
+        self.archive_volume = None
+        self.archive_status = f"Loading archived {station or 'radar'} scan…"
+        self.archiveVolumeChanged.emit()
+
+        def work():
+            from .radar import archive
+            return archive.fetch_archive_volume(
+                station, archive_key, cache_dir=cache.cache_dir(), site=site,
+            )
+
+        def done(volume):
+            if token != self._archive_token or place.id != self.place.id:
+                return
+            self.archive_volume = volume
+            self.archive_status = getattr(volume, "detail", "") or "archived scan loaded"
+            self.archiveVolumeChanged.emit()
+            stamp = ""
+            try:
+                stamp = volume.scan_time.strftime("%Y-%m-%d %H:%M:%S UTC")
+            except Exception:
+                pass
+            self.statusMessage.emit(f"Archived {station} scan loaded: {stamp} (historical replay, not live).")
+
+        def failed(message):
+            if token != self._archive_token or place.id != self.place.id:
+                return
+            self.archive_volume = None
+            self.archive_status = f"Archive volume unavailable ({station}): {message}"
+            self.archiveVolumeChanged.emit()
+            self.statusMessage.emit(self.archive_status)
+
+        try:
+            from .radar import archive  # noqa: F401
+        except Exception as exc:  # noqa: BLE001
+            failed(str(exc))
+        else:
+            self._run(work, done, failed)
+
+    def clear_archive_volume(self) -> None:
+        self._archive_token += 1
+        if self.archive_volume is not None or self.archive_status != "Not fetched":
+            self.archive_volume = None
+            self.archive_status = "Not fetched"
+            self.archiveVolumeChanged.emit()
 
     # ---- AI desk ------------------------------------------------------
     def ask(self, question: str) -> None:

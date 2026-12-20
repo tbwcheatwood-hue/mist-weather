@@ -268,6 +268,19 @@ class SettingsDialog(QDialog):
         self.notify_warning_check = QCheckBox("Notify for new or upgraded Warnings")
         self.notify_watch_check = QCheckBox("Notify for new or upgraded Watches")
         self.notify_advisories_check = QCheckBox("Notify for new Advisories (off by default)")
+        self.notify_forecast_check = QCheckBox("Notify for forecast changes (rain, wind, temperature, storms)")
+        self.notify_forecast_check.setToolTip("Forecast notices come from the forecast, not from an official warning.")
+        self.notify_forecast_rain_check = QCheckBox("  Forecast: rain starting later")
+        self.notify_forecast_wind_check = QCheckBox("  Forecast: stronger wind or gusts")
+        self.notify_forecast_temp_check = QCheckBox("  Forecast: sharp temperature drop or freeze")
+        self.notify_forecast_storm_check = QCheckBox("  Forecast: thunderstorm mention or risk")
+        self._forecast_kind_checks = (
+            self.notify_forecast_rain_check, self.notify_forecast_wind_check,
+            self.notify_forecast_temp_check, self.notify_forecast_storm_check,
+        )
+        for check in self._forecast_kind_checks:
+            check.setEnabled(True)
+        self.notify_forecast_check.toggled.connect(self._sync_forecast_checks)
         self.notify_radius_spin = QDoubleSpinBox()
         self.notify_radius_spin.setRange(0.0, 250.0)
         self.notify_radius_spin.setDecimals(0)
@@ -284,8 +297,15 @@ class SettingsDialog(QDialog):
         self.tray_enabled_check.setChecked(True)
         tl.addRow("Alert radius", self.notify_radius_spin)
         for w in (self.notify_warning_check, self.notify_watch_check, self.notify_advisories_check,
+                  self.notify_forecast_check, self.notify_forecast_rain_check,
+                  self.notify_forecast_wind_check, self.notify_forecast_temp_check,
+                  self.notify_forecast_storm_check,
                   self.tray_enabled_check, self.minimize_to_tray_check, self.close_to_tray_check):
             tl.addRow(w)
+        forecast_note = QLabel("Forecast notices are forecasts, not official warnings.")
+        forecast_note.setObjectName("small")
+        forecast_note.setWordWrap(True)
+        tl.addRow(forecast_note)
         form.addWidget(tray_box)
         scroll.setWidget(body)
         root.addWidget(scroll, 1)
@@ -312,6 +332,10 @@ class SettingsDialog(QDialog):
         except Exception:
             pass
 
+    def _sync_forecast_checks(self, enabled: bool) -> None:
+        for check in getattr(self, "_forecast_kind_checks", ()):
+            check.setEnabled(bool(enabled))
+
     def load_from_config(self, config) -> None:
         c = config
         def attr(name, default):
@@ -333,6 +357,12 @@ class SettingsDialog(QDialog):
         self.notify_warning_check.setChecked(bool(attr("notify_warning", True)))
         self.notify_watch_check.setChecked(bool(attr("notify_watch", True)))
         self.notify_advisories_check.setChecked(bool(attr("notify_advisories", False)))
+        self.notify_forecast_check.setChecked(bool(attr("notify_forecast", True)))
+        self.notify_forecast_rain_check.setChecked(bool(attr("notify_forecast_rain", True)))
+        self.notify_forecast_wind_check.setChecked(bool(attr("notify_forecast_wind", True)))
+        self.notify_forecast_temp_check.setChecked(bool(attr("notify_forecast_temp", True)))
+        self.notify_forecast_storm_check.setChecked(bool(attr("notify_forecast_storm", True)))
+        self._sync_forecast_checks(self.notify_forecast_check.isChecked())
         self.notify_radius_spin.setValue(float(attr("notify_radius_miles", 25.0) or 0.0))
         self._set_combo_data(self.theme_combo, str(attr("theme", "obsidian") or "obsidian"))
         self.auto_locate_check.setChecked(bool(attr("auto_locate", True)))
@@ -366,6 +396,11 @@ class SettingsDialog(QDialog):
             "notify_warning": bool(self.notify_warning_check.isChecked()),
             "notify_watch": bool(self.notify_watch_check.isChecked()),
             "notify_advisories": bool(self.notify_advisories_check.isChecked()),
+            "notify_forecast": bool(self.notify_forecast_check.isChecked()),
+            "notify_forecast_rain": bool(self.notify_forecast_rain_check.isChecked()),
+            "notify_forecast_wind": bool(self.notify_forecast_wind_check.isChecked()),
+            "notify_forecast_temp": bool(self.notify_forecast_temp_check.isChecked()),
+            "notify_forecast_storm": bool(self.notify_forecast_storm_check.isChecked()),
             "notify_radius_miles": float(self.notify_radius_spin.value()),
             "theme": str(self.theme_combo.currentData() or "obsidian"),
             "auto_locate": bool(self.auto_locate_check.isChecked()),
@@ -1779,6 +1814,7 @@ class MainWindow(QMainWindow):
             "poll_forecast_seconds": 600,
         }
         self._notified_alerts: set[tuple] = set()
+        self._notified_forecast: set[str] = set()
         self._location_dialog: LocationDialog | None = None
         self._settings_dialog: SettingsDialog | None = None
         self._watch_dialog = None
@@ -2198,6 +2234,7 @@ class MainWindow(QMainWindow):
             ("configChanged", self._on_config_changed),
             ("appModeChanged", self._on_app_mode_changed),
             ("alertNotification", self._on_alert_notification),
+            ("forecastNotification", self._on_forecast_notification),
             ("pollingStatus", lambda msg: self._show_poll_status(str(msg))),
             ("liveRadarChanged", self._update_telemetry_footer),
             ("liveVolumeChanged", self._update_telemetry_footer),
@@ -2766,6 +2803,12 @@ class MainWindow(QMainWindow):
                     pass
         self._update_polling_intervals()
         self._apply_polling_for_mode()
+        refresher = getattr(self.state, "refresh_saved_forecasts", None)
+        if callable(refresher):
+            try:
+                refresher()
+            except Exception:
+                pass
         self._refresh_tray_visibility()
         self._update_mode()
         self._update_freshness()
@@ -3046,6 +3089,56 @@ class MainWindow(QMainWindow):
                 try:
                     subprocess.Popen(
                         [exe, "-a", APP_NAME, "-u", "critical", title, body[:420]],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    )
+                except Exception:
+                    pass
+        self.statusBar().showMessage(f"{title}: {body[:140]}", 9000)
+
+    # ---- forecast-based notices (not official warnings) -----------------
+    def _on_forecast_notification(self, notice, place_id: str = "") -> None:
+        """React to state forecast notices; emit a desktop/tray notification."""
+        if notice is None:
+            return
+        if _mode_value(getattr(self.state, "app_mode", None)) == "replay":
+            return
+        if getattr(self.state, "offline", False):
+            return
+        cfg = getattr(self.state, "config", None)
+        if cfg is not None and not bool(getattr(cfg, "notify_forecast", True)):
+            return
+        key = str(getattr(notice, "key", "") or "")
+        if not key:
+            key = f"{getattr(notice, 'place_id', place_id)}:{getattr(notice, 'kind', '')}:{getattr(notice, 'headline', '')}"
+        if key in self._notified_forecast:
+            return
+        self._notified_forecast.add(key)
+        self._emit_forecast_notification(notice)
+
+    def _emit_forecast_notification(self, notice) -> None:
+        title = f"{APP_NAME} · Forecast notice"
+        headline = " ".join(str(getattr(notice, "headline", "") or "Forecast change").split())
+        detail = " ".join(str(getattr(notice, "detail", "") or "").split())
+        body = headline
+        if detail and detail not in body:
+            body = f"{headline} — {detail}" if headline else detail
+        if "not an official warning" not in body.lower():
+            body += " Forecast notice, not an official warning."
+        body = body[:420]
+        self.last_notification = (title, body)
+        shown = False
+        if self.tray_icon is not None and self.tray_icon.isVisible():
+            try:
+                self.tray_icon.showMessage(title, body, QSystemTrayIcon.Information, 8000)
+                shown = True
+            except Exception:
+                shown = False
+        if not shown and not _truthy_env("MIST_DISABLE_NOTIFY"):
+            exe = shutil.which("notify-send")
+            if exe:
+                try:
+                    subprocess.Popen(
+                        [exe, "-a", APP_NAME, "-u", "normal", title, body],
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                     )
                 except Exception:

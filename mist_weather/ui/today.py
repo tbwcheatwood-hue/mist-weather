@@ -41,7 +41,11 @@ from ..contracts import (
     SupplementalMetrics,
     WeatherSnapshot,
 )
-from ..analysis.dry_window import find_driest_two_hour_window
+from ..analysis.dry_window import (
+    available_forecast_days,
+    find_driest_two_hour_window,
+    find_window_for_day,
+)
 from ..util import (
     format_age,
     format_local,
@@ -396,6 +400,8 @@ class TodayWorkspace(QWidget):
         self.wind_compass: CompassWidget | None = None
         self.sun_progress: SunProgressBar | None = None
         self.dry_preset_combo: QComboBox | None = None
+        self.dry_day_combo: QComboBox | None = None
+        self._dry_day_offset: int = 0
         self.dry_max_pop_spin: QDoubleSpinBox | None = None
         self.dry_max_wind_spin: QDoubleSpinBox | None = None
         self.dry_min_temp_spin: QDoubleSpinBox | None = None
@@ -503,6 +509,7 @@ class TodayWorkspace(QWidget):
         if pid != self._last_place_id:
             # A different location starts with the configured preset, not the previous custom edits.
             self._selected_preset_obj = None
+            self._dry_day_offset = 0
             self._last_place_id = pid
         self._populate_places()
         self._update_header()
@@ -591,6 +598,7 @@ class TodayWorkspace(QWidget):
         self.forecast_chart = None
         self.spline_chart = None
         self.heatbar = None
+        self.dry_day_combo = None
         self.alert_minimap = None
         self.spc_pill = None
         self.cell_pill = None
@@ -1130,6 +1138,12 @@ class TodayWorkspace(QWidget):
             self.dry_preset_combo.setCurrentText(active_name)
         self.dry_preset_combo.setToolTip("Choose an outdoor activity preset.")
         lay.addWidget(self.dry_preset_combo)
+        self.dry_day_combo = QComboBox()
+        self.dry_day_combo.setObjectName("dryDayCombo")
+        self.dry_day_combo.setToolTip("Plan the outdoor window for today or a future forecast day.")
+        self.dry_day_combo.setAccessibleName("Choose planning day")
+        self._populate_dry_day_combo(self.dry_day_combo, snapshot)
+        lay.addWidget(self.dry_day_combo)
 
         self.dry_result_headline = QLabel("")
         self.dry_result_headline.setObjectName("dryWindowHeadline")
@@ -1152,6 +1166,7 @@ class TodayWorkspace(QWidget):
         self._dry_result = self._solve_preset(snapshot, initial)
         self._show_dry_result(self._dry_result)
         self.dry_preset_combo.currentTextChanged.connect(self._on_preset_combo_changed)
+        self.dry_day_combo.currentIndexChanged.connect(self._on_dry_day_changed)
         return card
 
     def _build_compact_chart_card(self, snapshot: WeatherSnapshot) -> QWidget:
@@ -1529,6 +1544,14 @@ class TodayWorkspace(QWidget):
         sec.setObjectName("sectionTitle")
         top.addWidget(sec)
         top.addStretch(1)
+        top.addWidget(QLabel("DAY"))
+        self.dry_day_combo = QComboBox()
+        self.dry_day_combo.setObjectName("dryDayCombo")
+        self.dry_day_combo.setMinimumWidth(110)
+        self.dry_day_combo.setAccessibleName("Choose planning day")
+        self.dry_day_combo.setToolTip("Plan the outdoor window for today or a future forecast day.")
+        self._populate_dry_day_combo(self.dry_day_combo, snapshot)
+        top.addWidget(self.dry_day_combo)
         top.addWidget(QLabel("PRESET"))
         self.dry_preset_combo = QComboBox()
         self.dry_preset_combo.setObjectName("dryPresetCombo")
@@ -1636,14 +1659,50 @@ class TodayWorkspace(QWidget):
         self._show_dry_result(self._dry_result)
 
         self.dry_preset_combo.currentTextChanged.connect(self._on_preset_combo_changed)
+        self.dry_day_combo.currentIndexChanged.connect(self._on_dry_day_changed)
         self.apply_preset_btn.clicked.connect(self._apply_preset_clicked)
         self.save_preset_btn.clicked.connect(self._save_preset_clicked)
         return card
+
+    def _populate_dry_day_combo(self, combo: QComboBox, snapshot: WeatherSnapshot | None) -> None:
+        """Fill the planner day selector and clamp the stored day to covered days."""
+        tz = (snapshot.timezone or snapshot.location.timezone or "UTC") if snapshot is not None else "UTC"
+        choices = available_forecast_days(snapshot.hourly or [] if snapshot is not None else [], tz, now=utcnow())
+        offsets = {off for off, _d, _label in choices}
+        if self._dry_day_offset not in offsets:
+            self._dry_day_offset = 0
+        combo.blockSignals(True)
+        combo.clear()
+        for off, _d, label in choices:
+            combo.addItem(label, off)
+        idx = combo.findData(self._dry_day_offset)
+        combo.setCurrentIndex(idx if idx >= 0 else 0)
+        combo.blockSignals(False)
+
+    def _on_dry_day_changed(self, index: int) -> None:
+        if index < 0 or self.dry_day_combo is None:
+            return
+        data = self.dry_day_combo.itemData(index)
+        try:
+            self._dry_day_offset = max(0, int(data or 0))
+        except (TypeError, ValueError):
+            self._dry_day_offset = 0
+        preset = self._heatbar_preset()
+        self._dry_result = self._solve_preset(self.state.snapshot, preset)
+        self._show_dry_result(self._dry_result)
 
     def _solve_preset(self, snapshot: WeatherSnapshot | None, preset: DryWindowPreset):
         if snapshot is None:
             return None
         tz = snapshot.timezone or snapshot.location.timezone or "UTC"
+        if self._dry_day_offset > 0:
+            return find_window_for_day(
+                snapshot.hourly or [], snapshot.location.label, tz, now=utcnow(),
+                day_offset=self._dry_day_offset,
+                source_url=snapshot.forecast_status.url or "",
+                mode=getattr(snapshot, "mode", "live"),
+                preset=preset,
+            )
         return find_driest_two_hour_window(
             snapshot.hourly or [], snapshot.location.label, tz, now=utcnow(),
             source_url=snapshot.forecast_status.url or "",
@@ -1672,6 +1731,13 @@ class TodayWorkspace(QWidget):
         now = utcnow()
         ordered = sorted(snapshot.hourly or [], key=lambda p: to_utc(p.start))
         upcoming = [p for p in ordered if to_utc(p.end) > now] or ordered
+        if self._dry_day_offset > 0:
+            tzinfo = get_zone(tz)
+            target = now.astimezone(tzinfo).date() + timedelta(days=self._dry_day_offset)
+            day_periods = [p for p in ordered if to_utc(p.start).astimezone(tzinfo).date() == target]
+            if day_periods:
+                self.heatbar.set_periods(day_periods, tz, preset=self._heatbar_preset(), now=now, result=result, limit=12)
+                return
         self.heatbar.set_periods(upcoming, tz, preset=self._heatbar_preset(), now=now, result=result, limit=12)
 
     def _show_dry_result(self, result) -> None:
@@ -1686,6 +1752,8 @@ class TodayWorkspace(QWidget):
             headline = self.heatbar.headline_text
             if self.heatbar.window_text:
                 headline += f"  ·  {self.heatbar.window_text}"
+            if self._dry_day_offset > 0 and getattr(result, "relative_day_label", ""):
+                headline = f"{result.relative_day_label}: {headline}"
             self.dry_result_headline.setText(headline)
             good = self.heatbar.good_count > 0
             self.dry_result_headline.setStyleSheet(

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from ..contracts import DerivedVolume, QUALITY_GATE, QUALITY_GRIDDED, QUALITY_NONE
-from ..radar.colormap import dbz_to_rgb
+from ..radar.colormap import PRODUCT_VELOCITY, dbz_to_rgb, radar_product, velocity_to_rgb
 
 INK_NAVY = "#08111c"
 PANEL_INK = "#0d1927"
@@ -40,15 +40,21 @@ def slice_rgba(volume: DerivedVolume, fraction: float, *, cinematic: bool = Fals
     Row 0 is the lowest height level (z_min). Unknown space keeps alpha 0.
     """
     iy = slice_index(volume, fraction)
-    dbz = np.asarray(volume.dbz[:, iy, :], dtype=np.float32)
+    values = np.asarray(volume.dbz[:, iy, :], dtype=np.float32)
     quality = np.asarray(volume.quality[:, iy, :], dtype=np.uint8)
-    # Build the 2D RGBA image here. (colormap.dbz_to_rgba_image currently assumes
-    # the 3D shape and is left untouched by the renderer owner.)
-    rgb = dbz_to_rgb(dbz, accessible=False)
-    rgba = np.zeros(dbz.shape + (4,), dtype=np.uint8)
-    rgba[..., :3] = rgb
-    strength = np.clip((np.nan_to_num(dbz, nan=-30.0) + 5.0) / 18.0, 0.30, 1.0)
-    alpha = np.where(quality == QUALITY_GATE, 0.95, np.where(quality == QUALITY_GRIDDED, 0.66, 0.0)) * strength
+    # Product-aware colour map: reflectivity in dBZ, base velocity in m/s.
+    if radar_product(volume) == PRODUCT_VELOCITY:
+        rgb = velocity_to_rgb(values)
+        rgba = np.zeros(values.shape + (4,), dtype=np.uint8)
+        rgba[..., :3] = rgb
+        strength = np.clip(0.55 + np.abs(np.nan_to_num(values, nan=0.0)) / 70.0, 0.55, 1.0)
+        alpha = np.where(quality == QUALITY_GATE, 0.94, np.where(quality == QUALITY_GRIDDED, 0.62, 0.0)) * strength
+    else:
+        rgb = dbz_to_rgb(values, accessible=False)
+        rgba = np.zeros(values.shape + (4,), dtype=np.uint8)
+        rgba[..., :3] = rgb
+        strength = np.clip((np.nan_to_num(values, nan=-30.0) + 5.0) / 18.0, 0.30, 1.0)
+        alpha = np.where(quality == QUALITY_GATE, 0.95, np.where(quality == QUALITY_GRIDDED, 0.66, 0.0)) * strength
     rgba[..., 3] = np.clip(alpha * 255.0, 0, 255).astype(np.uint8)
     if cinematic:
         # Lift highlights slightly for the illustrative cinematic look. Alpha

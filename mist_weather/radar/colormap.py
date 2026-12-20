@@ -145,6 +145,132 @@ def sample_dbz_color(dbz: float, *, min_dbz: float = 10.0, max_dbz: float = 75.0
     return "#%02x%02x%02x" % tuple(rgb)
 
 
+# ---------------------------------------------------------------------------
+# Base velocity colour scale, in m/s. Standard Doppler convention: green =
+# inbound (negative, toward the radar), red = outbound (positive), grey near
+# zero. Missing data stays transparent.
+# ---------------------------------------------------------------------------
+PRODUCT_REFLECTIVITY = "reflectivity"
+PRODUCT_VELOCITY = "velocity"
+
+VELOCITY_STOPS: list[tuple[float, tuple[int, int, int]]] = [
+    (-75.0, (0, 236, 140)),
+    (-60.0, (0, 200, 110)),
+    (-40.0, (20, 160, 86)),
+    (-20.0, (28, 112, 78)),
+    (-5.0, (44, 78, 78)),
+    (0.0, (86, 92, 100)),
+    (5.0, (94, 76, 72)),
+    (20.0, (146, 62, 54)),
+    (40.0, (212, 58, 50)),
+    (60.0, (252, 120, 110)),
+    (75.0, (255, 186, 176)),
+]
+VELOCITY_LEGEND_TICKS = (-60, -40, -20, 0, 20, 40, 60)
+VELOCITY_ALPHA_SCALE = (0.62, 0.94)  # gridded / gate alpha at full strength
+
+
+def radar_product(value: object = None) -> str:
+    """Normalise a product name or volume/scan object to reflectivity|velocity."""
+    if value is None:
+        return PRODUCT_REFLECTIVITY
+    scan = getattr(value, "scan", value)
+    text = getattr(scan, "product", scan)
+    return PRODUCT_VELOCITY if str(text or "").strip().lower().startswith("vel") else PRODUCT_REFLECTIVITY
+
+
+def product_of_volume(volume: object) -> str:
+    return radar_product(volume)
+
+
+def product_title_units(product: object = None) -> tuple[str, str]:
+    if radar_product(product) == PRODUCT_VELOCITY:
+        return "Base velocity", "m/s"
+    return "Reflectivity", "dBZ"
+
+
+def _hex(rgb: tuple[int, int, int]) -> str:
+    return "#%02x%02x%02x" % tuple(int(c) for c in rgb)
+
+
+def velocity_to_rgb(vel: np.ndarray | float) -> np.ndarray:
+    """Map velocity (m/s) to uint8 RGB. NaN maps to transparent black."""
+    arr = np.asarray(vel, dtype=np.float32)
+    xs = np.array([s[0] for s in VELOCITY_STOPS], dtype=np.float32)
+    out = np.zeros(arr.shape + (3,), dtype=np.float32)
+    filled = np.nan_to_num(arr, nan=0.0)
+    for channel in range(3):
+        ys = np.array([s[1][channel] for s in VELOCITY_STOPS], dtype=np.float32)
+        out[..., channel] = np.interp(filled, xs, ys)
+    out = np.clip(out, 0, 255).astype(np.uint8)
+    out[np.isnan(arr)] = 0
+    return out
+
+
+def velocity_to_rgba_volume(vel: np.ndarray, quality: np.ndarray) -> np.ndarray:
+    """RGBA8 volume for the GL ray marcher. Alpha 0 = unknown space."""
+    rgb = velocity_to_rgb(vel)
+    rgba = np.zeros(rgb.shape[:3] + (4,), dtype=np.uint8)
+    rgba[..., :3] = rgb
+    q = np.asarray(quality)
+    arr = np.asarray(vel, dtype=np.float32)
+    finite = np.isfinite(arr)
+    # Near-zero velocities fade slightly so the grey zero line does not hide
+    # the green/red couplet; real missing data stays fully transparent.
+    strength = np.where(finite, np.clip(0.55 + np.abs(np.nan_to_num(arr, nan=0.0)) / 70.0, 0.55, 1.0), 0.0)
+    lo, hi = VELOCITY_ALPHA_SCALE
+    alpha = np.zeros(arr.shape, dtype=np.float32)
+    gate = q == QUALITY_GATE
+    gridded = q == QUALITY_GRIDDED
+    alpha[gate] = (hi * strength)[gate]
+    alpha[gridded] = (lo * strength)[gridded]
+    rgba[..., 3] = np.clip(alpha * 255.0, 0, 255).astype(np.uint8)
+    return rgba
+
+
+def velocity_to_rgba_image(vel: np.ndarray, quality: np.ndarray, opacity: float = 1.0) -> np.ndarray:
+    """RGBA8 flat image for 2D maps. Alpha 0 = missing."""
+    rgb = velocity_to_rgb(vel)
+    rgba = np.zeros(rgb.shape[:-1] + (4,), dtype=np.uint8)
+    rgba[..., :3] = rgb
+    q = np.asarray(quality)
+    lo, hi = VELOCITY_ALPHA_SCALE
+    alpha = np.where(q == QUALITY_GATE, hi, np.where(q == QUALITY_GRIDDED, lo, 0.0))
+    rgba[..., 3] = np.clip(alpha * opacity * 255.0, 0, 255).astype(np.uint8)
+    return rgba
+
+
+def velocity_legend_entries() -> list[tuple[int, str]]:
+    xs = np.array([s[0] for s in VELOCITY_STOPS], dtype=np.float32)
+    entries: list[tuple[int, str]] = []
+    for step in VELOCITY_LEGEND_TICKS:
+        rgb = tuple(int(np.interp(step, xs, [s[1][c] for s in VELOCITY_STOPS])) for c in range(3))
+        entries.append((int(step), _hex(rgb)))
+    return entries
+
+
+def velocity_colorbar_stops_hex() -> list[tuple[float, str]]:
+    return [(float(v), _hex(rgb)) for v, rgb in VELOCITY_STOPS]
+
+
+def legend_entries_for_product(product: object = None, accessible: bool = False) -> list[tuple[int, str]]:
+    if radar_product(product) == PRODUCT_VELOCITY:
+        return velocity_legend_entries()
+    return legend_entries(accessible)
+
+
+def colorbar_stops_for_product(product: object = None) -> list[tuple[float, str]]:
+    if radar_product(product) == PRODUCT_VELOCITY:
+        return velocity_colorbar_stops_hex()
+    return colorbar_stops_hex()
+
+
+def legend_ticks_for_product(product: object = None) -> tuple[int, ...]:
+    if radar_product(product) == PRODUCT_VELOCITY:
+        return VELOCITY_LEGEND_TICKS
+    return (10, 20, 30, 40, 50, 60, 75)
+
+
 __all__ = [
     "ACCESSIBLE_STOPS",
     "ALPHA_RAMP_DBZ",
@@ -152,11 +278,26 @@ __all__ = [
     "COLORBAR_TICKS",
     "DBZ_STOPS",
     "LEGEND_STEPS",
+    "PRODUCT_REFLECTIVITY",
+    "PRODUCT_VELOCITY",
+    "VELOCITY_LEGEND_TICKS",
+    "VELOCITY_STOPS",
+    "colorbar_stops_for_product",
     "colorbar_stops_hex",
     "dbz_alpha_strength",
     "dbz_to_rgb",
     "dbz_to_rgba_image",
     "dbz_to_rgba_volume",
     "legend_entries",
+    "legend_entries_for_product",
+    "legend_ticks_for_product",
+    "product_of_volume",
+    "product_title_units",
+    "radar_product",
     "sample_dbz_color",
+    "velocity_colorbar_stops_hex",
+    "velocity_legend_entries",
+    "velocity_to_rgb",
+    "velocity_to_rgba_image",
+    "velocity_to_rgba_volume",
 ]

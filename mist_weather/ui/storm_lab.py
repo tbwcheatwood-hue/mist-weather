@@ -10,14 +10,21 @@ import os
 import time
 import uuid
 
-from PySide6.QtCore import QObject, QPointF, QRunnable, QThreadPool, QRectF, Qt, QTimer, Signal
+from datetime import date, datetime, timedelta, timezone
+
+from PySide6.QtCore import QDate, QObject, QPointF, QRunnable, QThreadPool, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter
 from PySide6.QtWidgets import (
     QComboBox,
+    QDateEdit,
+    QDialog,
+    QFormLayout,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QListWidget,
+    QListWidgetItem,
     QPushButton,
     QSizePolicy,
     QSlider,
@@ -37,7 +44,14 @@ from ..contracts import (
     TimelineCursor,
     VolumeSample,
 )
-from ..radar.colormap import colorbar_stops_hex
+from ..radar.colormap import (
+    PRODUCT_REFLECTIVITY,
+    PRODUCT_VELOCITY,
+    colorbar_stops_for_product,
+    legend_ticks_for_product,
+    product_title_units,
+    radar_product,
+)
 from ..radar.pack import StormPack, sample_volume
 from ..radar.storm_cells import StormCellTracker
 from ..util import format_utc
@@ -167,6 +181,14 @@ class ColorbarWidget(QWidget):
         self.setMaximumHeight(28)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self._threshold: float | None = None
+        self._product = PRODUCT_REFLECTIVITY
+
+    def set_product(self, product: str) -> None:
+        self._product = radar_product(product)
+        self.update()
+
+    def product(self) -> str:
+        return self._product
 
     def set_threshold(self, dbz: float | None) -> None:
         self._threshold = dbz
@@ -179,27 +201,30 @@ class ColorbarWidget(QWidget):
         bar_h = 11.0
         x0 = 4.0
         bw = max(20.0, w - 8.0)
-        stops = colorbar_stops_hex()
-        lo_dbz, hi_dbz = stops[0][0], stops[-1][0]
+        stops = colorbar_stops_for_product(self._product)
+        ticks = legend_ticks_for_product(self._product)
+        _, units = product_title_units(self._product)
+        lo_val, hi_val = stops[0][0], stops[-1][0]
         grad = QLinearGradient(x0, 0, x0 + bw, 0)
-        for dbz, hex_color in stops:
-            t = (dbz - lo_dbz) / max(1e-6, hi_dbz - lo_dbz)
+        for value, hex_color in stops:
+            t = (value - lo_val) / max(1e-6, hi_val - lo_val)
             grad.setColorAt(max(0.0, min(1.0, t)), QColor(hex_color))
         p.setPen(Qt.NoPen)
         p.setBrush(grad)
         p.drawRoundedRect(QRectF(x0, 1.0, bw, bar_h), 2.5, 2.5)
         f = QFont(); f.setPointSize(7); f.setBold(True); p.setFont(f)
         p.setPen(QColor(TEXT_MUTED))
-        for tick in (10, 20, 30, 40, 50, 60, 75):
-            t = (tick - lo_dbz) / max(1e-6, hi_dbz - lo_dbz)
+        for tick in ticks:
+            t = (tick - lo_val) / max(1e-6, hi_val - lo_val)
             tx = x0 + max(0.0, min(1.0, t)) * bw
-            label = f"{tick} dBZ"
+            label = f"{tick} {units}" if self._product != PRODUCT_VELOCITY else (f"{tick} {units}" if tick == 0 else str(tick))
             fm = p.fontMetrics()
             tw = fm.horizontalAdvance(label)
             lx = max(0.0, min(w - tw - 1.0, tx - tw / 2.0))
             p.drawText(QPointF(lx, h - 3.0), label)
-        if self._threshold is not None and lo_dbz <= self._threshold <= hi_dbz:
-            t = (self._threshold - lo_dbz) / (hi_dbz - lo_dbz)
+        if (self._product != PRODUCT_VELOCITY and self._threshold is not None
+                and lo_val <= self._threshold <= hi_val):
+            t = (self._threshold - lo_val) / (hi_val - lo_val)
             tx = x0 + t * bw
             p.setPen(QColor("#eef4fb"))
             p.drawLine(QRectF(tx, 0.0, 0.0, bar_h + 1.0).topLeft(),
@@ -212,6 +237,7 @@ class StormInspector(QFrame):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._product = PRODUCT_REFLECTIVITY
         self.setObjectName("card")
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
         lay = QHBoxLayout(self)
@@ -257,10 +283,22 @@ class StormInspector(QFrame):
         right.addStretch(1)
         lay.addLayout(right, 1)
 
+    def set_product(self, product: str) -> None:
+        new = radar_product(product)
+        if new == self._product:
+            return
+        self._product = new
+        if self.quality_pill.text().strip() in {"NO SELECTION", "OUTSIDE COVERAGE"} or self.value_label.text().startswith("—"):
+            self.set_hint()
+
+    def product(self) -> str:
+        return self._product
+
     def set_hint(self) -> None:
+        title, units = product_title_units(self._product)
         self.quality_pill.set_state("NO SELECTION", "muted")
         self.title_label.setText("Select a point on the slice")
-        self.value_label.setText("— dBZ")
+        self.value_label.setText(f"— {units}")
         self.value_label.setStyleSheet(f"font-size: 24px; font-weight: 750; color: {TEXT_PRIMARY};")
         self.meta_label.setText("Click the lit vertical slice to inspect value, height, scan time and quality. Drag the amber base line to move the slice.")
         self.derivation_label.setText(
@@ -268,7 +306,7 @@ class StormInspector(QFrame):
             "Estimated by gridding = the mean of neighbouring gates, with no gate at that voxel. "
             "Outside coverage = unknown space, never clear air."
         )
-        self.source_label.setText("Reflectivity in dBZ. Height is km above mean sea level. " + QUALITY_LABELS[0] + " is shown blank.")
+        self.source_label.setText(f"{title} in {units}. Height is km above mean sea level. " + QUALITY_LABELS[0] + " is shown blank.")
 
     def set_missing(self, frame_ref) -> None:
         self.quality_pill.set_state("FRAME MISSING", "red")
@@ -282,6 +320,7 @@ class StormInspector(QFrame):
         self.source_label.setText(f"Source ID: {frame_ref.source_id or frame_ref.frame_id} · not bundled in this compact pack.")
 
     def set_sample(self, sample: VolumeSample, frame_ref) -> None:
+        title, units = product_title_units(self._product)
         if sample.dbz is None:
             self.quality_pill.set_state("OUTSIDE COVERAGE", "muted")
             self.title_label.setText("Outside sampled coverage")
@@ -289,18 +328,18 @@ class StormInspector(QFrame):
             self.value_label.setStyleSheet(f"font-size: 22px; font-weight: 700; color: {TEXT_SECONDARY};")
         elif sample.quality == "measured_gate":
             self.quality_pill.set_state("MEASURED AT RADAR GATE", "live")
-            self.title_label.setText("Reflectivity at a radar gate")
-            self.value_label.setText(f"{sample.dbz:.1f} dBZ")
+            self.title_label.setText(f"{title} at a radar gate")
+            self.value_label.setText(f"{sample.dbz:.1f} {units}")
             self.value_label.setStyleSheet(f"font-size: 24px; font-weight: 750; color: {TEXT_PRIMARY};")
         else:
             self.quality_pill.set_state("ESTIMATED BY GRIDDING", "amber")
-            self.title_label.setText("Reflectivity from a gridded estimate")
-            self.value_label.setText(f"{sample.dbz:.1f} dBZ")
+            self.title_label.setText(f"{title} from a gridded estimate")
+            self.value_label.setText(f"{sample.dbz:.1f} {units}")
             self.value_label.setStyleSheet(f"font-size: 24px; font-weight: 750; color: {SEVERE_AMBER};")
         stamp = format_utc(sample.scan_time, "%Y-%m-%d %H:%M:%S UTC")
         station = ""
         fid = sample.frame_id or ""
-        if fid.startswith("live-") and len(fid.split("-")) > 1:
+        if fid.startswith(("live-", "archive-")) and len(fid.split("-")) > 1:
             station = fid.split("-")[1]
         site_note = f"{station} site" if station and station != "KTLX" else "KTLX 369 m site"
         self.meta_label.setText(
@@ -310,7 +349,7 @@ class StormInspector(QFrame):
         self.derivation_label.setText("How this value is derived: " + sample.derivation)
         contrib = f" · contributing scan {sample.contributing_scan}" if sample.contributing_scan else ""
         self.source_label.setText(
-            f"Source ID: {sample.source_id or sample.frame_id}{contrib} · units dBZ · heights km MSL (4/3-Earth beam model, {site_note})."
+            f"Source ID: {sample.source_id or sample.frame_id}{contrib} · units {units} · heights km MSL (4/3-Earth beam model, {site_note})."
         )
 
 
@@ -342,6 +381,239 @@ class _LiveWorker(QRunnable):
                 pass
 
 
+class _ArchiveListSignals(QObject):
+    done = Signal(str, str, object)
+    error = Signal(str, str, str)
+
+
+class _ArchiveListWorker(QRunnable):
+    """List archived scans off the UI thread (no UI access from the worker)."""
+
+    def __init__(self, generation: int, station: str, day_text: str, day):
+        super().__init__()
+        self.generation = generation
+        self.station = station
+        self.day_text = day_text
+        self.day = day
+        self.signals = _ArchiveListSignals()
+
+    def run(self) -> None:
+        try:
+            from ..radar import archive
+            entries = archive.list_archive_volumes(self.station, self.day)
+        except Exception as exc:  # noqa: BLE001 - reported on the UI thread
+            try:
+                self.signals.error.emit(str(self.generation), self.station, str(exc))
+            except RuntimeError:
+                pass
+        else:
+            try:
+                self.signals.done.emit(str(self.generation), self.station, list(entries))
+            except RuntimeError:
+                pass
+
+
+class ArchiveDialog(QDialog):
+    """Pick a station and UTC date, list archived Level II scans, load one."""
+
+    loadRequested = Signal(str, str)
+
+    def __init__(self, sites=None, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Load archived NEXRAD scan")
+        self.setMinimumWidth(430)
+        self._sites = list(sites or [])
+        self._entries: list = []
+        self._workers: dict[int, _ArchiveListWorker] = {}
+        self._generation = 0
+        self._loading = False
+        self._closed = False
+
+        lay = QVBoxLayout(self)
+        intro = QLabel("Load a past Level II reflectivity volume from NOAA's public S3 archive. Archived scans are historical replay, never live data.")
+        intro.setWordWrap(True)
+        lay.addWidget(intro)
+
+        form = QFormLayout()
+        self.station_combo = QComboBox()
+        self.station_combo.setEditable(True)
+        self.station_combo.setInsertPolicy(QComboBox.NoInsert)
+        self.station_combo.setToolTip("Radar station: nearest sites are listed; type any 4-letter WSR-88D id such as KTLX.")
+        seen: set[str] = set()
+        for site in self._sites:
+            sid = str(site.station_id or "").upper()
+            if sid and sid not in seen:
+                seen.add(sid)
+                self.station_combo.addItem(f"{sid} · {site.name}", sid)
+        if not seen:
+            self.station_combo.addItem("KTLX · Oklahoma City", "KTLX")
+        form.addRow("Radar station", self.station_combo)
+
+        yesterday = datetime.now(timezone.utc).date() - timedelta(days=1)
+        self.date_edit = QDateEdit()
+        self.date_edit.setCalendarPopup(True)
+        self.date_edit.setDisplayFormat("yyyy-MM-dd")
+        self.date_edit.setDate(QDate(yesterday.year, yesterday.month, yesterday.day))
+        self.date_edit.setMinimumDate(QDate(yesterday.year, yesterday.month, yesterday.day).addDays(-30))
+        self.date_edit.setMaximumDate(QDate(yesterday.year, yesterday.month, yesterday.day))
+        self.date_edit.setToolTip("UTC date of the archived volume (yesterday or up to 30 days back).")
+        form.addRow("UTC date", self.date_edit)
+        lay.addLayout(form)
+
+        row = QHBoxLayout()
+        self.find_btn = QPushButton("Find scans")
+        self.find_btn.setProperty("role", "ghost")
+        self.find_btn.clicked.connect(self.find_scans)
+        row.addWidget(self.find_btn)
+        self.status_label = QLabel("Choose a station and date, then press Find scans.")
+        self.status_label.setObjectName("small")
+        self.status_label.setWordWrap(True)
+        row.addWidget(self.status_label, 1)
+        lay.addLayout(row)
+
+        self.scan_list = QListWidget()
+        self.scan_list.setMinimumHeight(160)
+        self.scan_list.setToolTip("Archived scans for that station and day, oldest first.")
+        self.scan_list.currentRowChanged.connect(self._on_row_changed)
+        self.scan_list.itemDoubleClicked.connect(lambda _item: self._emit_load())
+        lay.addWidget(self.scan_list)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        self.cancel_btn = QPushButton("Cancel")
+        self.cancel_btn.setProperty("role", "ghost")
+        self.cancel_btn.clicked.connect(self.reject)
+        buttons.addWidget(self.cancel_btn)
+        self.load_btn = QPushButton("Load selected scan")
+        self.load_btn.setEnabled(False)
+        self.load_btn.clicked.connect(self._emit_load)
+        buttons.addWidget(self.load_btn)
+        lay.addLayout(buttons)
+
+    # ---- helpers ------------------------------------------------------
+    def station_text(self) -> str:
+        text = self.station_combo.currentText() or ""
+        text = text.split("·", 1)[0].strip().upper()
+        if " " in text:
+            text = text.split()[0]
+        return text
+
+    def selected_day(self) -> date:
+        qd = self.date_edit.date()
+        try:
+            return qd.toPython()
+        except Exception:
+            return date(qd.year(), qd.month(), qd.day())
+
+    def entries(self) -> list:
+        return list(self._entries)
+
+    def selected_entry(self):
+        row = self.scan_list.currentRow()
+        if 0 <= row < len(self._entries):
+            return self._entries[row]
+        return None
+
+    def set_station(self, station: str) -> None:
+        station = str(station or "").strip().upper()
+        idx = self.station_combo.findData(station)
+        if idx >= 0:
+            self.station_combo.setCurrentIndex(idx)
+        else:
+            self.station_combo.setEditText(station)
+
+    def set_day(self, day: date) -> None:
+        self.date_edit.setDate(QDate(day.year, day.month, day.day))
+
+    # ---- listing ------------------------------------------------------
+    def find_scans(self) -> None:
+        station = self.station_text()
+        if len(station) != 4 or not station.isalnum():
+            self._set_status("Enter a 4-letter radar station id such as KTLX.", error=True)
+            return
+        day = self.selected_day()
+        self._generation += 1
+        gen = self._generation
+        self._loading = True
+        self._entries = []
+        self.scan_list.clear()
+        self.load_btn.setEnabled(False)
+        self.find_btn.setEnabled(False)
+        self._set_status(f"Listing {station} scans for {day.isoformat()} (UTC)…")
+        worker = _ArchiveListWorker(gen, station, day.isoformat(), day)
+        self._workers[gen] = worker
+
+        def done(gen_text, _station, entries):
+            try:
+                self._on_list_done(int(gen_text), entries)
+            except RuntimeError:
+                pass
+
+        def failed(gen_text, _station, message):
+            try:
+                self._on_list_error(int(gen_text), message)
+            except RuntimeError:
+                pass
+
+        worker.signals.done.connect(done)
+        worker.signals.error.connect(failed)
+        QThreadPool.globalInstance().start(worker)
+
+    def _on_list_done(self, gen: int, entries) -> None:
+        self._workers.pop(gen, None)
+        if self._closed or gen != self._generation:
+            return
+        self._loading = False
+        self.find_btn.setEnabled(True)
+        self._entries = list(entries or [])
+        self.scan_list.clear()
+        for entry in self._entries:
+            label = entry.label if hasattr(entry, "label") else str(entry)
+            item = QListWidgetItem(label)
+            item.setToolTip(getattr(entry, "key", ""))
+            self.scan_list.addItem(item)
+        if self._entries:
+            self.scan_list.setCurrentRow(len(self._entries) - 1)
+            self._set_status(f"{len(self._entries)} archived scans found. Pick one and press Load.")
+            self.load_btn.setEnabled(True)
+        else:
+            self._set_status("No archived scans found for that station and day (try another day or station).")
+
+    def _on_list_error(self, gen: int, message: str) -> None:
+        self._workers.pop(gen, None)
+        if self._closed or gen != self._generation:
+            return
+        self._loading = False
+        self.find_btn.setEnabled(True)
+        self._entries = []
+        self.scan_list.clear()
+        self.load_btn.setEnabled(False)
+        self._set_status(f"Archive listing failed: {message}", error=True)
+
+    def _set_status(self, text: str, *, error: bool = False) -> None:
+        self.status_label.setText(text)
+        self.status_label.setStyleSheet("color: #ffb3b3;" if error else f"color: {TEXT_MUTED};")
+
+    def _on_row_changed(self, row: int) -> None:
+        self.load_btn.setEnabled(0 <= row < len(self._entries))
+
+    def _emit_load(self) -> None:
+        entry = self.selected_entry()
+        if entry is None:
+            return
+        station = (getattr(entry, "station_id", "") or self.station_text()).upper()
+        key = getattr(entry, "key", "")
+        if not key:
+            return
+        self.loadRequested.emit(station, key)
+        self.accept()
+
+    def closeEvent(self, event) -> None:
+        self._closed = True
+        self._generation += 1
+        super().closeEvent(event)
+
+
 class StormLabWorkspace(QWidget):
     """Storm Lab workspace: live NEXRAD or historical replay in one volume viewport."""
 
@@ -359,6 +631,11 @@ class StormLabWorkspace(QWidget):
         self.live_station = "KTLX"
         self.live_status = "Not fetched"
         self.live_error = ""
+        self._product = PRODUCT_REFLECTIVITY
+        self._archive_volume: LiveVolumeScan | None = None
+        self._archive_mode = False
+        self._archive_loading = False
+        self._archive_dialog: ArchiveDialog | None = None
         self._live_loading = False
         self._live_loading_station = ""
         self._live_active_code = ""
@@ -462,6 +739,20 @@ class StormLabWorkspace(QWidget):
         self.source_combo.setMinimumContentsLength(14)
         self.source_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         header_flow.add(self.source_combo)
+        self.archive_btn = QPushButton("Archive scan…")
+        self.archive_btn.setProperty("role", "ghost")
+        self.archive_btn.setToolTip("Pick any past UTC day and station from NOAA's public archive. Archived scans are historical replay, never live.")
+        self.archive_btn.setMinimumWidth(88)
+        self.archive_btn.clicked.connect(self.open_archive_dialog)
+        self.product_combo = QComboBox()
+        self.product_combo.setToolTip("Radar product for live/archived volumes: reflectivity (dBZ) or base velocity (m/s). The bundled KTLX replay is reflectivity only.")
+        self.product_combo.addItem("Reflectivity · dBZ", PRODUCT_REFLECTIVITY)
+        self.product_combo.addItem("Base Velocity · m/s", PRODUCT_VELOCITY)
+        self.product_combo.setAccessibleName("Radar product")
+        self.product_combo.setMinimumWidth(112)
+        self.product_combo.setMinimumContentsLength(8)
+        self.product_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.product_combo.currentIndexChanged.connect(self._on_product_changed)
         self.site_combo = QComboBox()
         self.site_combo.setToolTip("Nearest WSR-88D radar sites for the active location. Pick one to load its latest volume.")
         self.site_combo.setMinimumWidth(110)
@@ -738,6 +1029,8 @@ class StormLabWorkspace(QWidget):
         cam_lbl.setObjectName("small")
         cam_lbl.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 9px; font-weight: 700;")
         cam_flow.add(cam_lbl)
+        cam_flow.add(self.archive_btn)
+        cam_flow.add(self.product_combo)
         self.camera_buttons: dict[str, QPushButton] = {}
         for key, label in (
             ("perspective", "PERSPECTIVE"),
@@ -838,6 +1131,9 @@ class StormLabWorkspace(QWidget):
 
         # Control wiring.
         self.source_combo.currentIndexChanged.connect(self._on_source_changed)
+        # Choosing a source from the list also exits an archive view when the
+        # highlighted item is already the historical replay entry.
+        self.source_combo.activated.connect(self._on_source_activated)
         self.site_combo.currentIndexChanged.connect(self._on_site_changed)
 
     def _wire_state(self) -> None:
@@ -857,6 +1153,11 @@ class StormLabWorkspace(QWidget):
         if hasattr(self.state, "liveVolumeChanged"):
             try:
                 self.state.liveVolumeChanged.connect(self._on_state_live_volume)
+            except Exception:
+                pass
+        if hasattr(self.state, "archiveVolumeChanged"):
+            try:
+                self.state.archiveVolumeChanged.connect(self._on_state_archive_volume)
             except Exception:
                 pass
 
@@ -998,23 +1299,40 @@ class StormLabWorkspace(QWidget):
             self.live_info_label.setText("Historical replay selected · live NEXRAD fetch idle")
         self._sync_frame()
 
+    def _mode_label_text(self) -> str:
+        if self._archive_mode:
+            return "HISTORICAL ARCHIVE"
+        return "HISTORICAL REPLAY" if self._historical_mode else "LIVE NEXRAD"
+
     def _apply_source_mode(self) -> None:
-        if self._historical_mode:
+        if self._archive_mode:
+            station = self._archive_volume.station_id if self._archive_volume is not None else "—"
+            self.mode_pill.set_state(f"ARCHIVED · {station}", "amber")
+            self.live_refresh_btn.setText("Refresh live scan")
+        elif self._historical_mode:
             self.mode_pill.set_state("HISTORICAL REPLAY", "amber")
             self.live_refresh_btn.setText("Refresh live scan")
         else:
-            self.mode_pill.set_state(f"LIVE NEXRAD · {self.live_station}", "live" if self.live_volume else "amber")
-        label = "HISTORICAL REPLAY" if self._historical_mode else "LIVE NEXRAD"
+            pill = f"LIVE NEXRAD · {self.live_station}"
+            if self._product == PRODUCT_VELOCITY:
+                pill += " · VELOCITY"
+            self.mode_pill.set_state(pill, "live" if self.live_volume else "amber")
+        label = self._mode_label_text()
         for w in (self.gl_widget, self.fallback_widget):
             if w is not None and hasattr(w, "set_mode_label"):
                 w.set_mode_label(label)
         self._refresh_header()
 
     def _refresh_header(self) -> None:
-        station = self.live_station if not self._historical_mode else "KTLX"
+        if self._archive_mode and self._archive_volume is not None:
+            station = self._archive_volume.station_id or "—"
+        else:
+            station = self.live_station if not self._historical_mode else "KTLX"
         self.title_label.setText(f"STORM LAB 3D · {station}")
         vcp = None
-        if not self._historical_mode and self.live_volume is not None:
+        if self._archive_mode and self._archive_volume is not None:
+            vcp = self._archive_volume.vcp
+        elif not self._historical_mode and self.live_volume is not None:
             vcp = self.live_volume.vcp
         elif self._historical_mode:
             vol = self._current_volume()
@@ -1023,15 +1341,19 @@ class StormLabWorkspace(QWidget):
             except Exception:
                 vcp = None
         self.subtitle_label.setText(f"VOLUMETRIC CELL SCAN · VCP-{vcp if vcp is not None else '—'}")
-        # Timestep badge from the active frame / live scan.
+        # Timestep badge from the active frame / live / archived scan.
         stamp = "—"
         ago = ""
-        if not self._historical_mode and self.live_volume is not None:
+        if self._archive_mode and self._archive_volume is not None:
+            scan_time = getattr(self._archive_volume, "scan_time", None)
+            if scan_time is not None:
+                stamp = format_utc(scan_time, "%I:%M %p UTC").lstrip("0")
+                ago = f" ({scan_time.strftime('%Y-%m-%d')} · ARCHIVED)"
+        elif not self._historical_mode and self.live_volume is not None:
             scan_time = getattr(self.live_volume, "scan_time", None)
             if scan_time is not None:
                 stamp = format_utc(scan_time, "%I:%M %p UTC").lstrip("0")
                 try:
-                    from datetime import datetime, timezone
                     now = datetime.now(timezone.utc)
                     dt = scan_time if scan_time.tzinfo else scan_time.replace(tzinfo=timezone.utc)
                     mins = max(0, int((now - dt).total_seconds() // 60))
@@ -1061,6 +1383,10 @@ class StormLabWorkspace(QWidget):
     def _on_place_changed(self) -> None:
         if self._closed:
             return
+        if self._archive_mode and getattr(self.state, "archive_volume", None) is None:
+            self._archive_mode = False
+            self._archive_volume = None
+            self._archive_loading = False
         self._refresh_location_combo()
         # A new place has new nearest radars, even while offline or in replay.
         self._live_sites = self._load_sites()
@@ -1095,12 +1421,18 @@ class StormLabWorkspace(QWidget):
         if self._suppress_source_signal:
             return
         mode = self.source_combo.currentData() or "replay"
+        # Choosing live or the bundled KTLX replay exits any archive view.
+        self._archive_mode = False
+        self._archive_loading = False
         if mode == "replay":
             self._historical_mode = True
             self._tracker.reset()
             self.live_banner.setVisible(False)
             self.live_info_label.setText("Historical replay selected · shared cursor controls the scans")
+            self._set_product_combo(PRODUCT_REFLECTIVITY)
+            self._product = PRODUCT_REFLECTIVITY
             self._apply_source_mode()
+            self._apply_renderer_settings()
             self._sync_frame()
         else:
             self._historical_mode = False
@@ -1113,6 +1445,10 @@ class StormLabWorkspace(QWidget):
             else:
                 self.refresh_live()
 
+    def _on_source_activated(self, index: int) -> None:
+        if self._archive_mode:
+            self._on_source_changed(index)
+
     def _on_site_changed(self, _index: int) -> None:
         if self._suppress_site_signal:
             return
@@ -1123,6 +1459,8 @@ class StormLabWorkspace(QWidget):
         self._tracker = StormCellTracker(station)
         self.live_volume = None
         self._live_selection = None
+        self._archive_mode = False
+        self._archive_loading = False
         if self._historical_mode:
             # Choosing a radar site is a live action: switch from replay only when LIVE is possible.
             if not self._is_live_state():
@@ -1143,7 +1481,7 @@ class StormLabWorkspace(QWidget):
         from ..radar.live_nexrad import fetch_live_volume
 
         site = next((s for s in self._live_sites if s.station_id.upper() == station.upper()), None)
-        return fetch_live_volume(station, site=site)
+        return fetch_live_volume(station, site=site, product=self._product)
 
     def _auto_live_refresh(self) -> None:
         if self._closed or not self._is_live_state():
@@ -1176,8 +1514,11 @@ class StormLabWorkspace(QWidget):
         self.source_combo.setCurrentIndex(0)
         self._suppress_source_signal = False
         self.live_banner.setVisible(False)
+        self._archive_mode = False
+        self._archive_loading = False
+        product_txt = " base velocity (m/s)" if self._product == PRODUCT_VELOCITY else ""
         self.mode_pill.set_state(f"LIVE NEXRAD · {station} · LOADING", "amber")
-        self.live_info_label.setText(f"Fetching latest {station} Level II volume from NOAA S3…")
+        self.live_info_label.setText(f"Fetching latest {station} Level II{product_txt} volume from NOAA S3…")
         self._refresh_header()
         # In the merged app, state.refresh_radar fetches the live volume and
         # reports liveVolumeChanged; use it unless a test/custom loader is set.
@@ -1186,7 +1527,10 @@ class StormLabWorkspace(QWidget):
                 and bool(getattr(self.state, "location_configured", True))
                 and self._live_loader == self._default_live_loader):
             try:
-                merged_refresh()
+                try:
+                    merged_refresh(product=self._product)
+                except TypeError:
+                    merged_refresh()
             except Exception as exc:  # noqa: BLE001
                 self._show_live_error(str(exc), "network")
             return
@@ -1241,6 +1585,53 @@ class StormLabWorkspace(QWidget):
             return
         self._show_live_error(message, "decode_failed")
 
+    def _set_product_combo(self, product: str) -> None:
+        prod = radar_product(product)
+        idx = self.product_combo.findData(prod)
+        if idx < 0:
+            return
+        self.product_combo.blockSignals(True)
+        self.product_combo.setCurrentIndex(idx)
+        self.product_combo.blockSignals(False)
+
+    def _on_product_changed(self, _index: int) -> None:
+        new_product = radar_product(self.product_combo.currentData())
+        if new_product == self._product:
+            return
+        # Bundled KTLX replay pack and archive volumes carry reflectivity only.
+        if self._archive_mode or (self._historical_mode and not self._is_live_state()):
+            self._set_product_combo(PRODUCT_REFLECTIVITY)
+            self._try_emit_status("Base velocity needs a live NEXRAD volume. The bundled KTLX replay and archive scans are reflectivity only.")
+            return
+        if self._historical_mode:
+            self._set_product_combo(PRODUCT_REFLECTIVITY)
+            self._try_emit_status("Base velocity needs a live NEXRAD volume. Switch the source to Live NEXRAD first.")
+            return
+        if not self._is_live_state():
+            self._set_product_combo(PRODUCT_REFLECTIVITY)
+            self._try_emit_status("Base velocity needs online LIVE mode.")
+            return
+        self._product = new_product
+        self.live_volume = None
+        self._live_selection = None
+        self.inspector.set_product(self._product)
+        self.colorbar.set_product(self._product)
+        self._apply_renderer_settings()
+        self.threshold_slider.setEnabled(self._product != PRODUCT_VELOCITY)
+        self._update_threshold_label()
+        self.refresh_live()
+
+    def set_product(self, product: str) -> None:
+        """Test/UI hook: select reflectivity or velocity and reload live volume."""
+        self._set_product_combo(product)
+        self._on_product_changed(self.product_combo.currentIndex())
+
+    def _update_threshold_label(self) -> None:
+        if self._product == PRODUCT_VELOCITY:
+            self.threshold_label.setText("n/a · velocity")
+        else:
+            self.threshold_label.setText(f"{int(self.threshold_dbz)} dBZ")
+
     def _apply_live_volume(self, scan: LiveVolumeScan) -> None:
         self.live_volume = scan
         self.live_status = "ok"
@@ -1249,6 +1640,14 @@ class StormLabWorkspace(QWidget):
         self._live_loading_station = ""
         self._live_active_code = ""
         self._historical_mode = False
+        self._archive_mode = False
+        self._archive_loading = False
+        self._product = radar_product(scan.volume)
+        self._set_product_combo(self._product)
+        self.inspector.set_product(self._product)
+        self.colorbar.set_product(self._product)
+        self.threshold_slider.setEnabled(self._product != PRODUCT_VELOCITY)
+        self._update_threshold_label()
         if scan.station_id:
             self.live_station = scan.station_id.upper()
         self._suppress_source_signal = True
@@ -1273,17 +1672,131 @@ class StormLabWorkspace(QWidget):
         stamp = format_utc(scan.scan_time, "%Y-%m-%d %H:%M:%S UTC")
         vcp = f"VCP {scan.vcp}" if scan.vcp is not None else "VCP —"
         detail = f" · {scan.detail}" if scan.detail else ""
-        self.live_info_label.setText(f"{self.live_station} · {stamp} · {vcp} · LIVE{detail}")
-        self.mode_pill.set_state(f"LIVE NEXRAD · {self.live_station}", "live")
-        self._update_cells_for_volume(vol, scan.scan_time)
+        title, units = product_title_units(self._product)
+        self.live_info_label.setText(f"{self.live_station} · {stamp} · {vcp} · {title} ({units}) · LIVE{detail}")
+        self.mode_pill.set_state(f"LIVE NEXRAD · {self.live_station}" + (" · VELOCITY" if self._product == PRODUCT_VELOCITY else ""), "live")
+        if self._product == PRODUCT_REFLECTIVITY:
+            self._update_cells_for_volume(vol, scan.scan_time)
+        else:
+            # Storm-cell tracking is a reflectivity product; do not run it on velocity.
+            self.set_storm_cells([])
         self._refresh_header()
         self._sync_transport()
         self._update_render_status()
-        self._try_emit_status(f"Live NEXRAD volume loaded: {self.live_station} {stamp}.")
+        self._try_emit_status(f"Live NEXRAD {title.lower()} volume loaded: {self.live_station} {stamp}.")
 
     def set_live_volume(self, scan: LiveVolumeScan) -> None:
         """Test/UI hook: inject a decoded live volume without network access."""
         self._apply_live_volume(scan)
+
+    # ---- historical archive -------------------------------------------
+    def open_archive_dialog(self) -> ArchiveDialog:
+        dialog = ArchiveDialog(self._live_sites, self)
+        dialog.loadRequested.connect(self._on_archive_load_requested)
+        self._archive_dialog = dialog
+        dialog.show()
+        return dialog
+
+    def _on_archive_load_requested(self, station: str, key: str) -> None:
+        self._archive_loading = True
+        self._archive_mode = False
+        self.live_banner.setVisible(False)
+        self.mode_pill.set_state(f"ARCHIVE · {station} · LOADING", "amber")
+        self.live_info_label.setText(f"Fetching archived {station} scan from NOAA S3… (historical replay, not live)")
+        loader = getattr(self.state, "load_archive_volume", None)
+        if callable(loader):
+            try:
+                loader(station, key)
+                return
+            except Exception as exc:  # noqa: BLE001
+                self._show_archive_error(str(exc))
+                return
+        self._show_archive_error("This state does not support archive loading.")
+
+    def _show_archive_error(self, message: str) -> None:
+        self._archive_loading = False
+        self._archive_mode = False
+        self.live_banner_label.setText(f"ARCHIVE UNAVAILABLE — {message}")
+        self.banner_retry_btn.setEnabled(False)
+        self.banner_next_site_btn.setEnabled(False)
+        self.banner_fallback_btn.setEnabled(True)
+        self.banner_composite_btn.setEnabled(True)
+        self.live_banner.setVisible(True)
+        self.live_info_label.setText("Archive scan unavailable; choose another day/station or use live/bundled replay.")
+        self._apply_source_mode()
+        self._sync_frame()
+        self._try_emit_status(f"Archive unavailable: {message}")
+
+    def _on_state_archive_volume(self) -> None:
+        if self._closed:
+            return
+        scan = getattr(self.state, "archive_volume", None)
+        if isinstance(scan, LiveVolumeScan):
+            self._apply_archive_volume(scan)
+            return
+        if self._archive_mode and scan is None:
+            # Archive was cleared (for example place or mode change).
+            self._archive_mode = False
+            self._archive_volume = None
+            self._apply_source_mode()
+            self._sync_frame()
+            return
+        if self._archive_loading:
+            status = str(getattr(self.state, "archive_status", "") or "")
+            if status and ("unavailable" in status.lower() or "failed" in status.lower() or "invalid" in status.lower()):
+                self._show_archive_error(status)
+
+    def _apply_archive_volume(self, scan: LiveVolumeScan) -> None:
+        self._archive_volume = scan
+        self._archive_mode = True
+        self._archive_loading = False
+        self._historical_mode = False
+        self._live_loading = False
+        self._live_loading_station = ""
+        self._live_active_code = ""
+        self._live_selection = None
+        self._product = PRODUCT_REFLECTIVITY
+        self._set_product_combo(PRODUCT_REFLECTIVITY)
+        self.inspector.set_product(PRODUCT_REFLECTIVITY)
+        self.colorbar.set_product(PRODUCT_REFLECTIVITY)
+        self.threshold_slider.setEnabled(True)
+        self._update_threshold_label()
+        if scan.station_id:
+            self.live_station = scan.station_id.upper()
+        # Archived scans are historical: keep the source selector on the historical
+        # entry so it never claims LIVE while an archived volume is displayed.
+        self._suppress_source_signal = True
+        idx = self.source_combo.findData("replay")
+        if idx >= 0:
+            self.source_combo.setCurrentIndex(idx)
+        self._suppress_source_signal = False
+        self.live_banner.setVisible(False)
+        self._apply_source_mode()
+        self._apply_renderer_settings()
+        vol = scan.volume
+        for w in (self.gl_widget, self.fallback_widget):
+            if w is None:
+                continue
+            w.set_volume(vol)
+            w.set_slice_fraction(self.state.slice_fraction)
+            w.set_selected_point(None, None, None)
+        self.inspector.set_hint()
+        stamp = format_utc(scan.scan_time, "%Y-%m-%d %H:%M:%S UTC")
+        vcp = f"VCP {scan.vcp}" if scan.vcp is not None else "VCP —"
+        detail = f" · {scan.detail}" if scan.detail else ""
+        self.live_info_label.setText(
+            f"{self.live_station} · {stamp} · {vcp} · ARCHIVED historical replay (not live){detail}"
+        )
+        self.mode_pill.set_state(f"ARCHIVED · {self.live_station}", "amber")
+        self.set_storm_cells([])
+        self._refresh_header()
+        self._sync_transport()
+        self._update_render_status()
+        self._try_emit_status(f"Archived {self.live_station} scan loaded: {stamp} (historical replay, not live).")
+
+    def set_archive_volume(self, scan: LiveVolumeScan) -> None:
+        """Test/UI hook: inject a decoded archive volume without network access."""
+        self._apply_archive_volume(scan)
 
     def _show_live_error(self, message: str, kind: str = "decode_failed") -> None:
         self._live_loading = False
@@ -1294,6 +1807,8 @@ class StormLabWorkspace(QWidget):
         self.live_volume = None
         self._live_selection = None
         self._historical_mode = False
+        self._archive_mode = False
+        self._archive_loading = False
         self._suppress_source_signal = True
         self.source_combo.setCurrentIndex(0)
         self._suppress_source_signal = False
@@ -1342,7 +1857,7 @@ class StormLabWorkspace(QWidget):
             setter("radar")
 
     def _on_state_live_volume(self) -> None:
-        if self._closed:
+        if self._closed or self._archive_mode:
             return
         if self._historical_mode or not self._is_live_state():
             self._live_loading = False
@@ -1404,6 +1919,8 @@ class StormLabWorkspace(QWidget):
         self._try_emit_status(f"GPU renderer unavailable — using 2D fallback. {message}")
 
     def _current_volume(self):
+        if self._archive_mode and self._archive_volume is not None:
+            return self._archive_volume.volume
         if not self._historical_mode and self.live_volume is not None:
             return self.live_volume.volume
         return self.state.frame_volume()
@@ -1421,7 +1938,7 @@ class StormLabWorkspace(QWidget):
         if hasattr(dst, "set_elevation_km"):
             dst.set_elevation_km(self.elevation_km)
         if hasattr(dst, "set_mode_label"):
-            dst.set_mode_label("HISTORICAL REPLAY" if self._historical_mode else "LIVE NEXRAD")
+            dst.set_mode_label(self._mode_label_text())
         if hasattr(dst, "set_show_lightning"):
             dst.set_show_lightning(self._show_lightning)
         if hasattr(dst, "set_show_cell_cones"):
@@ -1433,7 +1950,15 @@ class StormLabWorkspace(QWidget):
         if hasattr(dst, "set_lightning_flashes"):
             dst.set_lightning_flashes(self._lightning_flashes)
         dst.set_volume(vol)
-        if self._historical_mode:
+        if self._archive_mode:
+            if self._archive_volume is not None:
+                if self._live_selection is not None:
+                    dst.set_selected_point(*self._live_selection)
+                else:
+                    dst.set_selected_point(None, None, None)
+            else:
+                dst.set_selected_point(None, None, None)
+        elif self._historical_mode:
             cur = self.state.cursor.current()
             sel = self.state.selection
             if sel and cur is not None and sel.get("frame_id") == cur.frame_id:
@@ -1446,7 +1971,9 @@ class StormLabWorkspace(QWidget):
             dst.set_selected_point(None, None, None)
 
     def _apply_renderer_settings(self) -> None:
-        label = "HISTORICAL REPLAY" if self._historical_mode else "LIVE NEXRAD"
+        label = self._mode_label_text()
+        self.inspector.set_product(self._product)
+        self.colorbar.set_product(self._product)
         for w in (self.gl_widget, self.fallback_widget):
             if w is None:
                 continue
@@ -1743,6 +2270,9 @@ class StormLabWorkspace(QWidget):
         return timer
 
     def _on_play_clicked(self) -> None:
+        if self._archive_mode:
+            self._try_emit_status("Archived scans are single volumes; the timeline replay applies to the bundled KTLX replay pack.")
+            return
         if not self._historical_mode:
             # Playing the shared timeline moves into historical replay.
             self._historical_mode = True
@@ -1780,6 +2310,19 @@ class StormLabWorkspace(QWidget):
             self.setFocus(Qt.OtherFocusReason)
 
     def _sync_transport(self) -> None:
+        if self._archive_mode and self._archive_volume is not None:
+            self._suppress_transport = True
+            self.timeline_slider.setRange(0, 0)
+            self.timeline_slider.setValue(0)
+            self._suppress_transport = False
+            self.timeline_slider.setEnabled(False)
+            self.play_btn.setEnabled(False)
+            self.play_btn.setText("Play")
+            scan_time = getattr(self._archive_volume, "scan_time", None)
+            stamp = format_utc(scan_time, "%I:%M %p UTC").lstrip("0") if scan_time is not None else "—"
+            self.transport_time_label.setText(f"{stamp} · ARCHIVED")
+            self.transport_end_label.setText("single archived scan · not on the KTLX timeline")
+            return
         cursor = getattr(self.state, "cursor", None)
         frames = list(getattr(cursor, "frames", []) or [])
         n = len(frames)
@@ -1806,7 +2349,7 @@ class StormLabWorkspace(QWidget):
         self._sync_play_state()
 
     def _on_transport_slider(self, value: int) -> None:
-        if self._suppress_transport:
+        if self._suppress_transport or self._archive_mode:
             return
         cursor = getattr(self.state, "cursor", None)
         frames = list(getattr(cursor, "frames", []) or [])
@@ -1854,7 +2397,28 @@ class StormLabWorkspace(QWidget):
             source_id=scan.source_key,
         )
 
+    def _archive_frame_ref(self) -> RadarFrameRef:
+        scan = self._archive_volume
+        if scan is None:
+            return RadarFrameRef(frame_id="archive-none", time=None, label="archived")
+        return RadarFrameRef(
+            frame_id=scan.frame_id,
+            time=scan.scan_time,
+            label=(scan.scan_time.strftime("%Y-%m-%d %H:%M:%S UTC") if scan.scan_time else "archived") + " · ARCHIVED",
+            source_id=scan.source_key,
+        )
+
     def _on_point_picked(self, lat: float, lon: float, z_km: float) -> None:
+        if self._archive_mode:
+            if self._archive_volume is None:
+                return
+            self._live_selection = (float(lat), float(lon), float(z_km))
+            active = self._active_view()
+            active.set_selected_point(lat, lon, z_km)
+            sample = sample_volume(self._archive_volume.volume, lat, lon, z_km)
+            self.inspector.set_sample(sample, self._archive_frame_ref())
+            self._update_render_status()
+            return
         if not self._historical_mode:
             if self.live_volume is None:
                 return
@@ -1873,6 +2437,8 @@ class StormLabWorkspace(QWidget):
 
     # ---- frame & selection sync --------------------------------------
     def _on_cursor_changed(self) -> None:
+        if self._archive_mode:
+            return
         if self._is_live_state() and not self._historical_mode:
             # Choosing a time on the shared timeline/citation enters historical replay.
             self._historical_mode = True
@@ -1885,6 +2451,20 @@ class StormLabWorkspace(QWidget):
         self._sync_frame()
 
     def _sync_frame(self) -> None:
+        if self._archive_mode and self._archive_volume is not None:
+            vol = self._archive_volume.volume
+            active = self._active_view()
+            for w in (self.gl_widget, self.fallback_widget):
+                if w is None:
+                    continue
+                w.set_volume(vol)
+                w.set_slice_fraction(self.state.slice_fraction)
+            active.set_volume(vol)
+            self._sync_selection()
+            self._update_render_status()
+            self._refresh_header()
+            self._sync_transport()
+            return
         if not self._historical_mode:
             if self.live_volume is not None:
                 self._apply_live_volume(self.live_volume)
@@ -1944,6 +2524,17 @@ class StormLabWorkspace(QWidget):
 
     def _sync_selection(self) -> None:
         active = self._active_view()
+        if self._archive_mode:
+            if self._archive_volume is None or self._live_selection is None:
+                active.set_selected_point(None, None, None)
+                if self._archive_volume is not None:
+                    self.inspector.set_hint()
+                return
+            lat, lon, z = self._live_selection
+            active.set_selected_point(lat, lon, z)
+            sample = sample_volume(self._archive_volume.volume, lat, lon, z)
+            self.inspector.set_sample(sample, self._archive_frame_ref())
+            return
         if not self._historical_mode:
             if self.live_volume is None or self._live_selection is None:
                 active.set_selected_point(None, None, None)
@@ -1997,6 +2588,14 @@ class StormLabWorkspace(QWidget):
         self._live_loading_station = ""
         self._live_active_code = ""
         self._live_workers.clear()
+        self._archive_loading = False
+        dialog = getattr(self, "_archive_dialog", None)
+        if dialog is not None:
+            try:
+                dialog.close()
+            except Exception:
+                pass
+        self._archive_dialog = None
         try:
             self._telemetry_timer.stop()
         except Exception:

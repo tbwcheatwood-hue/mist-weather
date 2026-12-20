@@ -21,7 +21,7 @@ import time
 from collections import deque
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, QTimer, Qt, Signal
+from PySide6.QtCore import QCoreApplication, QEvent, QPointF, QRectF, QTimer, Qt, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -45,7 +45,14 @@ from PySide6.QtOpenGL import (
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 
 from ..contracts import DerivedVolume, LightningStrike, StormCellTrack
-from ..radar.colormap import dbz_to_rgba_volume, legend_entries
+from ..radar.colormap import (
+    PRODUCT_VELOCITY,
+    dbz_to_rgba_volume,
+    legend_entries_for_product,
+    product_title_units,
+    radar_product,
+    velocity_to_rgba_volume,
+)
 from ..radar.storm_cells import destination_point, format_cell_badge, haversine_nm
 from . import (
     AMBER,
@@ -455,6 +462,9 @@ class VolumeRenderWidget(QOpenGLWidget):
         self._gl_ready = False
         self._failed: str | None = None
         self._reported_failure = False
+        self._hooked_context = None
+        self._quit_hooked = False
+        self._gl_had_context = False
         self._funcs: QOpenGLFunctions_3_3_Core | None = None
         self._program: QOpenGLShaderProgram | None = None
         self._vao: QOpenGLVertexArrayObject | None = None
@@ -901,10 +911,89 @@ class VolumeRenderWidget(QOpenGLWidget):
         return data_fracs_to_latlonz(vol, xf, yf, self._slice_fraction)
 
     # ---- Qt GL lifecycle ---------------------------------------------
+    def event(self, event) -> bool:
+        # Qt sends Hide to child widgets before a parent window/widget is
+        # destroyed. This is the last point where the QOpenGLWidget's context
+        # is still valid, so release GPU objects now instead of leaving the
+        # QOpenGLTexture wrappers to be destroyed later without a context
+        # (which prints "destroy() called without a current context").
+        if event is not None and event.type() == QEvent.Type.Hide:
+            try:
+                self._destroy_gl_resources()
+            except Exception:
+                pass
+        return super().event(event)
+
+    def showEvent(self, event) -> None:
+        # Make sure an app-quit cleanup hook exists even before the first paint.
+        self._hook_context_lifecycle()
+        super().showEvent(event)
+        # Resources are released on Hide; repaint so they are rebuilt lazily.
+        try:
+            self.update()
+        except Exception:
+            pass
+
+    def _hook_context_lifecycle(self) -> None:
+        """Release GL objects while their context is still alive.
+
+        ``closeEvent`` only runs when the widget itself is closed. When a
+        parent window or the application tears down, the widget's context is
+        destroyed without ``closeEvent``. Hooking the context's
+        ``aboutToBeDestroyed`` signal and the application's ``aboutToQuit``
+        signal covers every teardown path while a current context still
+        exists, so no texture is destroyed without a context.
+        """
+        try:
+            ctx = self.context()
+        except Exception:
+            ctx = None
+        if ctx is not None:
+            try:
+                if ctx.isValid() and self._hooked_context is not ctx:
+                    ctx.aboutToBeDestroyed.connect(self._on_context_about_to_be_destroyed)
+                    self._hooked_context = ctx
+            except Exception:
+                pass
+        try:
+            app = QCoreApplication.instance()
+            if app is not None and not self._quit_hooked:
+                app.aboutToQuit.connect(self._on_app_about_to_quit)
+                self._quit_hooked = True
+        except Exception:
+            pass
+
+    def _on_context_about_to_be_destroyed(self) -> None:
+        self._hooked_context = None
+        try:
+            self._anim_timer.stop()
+        except Exception:
+            pass
+        self._destroy_gl_resources()
+
+    def _on_app_about_to_quit(self) -> None:
+        try:
+            self._anim_timer.stop()
+        except Exception:
+            pass
+        self._destroy_gl_resources()
+
     def initializeGL(self) -> None:
         program = None
         vao = None
         try:
+            # A fresh context implies any objects from a previous context are
+            # already invalid; drop their Python references without destroying
+            # them in the new context.
+            self._program = None
+            self._vao = None
+            self._uniform_locs = {}
+            self._vol_tex = None
+            self._slice_tex = None
+            self._tex_volume_dims = None
+            self._tex_slice_dims = None
+            self._tex_volume_key = None
+            self._tex_slice_key = None
             ctx = self.context()
             fmt = ctx.format() if ctx is not None else None
             if ctx is None or not ctx.isValid() or fmt is None or fmt.majorVersion() < 3 or (
@@ -918,6 +1007,7 @@ class VolumeRenderWidget(QOpenGLWidget):
             if not funcs.initializeOpenGLFunctions():
                 raise RuntimeError("OpenGL 3.3 functions could not be initialized")
             self._funcs = funcs
+            self._gl_had_context = True
             renderer = str(funcs.glGetString(0x1F01) or "")
             vendor = str(funcs.glGetString(0x1F00) or "")
             version = str(funcs.glGetString(0x1F02) or "")
@@ -963,6 +1053,7 @@ class VolumeRenderWidget(QOpenGLWidget):
                 )
             }
             self._gl_ready = True
+            self._hook_context_lifecycle()
         except Exception as exc:  # noqa: BLE001 - report to the caller for 2D fallback
             for obj in (vao, program):
                 if obj is not None:
@@ -1007,17 +1098,10 @@ class VolumeRenderWidget(QOpenGLWidget):
         self._rgba_volume = None
         self._rgba_slice = None
 
-    def _destroy_gl_resources(self) -> None:
-        """Release textures, VAO and shader program with a current GL context."""
-        has_context = False
-        try:
-            ctx = self.context()
-            if ctx is not None and ctx.isValid():
-                self.makeCurrent()
-                has_context = True
-        except Exception:
-            has_context = False
+    def _release_gl_objects(self) -> None:
+        """Destroy textures/VAO/program. The caller must make the context current."""
         self._destroy_textures()
+        self._funcs = None
         for attr in ("_vao", "_program"):
             obj = getattr(self, attr, None)
             if obj is not None:
@@ -1032,11 +1116,52 @@ class VolumeRenderWidget(QOpenGLWidget):
                 setattr(self, attr, None)
         self._uniform_locs = {}
         self._gl_ready = False
+
+    def _destroy_gl_resources(self) -> None:
+        """Release textures, VAO and shader program with a current GL context.
+
+        Safe to call repeatedly and from teardown hooks (widget close, parent
+        destruction, context destruction and application quit). If the context
+        is already gone, Python references are dropped without calling GL.
+        """
+        has_context = False
+        made_current = False
+        try:
+            ctx = self.context()
+            if ctx is not None and ctx.isValid():
+                self.makeCurrent()
+                made_current = True
+                has_context = bool(self.context() is not None and self.context().isValid())
+        except Exception:
+            has_context = False
         if has_context:
-            try:
-                self.doneCurrent()
-            except Exception:
-                pass
+            self._release_gl_objects()
+            if made_current:
+                try:
+                    self.doneCurrent()
+                except Exception:
+                    pass
+        elif not self._gl_had_context:
+            # Never had a real context (e.g. offscreen stub objects in tests):
+            # release wrappers directly as before.
+            self._release_gl_objects()
+        else:
+            # A real context existed but is already gone: calling
+            # QOpenGLTexture.destroy() now would print the missing-context
+            # warning. Drop references; the native context already freed them.
+            self._vol_tex = None
+            self._slice_tex = None
+            self._tex_volume_dims = None
+            self._tex_slice_dims = None
+            self._tex_volume_key = None
+            self._tex_slice_key = None
+            self._rgba_volume = None
+            self._rgba_slice = None
+            self._funcs = None
+            for attr in ("_vao", "_program"):
+                setattr(self, attr, None)
+            self._uniform_locs = {}
+            self._gl_ready = False
 
     def _ensure_volume_texture(self, rgba: np.ndarray) -> None:
         ny, nz, nx = rgba.shape[:3]
@@ -1078,14 +1203,18 @@ class VolumeRenderWidget(QOpenGLWidget):
         vol = self._volume
         if vol is None:
             return
-        vkey = (vol.frame_id, self._cinematic, round(self._threshold_dbz, 3))
+        product = radar_product(vol)
+        vkey = (vol.frame_id, product, self._cinematic, round(self._threshold_dbz, 3))
         if vkey != self._tex_volume_key or self._rgba_volume is None:
             # Texture memory layout: depth=north (y), height=up (z), width=east (x).
-            rgba = dbz_to_rgba_volume(vol.dbz, vol.quality, accessible=False)
-            if self._threshold_dbz > -900.0:
-                below = np.isfinite(vol.dbz) & (vol.dbz < float(self._threshold_dbz))
-                rgba = rgba.copy()
-                rgba[below, 3] = 0
+            if product == PRODUCT_VELOCITY:
+                rgba = velocity_to_rgba_volume(vol.dbz, vol.quality)
+            else:
+                rgba = dbz_to_rgba_volume(vol.dbz, vol.quality, accessible=False)
+                if self._threshold_dbz > -900.0:
+                    below = np.isfinite(vol.dbz) & (vol.dbz < float(self._threshold_dbz))
+                    rgba = rgba.copy()
+                    rgba[below, 3] = 0
             self._rgba_volume = np.ascontiguousarray(np.transpose(rgba, (1, 0, 2, 3)))
             self._tex_volume_key = vkey
             self._tex_slice_key = None
@@ -1105,6 +1234,21 @@ class VolumeRenderWidget(QOpenGLWidget):
         self._ensure_slice_texture(self._rgba_slice)
 
     def paintGL(self) -> None:
+        if (
+            not self._gl_ready
+            and self._failed is None
+            and self._funcs is None
+            and self._program is None
+            and self._vao is None
+        ):
+            # Rebuild lazily if resources were released by a teardown hook but
+            # the widget is shown again with a still-valid context.
+            try:
+                ctx = self.context()
+                if ctx is not None and ctx.isValid():
+                    self.initializeGL()
+            except Exception:
+                pass
         if not self._gl_ready or self._funcs is None or self._program is None or self._vao is None:
             p = QPainter(self)
             p.fillRect(self.rect(), QColor("#090d14"))
@@ -1519,8 +1663,11 @@ class VolumeRenderWidget(QOpenGLWidget):
                 slice_txt = f"slice {lat0:.3f}°N"
         else:
             slice_txt = "no slice"
-        thr = f" · ≥ {self._threshold_dbz:g} dBZ" if self._threshold_dbz > -900.0 else ""
-        p.drawText(16, 40, f"{station} reflectivity · dBZ · {slice_txt} · height MSL{thr}")
+        product = radar_product(vol)
+        title, units = product_title_units(product)
+        thr = (f" · ≥ {self._threshold_dbz:g} dBZ"
+               if self._threshold_dbz > -900.0 and product != PRODUCT_VELOCITY else "")
+        p.drawText(16, 40, f"{station} {title.lower()} · {units} · {slice_txt} · height MSL{thr}")
         if self._cinematic:
             p.setPen(QColor(AMBER))
             p.drawText(16, 58, "ILLUSTRATIVE CLOUDS — NOT MEASURED")
@@ -1539,23 +1686,25 @@ class VolumeRenderWidget(QOpenGLWidget):
             p.drawEllipse(QPointF(cx + dx, cy + dy), 3.5, 3.5)
             p.setPen(QColor(MUTED))
             p.drawText(QRectF(cx - 16, cy - 34, 32, 16), Qt.AlignCenter, "N")
-        # Compact dBZ legend.
-        entries = legend_entries(False)
+        # Compact product legend: dBZ reflectivity or m/s base velocity.
+        product = radar_product(vol)
+        legend_title, legend_units = product_title_units(product)
+        entries = legend_entries_for_product(product, False)
         x = w - 92.0
         top = max(72.0, h * 0.22)
         bar_h = min(240.0, h - top - 70.0)
         if bar_h > 60:
             step_h = bar_h / len(entries)
             p.setPen(QColor(TEXT))
-            p.drawText(int(x - 6), int(top - 22), "Reflectivity")
+            p.drawText(int(x - 6), int(top - 22), legend_title)
             p.setPen(QColor(MUTED))
-            p.drawText(int(x - 6), int(top - 9), "dBZ")
-            for i, (dbz, color) in enumerate(entries):
+            p.drawText(int(x - 6), int(top - 9), legend_units)
+            for i, (value, color) in enumerate(entries):
                 y = top + bar_h - (i + 1) * step_h
                 p.fillRect(QRectF(x, y, 13.0, step_h + 0.6), QColor(color))
-                if dbz in (10, 25, 40, 55, 70):
+                if (product == PRODUCT_VELOCITY and value % 20 == 0) or (product != PRODUCT_VELOCITY and value in (10, 25, 40, 55, 70)):
                     p.setPen(QColor(TEXT))
-                    p.drawText(int(x + 19), int(y + step_h + 1), str(dbz))
+                    p.drawText(int(x + 19), int(y + step_h + 1), str(value))
             p.setBrush(Qt.NoBrush)
             p.setPen(QPen(QColor(255, 255, 255, 46), 1.0))
             p.drawRect(QRectF(x, top, 13.0, bar_h))

@@ -9,7 +9,10 @@ Run the real OpenGL assertion too (needs a display and working GL 3.3):
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 import time
+from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -295,6 +298,190 @@ def test_real_gl_widget_renders_volume_and_picks(volume, tmp_path):
     assert w.volume() is None
     w.close()
     w.deleteLater()
+
+
+# ---- GL teardown / hide-show lifecycle -----------------------------------
+@pytest.mark.skipif(os.environ.get("MIST_GL_TEST") != "1", reason="set MIST_GL_TEST=1 with a display to run the real GL check")
+def test_real_gl_hide_releases_resources_and_parent_teardown_prints_no_context_warning():
+    """Hide must release GPU objects while the context is current, and destroying
+    a parent window (or the process) must not print the QOpenGLTexture
+    missing-context warning."""
+    app = _qapp()
+    if app.platformName() != "xcb" and not os.environ.get("DISPLAY"):
+        pytest.skip("no display for OpenGL widget")
+    from mist_weather.radar.live_nexrad import make_test_volume
+
+    # In-process: hide releases resources, show rebuilds them and renders.
+    w = VolumeRenderWidget()
+    w.resize(640, 480)
+    w.set_volume(make_test_volume().volume)
+    w.show()
+    _wait(400)
+    if w.frame_count == 0:
+        w.close()
+        pytest.skip("OpenGL 3.3 context unavailable here")
+    assert w._gl_ready is True
+    w.hide()
+    _wait(150)
+    assert w._gl_ready is False
+    assert w._vol_tex is None and w._slice_tex is None
+    before = w.frame_count
+    w.show()
+    deadline = time.monotonic() + 5.0
+    while w.frame_count <= before and time.monotonic() < deadline:
+        app.processEvents()
+        _wait(20)
+    assert w.frame_count > before
+    assert w._gl_ready is True and w._vol_tex is not None
+    w.close()
+    w.deleteLater()
+    _wait(50)
+
+    # Subprocess: exit with the volume widget still alive inside a parent
+    # window so shutdown destroys the parent and context without closeEvent.
+    root = Path(__file__).resolve().parents[1]
+    script = (
+        "import sys; sys.path.insert(0, %r)\n"
+        "from PySide6.QtWidgets import QApplication, QWidget, QVBoxLayout\n"
+        "from PySide6.QtCore import QTimer, QEventLoop\n"
+        "from mist_weather.render.gl_volume import VolumeRenderWidget\n"
+        "from mist_weather.radar.live_nexrad import make_test_volume\n"
+        "app = QApplication(['mist-teardown'])\n"
+        "top = QWidget(); lay = QVBoxLayout(top)\n"
+        "w = VolumeRenderWidget(top); lay.addWidget(w)\n"
+        "top.resize(640, 480); w.set_volume(make_test_volume().volume); top.show()\n"
+        "loop = QEventLoop(); QTimer.singleShot(600, loop.quit); loop.exec()\n"
+        "print('GLRESULT', w.gl_info.get('renderer'), w.frame_count, w._gl_ready, flush=True)\n"
+    ) % str(root)
+    env = dict(os.environ)
+    env["QT_QPA_PLATFORM"] = "xcb"
+    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True,
+                          timeout=60, env=env)
+    assert proc.returncode == 0, proc.stderr
+    assert "GLRESULT" in proc.stdout, proc.stdout + proc.stderr
+    assert "destroy() called without a current context" not in proc.stderr, proc.stderr
+    assert "Texture has not been destroyed" not in proc.stderr, proc.stderr
+
+
+# ---- 4K viewport and high-DPR measurements (opt-in) -----------------------
+@pytest.mark.skipif(os.environ.get("MIST_GL_TEST") != "1", reason="set MIST_GL_TEST=1 with a display to run the real GL check")
+def test_real_gl_4k_viewport_renders_without_window_clamp(tmp_path):
+    """Render a true 3840x2160 framebuffer on a 1080p display.
+
+    A normal top-level window is clamped by the window manager to the screen
+    size, so the widget is shown with WA_DontShowOnScreen: it still creates a
+    real GL context and FBO at the requested size. Measured paint times are
+    printed and saved next to the frame; no FPS claim is made.
+    """
+    app = _qapp()
+    if app.platformName() != "xcb" and not os.environ.get("DISPLAY"):
+        pytest.skip("no display for OpenGL widget")
+    from PySide6.QtCore import Qt
+    from mist_weather.radar.live_nexrad import make_test_volume
+
+    w = VolumeRenderWidget()
+    w.setAttribute(Qt.WA_DontShowOnScreen, True)
+    w.resize(3840, 2160)
+    failures: list[str] = []
+    paint_ms: list[float] = []
+    w.rendererFailed.connect(failures.append)
+    w.frameRendered.connect(lambda ms: paint_ms.append(float(ms)))
+    w.set_volume(make_test_volume().volume)
+    w.show()
+    deadline = time.monotonic() + 8.0
+    while (w.frame_count < 2 or w.first_frame_ms is None) and time.monotonic() < deadline:
+        app.processEvents()
+        _wait(20)
+    if failures:
+        w.close()
+        pytest.skip("OpenGL 3.3 context unavailable here: " + failures[0])
+    assert w.width() == 3840 and w.height() == 2160
+    assert w.devicePixelRatioF() == pytest.approx(1.0)
+    assert w.frame_count >= 2, "4K viewport did not paint"
+    assert w.gl_info["is_gpu"] is True
+    assert w.gl_info["version"]
+    img = w.grabFramebuffer()
+    assert not img.isNull()
+    assert img.width() == 3840 and img.height() == 2160
+    img.save(str(tmp_path / "storm_gl_4k.png"))
+    colors = set()
+    for x in range(160, 3700, 97):
+        for y in range(140, 2040, 89):
+            colors.add(img.pixel(x, y))
+    assert len(colors) > 30
+    tele = w.telemetry()
+    measured = {
+        "logical_size": [w.width(), w.height()],
+        "framebuffer": [img.width(), img.height()],
+        "device_pixel_ratio": float(w.devicePixelRatioF()),
+        "adapter": w.gl_info.get("adapter", ""),
+        "gl_version": w.gl_info.get("version", ""),
+        "qt_platform": app.platformName(),
+        "frames_painted": int(w.frame_count),
+        "first_frame_ms": w.first_frame_ms,
+        "paint_ms_median_telemetry": tele.get("paint_ms_median"),
+        "paint_ms_samples": paint_ms[-10:],
+    }
+    (tmp_path / "storm_gl_4k_measure.json").write_text(__import__("json").dumps(measured, indent=2))
+    print("MIST_4K_RESULT " + __import__("json").dumps(measured))
+    w.close()
+    w.deleteLater()
+
+
+@pytest.mark.skipif(os.environ.get("MIST_GL_TEST") != "1", reason="set MIST_GL_TEST=1 with a display to run the real GL check")
+def test_real_gl_dpr2_subprocess_renders_4k_framebuffer():
+    """With QT_SCALE_FACTOR=2 a 1920x1080 logical widget must allocate a
+    3840x2160 framebuffer and paint without errors or teardown warnings."""
+    _qapp()
+    if not os.environ.get("DISPLAY"):
+        pytest.skip("no display for OpenGL widget")
+    root = Path(__file__).resolve().parents[1]
+    script = (
+        "import sys; sys.path.insert(0, %r)\n"
+        "from PySide6.QtCore import QEventLoop, QTimer, Qt\n"
+        "from PySide6.QtWidgets import QApplication\n"
+        "from mist_weather.render.gl_volume import VolumeRenderWidget\n"
+        "from mist_weather.radar.live_nexrad import make_test_volume\n"
+        "app = QApplication(['mist-dpr2'])\n"
+        "def wait(ms):\n"
+        "    loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()\n"
+        "w = VolumeRenderWidget(); w.setAttribute(Qt.WA_DontShowOnScreen, True)\n"
+        "w.resize(1920, 1080)\n"
+        "fails = []; w.rendererFailed.connect(fails.append)\n"
+        "w.set_volume(make_test_volume().volume); w.show(); wait(900)\n"
+        "img = w.grabFramebuffer()\n"
+        "import json\n"
+        "print('GLRESULT ' + json.dumps({\n"
+        "    'logical': [w.width(), w.height()], 'dpr': float(w.devicePixelRatioF()),\n"
+        "    'framebuffer': [img.width(), img.height()], 'frames': int(w.frame_count),\n"
+        "    'adapter': w.gl_info.get('adapter'), 'paint_ms_median': w.telemetry().get('paint_ms_median'),\n"
+        "    'failures': len(fails)}), flush=True)\n"
+        "w.close(); w.deleteLater(); wait(50)\n"
+    ) % str(root)
+    env = dict(os.environ)
+    env["QT_QPA_PLATFORM"] = "xcb"
+    env["QT_SCALE_FACTOR"] = "2"
+    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True,
+                          timeout=90, env=env)
+    assert proc.returncode == 0, proc.stderr
+    line = next((ln for ln in proc.stdout.splitlines() if ln.startswith("GLRESULT ")), None)
+    assert line is not None, proc.stdout + proc.stderr
+    import json
+    measured = json.loads(line[len("GLRESULT "):])
+    print("MIST_DPR2_RESULT " + json.dumps(measured))
+    logical_w, logical_h = measured["logical"]
+    dpr = float(measured["dpr"])
+    fb_w, fb_h = measured["framebuffer"]
+    frames = int(measured["frames"])
+    paint_median = measured["paint_ms_median"]
+    failures = int(measured["failures"])
+    assert dpr == pytest.approx(2.0)
+    assert (logical_w, logical_h) == (1920, 1080)
+    assert (fb_w, fb_h) == (3840, 2160), line
+    assert frames >= 1 and failures == 0, line
+    assert paint_median >= 0.0
+    assert "destroy() called without a current context" not in proc.stderr, proc.stderr
+    assert "Texture has not been destroyed" not in proc.stderr, proc.stderr
 
 
 # ---- live radar renderer controls -----------------------------------------

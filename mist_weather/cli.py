@@ -77,6 +77,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--no-3d", action="store_true", help="force the 2D vertical-slice fallback in Storm Lab")
     ap.add_argument("--smoke", action="store_true", help="open the window, wait briefly for data, then exit 0")
     ap.add_argument("--check", action="store_true", help="print environment, pack and optional local model status, then exit")
+    ap.add_argument("--mcp", action="store_true",
+                    help="run the opt-in read-only MCP server (stdio by default; uses config transport)")
+    ap.add_argument("--mcp-http", action="store_true",
+                    help="run the opt-in read-only MCP server on the loopback HTTP address from config")
     return ap
 
 
@@ -86,6 +90,17 @@ def main(argv: list[str] | None = None) -> int:
         os.environ["MIST_HOME"] = str(Path(args.home).expanduser())
     if args.check:
         return _check()
+    if args.mcp or args.mcp_http:
+        from .ai.mcp_server import run_http_from_config, run_stdio_from_config
+
+        if args.mcp_http:
+            return run_http_from_config(offline=True if args.offline else None)
+        from .config import load_config
+
+        cfg = load_config()
+        if cfg.mcp_transport == "http":
+            return run_http_from_config(offline=True if args.offline else None)
+        return run_stdio_from_config(offline=True if args.offline else None)
     if args.no_3d:
         os.environ["MIST_NO_3D"] = "1"
     from .ui.app import run_gui

@@ -36,6 +36,7 @@ from ..contracts import (
     QUALITY_NONE,
     DataProvenance,
     DerivedVolume,
+    ChunkAssemblyState,
     LiveVolumeScan,
     RadarScan,
     RadarSite,
@@ -932,17 +933,429 @@ def next_nearest_site(
 
 
 __all__ = [
+    "CHUNK_BUCKET",
+    "CHUNK_BUCKET_URL",
+    "CHUNK_S3_URI",
+    "LiveChunkAssembler",
     "LiveNexradDecodeError",
     "LiveNexradError",
     "PRODUCT_REFLECTIVITY",
     "PRODUCT_VELOCITY",
     "S3_BUCKET_URL",
+    "assemble_chunk_bytes",
+    "chunk_kind_from_key",
     "decode_level2_bytes",
     "decode_level2_file",
+    "fetch_chunk_volume",
     "fetch_latest_level2_file",
     "fetch_live_volume",
+    "find_latest_chunk_prefix",
     "find_latest_level2_key",
+    "list_chunk_keys",
     "make_test_volume",
     "next_nearest_site",
     "normalize_radar_product",
 ]
+
+
+# ---------------------------------------------------------------------------
+# v0.3.0: real-time chunks from s3://unidata-nexrad-level2-chunks/
+# ---------------------------------------------------------------------------
+CHUNK_BUCKET = "unidata-nexrad-level2-chunks"
+CHUNK_BUCKET_URL = f"https://{CHUNK_BUCKET}.s3.amazonaws.com"
+CHUNK_S3_URI = f"s3://{CHUNK_BUCKET}"
+_CHUNK_KEY_RE = re.compile(
+    r"(?P<station>[A-Z0-9]{4})(?P<date>\d{8})_(?P<time>\d{6})_(?P<kind>[SIE])(?P<index>\d*)"
+)
+
+
+def chunk_kind_from_key(key: str) -> str:
+    """Return 'S', 'I' or 'E' for a chunk object key ('' when unknown)."""
+    name = key.rsplit("/", 1)[-1].upper()
+    if name.endswith("_E") or "_E" in name:
+        return "E"
+    m = _CHUNK_KEY_RE.search(name)
+    return m.group("kind") if m else ""
+
+
+def _chunk_scan_time(key: str) -> datetime | None:
+    m = _CHUNK_KEY_RE.search(key.upper())
+    if not m:
+        return None
+    try:
+        return datetime.strptime(m.group("date") + m.group("time"), "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def list_chunk_keys(
+    prefix: str,
+    *,
+    session: Any = None,
+    timeout: float = 10.0,
+) -> list[str]:
+    """List chunk keys under one S3 prefix (S, I* and E objects sorted by name)."""
+    sess = session or requests
+    url = CHUNK_BUCKET_URL + "/?" + urlencode({"list-type": "2", "prefix": prefix, "max-keys": "1000"})
+    try:
+        resp = sess.get(url, timeout=timeout, headers={"User-Agent": USER_AGENT})
+    except Exception as exc:  # noqa: BLE001
+        raise LiveNexradError(f"Chunk listing failed: {exc}") from exc
+    code = getattr(resp, "status_code", 0)
+    if code != 200:
+        raise LiveNexradError(f"Chunk listing failed: HTTP {code}")
+    try:
+        keys = _parse_s3_listing(getattr(resp, "content", b"") or b"")
+    except ET.ParseError as exc:
+        raise LiveNexradError(f"Chunk listing was not valid XML: {exc}") from exc
+    return sorted(k for k in keys if chunk_kind_from_key(k))
+
+
+def find_latest_chunk_prefix(
+    station_id: str,
+    *,
+    now: datetime | None = None,
+    session: Any = None,
+    timeout: float = 10.0,
+    hours: int = 6,
+) -> tuple[str, datetime, list[str]]:
+    """Resolve the newest real-time chunk scan for one station.
+
+    Returns ``(prefix, scan_time, keys)`` where ``prefix`` is the shared object
+    prefix (``YYYYMM/DD/STATION/STATIONYYYYMMDD_HHMMSS_``) and ``keys`` lists
+    every S/I/E chunk of that scan. Walks back hour prefixes and then previous
+    UTC days when needed.
+    """
+    station = (station_id or "").strip().upper()
+    if not re.fullmatch(r"[A-Z0-9]{4}", station):
+        raise LiveNexradError(f"Invalid radar station ID: {station_id!r}")
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    now = now.astimezone(timezone.utc)
+    sess = session or requests
+    errors: list[str] = []
+    seen_prefixes: set[str] = set()
+    for back in range(0, max(1, int(hours)) + 1):
+        stamp = now - timedelta(hours=back)
+        for day_back in (0, 1):
+            day = (stamp - timedelta(days=day_back)).date()
+            prefix = f"{day:%Y%m/%d}/{station}/"
+            if prefix in seen_prefixes:
+                continue
+            seen_prefixes.add(prefix)
+            try:
+                keys = list_chunk_keys(prefix, session=sess, timeout=timeout)
+            except LiveNexradError as exc:
+                errors.append(str(exc))
+                continue
+            if not keys:
+                continue
+            groups: dict[str, list[str]] = {}
+            for key in keys:
+                m = _CHUNK_KEY_RE.search(key.upper())
+                if not m:
+                    continue
+                scan_prefix = key.rsplit("_", 1)[0] + "_"
+                if isinstance(scan_prefix, str):
+                    groups.setdefault(scan_prefix, []).append(key)
+            best: tuple[datetime, str, list[str]] | None = None
+            for scan_prefix, group in groups.items():
+                when = _chunk_scan_time(group[0])
+                if when is None:
+                    continue
+                if best is None or when > best[0]:
+                    order = {"S": 0, "I": 1, "E": 2}
+                    group_sorted = sorted(
+                        group,
+                        key=lambda k: (
+                            order.get(chunk_kind_from_key(k), 9),
+                            int(_CHUNK_KEY_RE.search(k.upper()).group("index") or 0),  # type: ignore[union-attr]
+                            k,
+                        ),
+                    )
+                    best = (when, scan_prefix, group_sorted)
+            if best is not None:
+                return best[1], best[0], best[2]
+    detail = "; ".join(errors[:3]) if errors else "no real-time chunk objects found"
+    raise LiveNexradError(f"No live NEXRAD chunks for {station}: {detail}")
+
+
+class LiveChunkAssembler:
+    """Incremental in-memory assembly of one real-time chunk volume.
+
+    Feed ``S`` (start/header), zero or more ``I`` (intermediate sweeps) and an
+    optional ``E`` (end) chunk. Radials accumulate in memory; ``state`` tracks
+    progress and whether the lowest tilt is ready so the UI can render it
+    before the scan completes. ``snapshot()`` builds a ``LiveVolumeScan`` from
+    whatever has arrived so far.
+    """
+
+    def __init__(
+        self,
+        station_id: str = "KTLX",
+        *,
+        volume_id: str = "",
+        scan_time: datetime | None = None,
+        source_prefix: str = "",
+        site: RadarSite | None = None,
+        product: str = PRODUCT_REFLECTIVITY,
+    ):
+        self.station_id = (station_id or "KTLX").strip().upper()
+        self.product = normalize_radar_product(product)
+        self.site = site
+        self.radials: list[dict] = []
+        self.chunks_seen = 0
+        self.sweeps: set[float] = set()
+        self._lowest_elevation: float | None = None
+        self._lowest_radials: set[tuple[float, float]] = set()
+        self.state = ChunkAssemblyState(
+            station_id=self.station_id,
+            status="waiting",
+            source_prefix=source_prefix,
+            volume_id=volume_id,
+            scan_time=scan_time,
+            started_utc=datetime.now(timezone.utc),
+            updated_utc=datetime.now(timezone.utc),
+        )
+
+    def _note_radials(self, radials: list[dict]) -> None:
+        for radial in radials:
+            try:
+                elev = round(float(radial.get("elevation", 0.0)), 2)
+                az = float(radial.get("azimuth", 0.0)) % 360.0
+            except (TypeError, ValueError):
+                continue
+            if self._lowest_elevation is None or elev < self._lowest_elevation:
+                self._lowest_elevation = elev
+                self._lowest_radials = set()
+            if elev == self._lowest_elevation:
+                self._lowest_radials.add((elev, round(az, 1)))
+            self.sweeps.add(elev)
+        self.state.sweeps_received = len(self.sweeps)
+        self.state.lowest_tilt_ready = len(self._lowest_radials) >= 180
+
+    def ingest(self, key: str, data: bytes) -> bool:
+        """Ingest one S/I/E chunk. Returns False when it was skipped."""
+        kind = chunk_kind_from_key(key)
+        if not kind or not data:
+            return False
+        self.chunks_seen += 1
+        stamp = _chunk_scan_time(key)
+        if kind == "S":
+            if self.state.started_utc is None:
+                self.state.started_utc = datetime.now(timezone.utc)
+            if stamp is not None and self.state.scan_time is None:
+                self.state.scan_time = stamp
+            if not self.state.volume_id and stamp is not None:
+                self.state.volume_id = f"{self.station_id}-{stamp:%Y%m%d%H%M%S}"
+            self.state.status = "assembling"
+        elif kind == "E":
+            self.state.complete = True
+        try:
+            radials = _parse_radials(bytes(data), self.product)
+        except LiveNexradDecodeError:
+            radials = []
+        if radials:
+            self.radials.extend(radials)
+            self._note_radials(radials)
+        if not self.radials and kind != "E":
+            self.state.status = "waiting"
+        self.state.chunks_seen = self.chunks_seen
+        self.state.updated_utc = datetime.now(timezone.utc)
+        if self.radials:
+            times = [r.get("message_time") for r in self.radials if r.get("message_time") is not None]
+            if times and self.state.scan_time is None:
+                self.state.scan_time = max(times)
+        self.state.detail = (
+            f"{self.state.chunks_seen} chunks · {self.state.sweeps_received} sweeps · "
+            f"{len(self.radials)} radials"
+        )
+        return True
+
+    def snapshot(
+        self,
+        *,
+        max_range_km: float = 120.0,
+        nx: int = 96,
+        ny: int = 96,
+        nz: int = 28,
+        z_min_km: float = 0.5,
+        z_max_km: float = 18.0,
+    ) -> LiveVolumeScan | None:
+        """Build a volume from the radials received so far (None if none yet)."""
+        if not self.radials:
+            return None
+        station = self.station_id
+        site = self.site or RadarSite(station, station, 35.333, -97.278, 369.0, "OK")
+        when = self.state.scan_time or datetime.now(timezone.utc)
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        try:
+            return _radials_to_volume(
+                list(self.radials), station_id=station, site=site, scan_time=when,
+                is_live=True, station_name=site.name, source_key=self.state.volume_id,
+                source_url="", max_range_km=max_range_km, nx=nx, ny=ny, nz=nz,
+                z_min_km=z_min_km, z_max_km=z_max_km, product=self.product,
+            )
+        except LiveNexradDecodeError:
+            return None
+
+
+def assemble_chunk_bytes(
+    station_id: str,
+    chunks: Iterable[tuple[str, bytes]],
+    *,
+    scan_time: datetime | None = None,
+    source_prefix: str = "",
+    site: RadarSite | None = None,
+    product: str = PRODUCT_REFLECTIVITY,
+    on_chunk: Any = None,
+    **decode_kwargs: Any,
+) -> LiveVolumeScan:
+    """Assemble S/I/E chunk objects in order and decode the final volume.
+
+    ``on_chunk`` (optional) is called as ``on_chunk(state, volume_or_none)``
+    after every chunk so callers can render the lowest tilt early. Raises
+    ``LiveNexradDecodeError`` when no product radials arrived.
+    """
+    product = normalize_radar_product(product)
+    assembler = LiveChunkAssembler(
+        station_id, scan_time=scan_time, source_prefix=source_prefix,
+        site=site, product=product,
+    )
+    order = {"S": 0, "I": 1, "E": 2}
+    items = sorted(
+        list(chunks),
+        key=lambda item: (
+            order.get(chunk_kind_from_key(item[0]), 9),
+            int(_CHUNK_KEY_RE.search(item[0].upper()).group("index") or 0)  # type: ignore[union-attr]
+            if _CHUNK_KEY_RE.search(item[0].upper()) else 0,
+            item[0],
+        ),
+    )
+    for key, data in items:
+        assembler.ingest(key, data)
+        if on_chunk is not None:
+            on_chunk(assembler.state, assembler.snapshot(**decode_kwargs) if assembler.radials else None)
+    final = assembler.snapshot(**decode_kwargs)
+    if final is None:
+        raise LiveNexradDecodeError(
+            f"{assembler.station_id} real-time chunks contained no usable {product} radials.",
+            kind="product_unavailable" if product == PRODUCT_VELOCITY else "clear_air",
+            station_id=assembler.station_id,
+        )
+    if assembler.state.scan_time is not None:
+        final.scan_time = assembler.state.scan_time
+    return final
+
+
+def fetch_chunk_volume(
+    station_id: str,
+    *,
+    session: Any = None,
+    now: datetime | None = None,
+    timeout: float = 10.0,
+    cache_dir: str | Path | None = None,
+    site: RadarSite | None = None,
+    product: str = PRODUCT_REFLECTIVITY,
+    on_chunk: Any = None,
+    follow_end: bool = True,
+    max_wait_seconds: float = 90.0,
+    **decode_kwargs: Any,
+) -> LiveVolumeScan:
+    """Download and assemble the newest real-time chunk scan for a station.
+
+    Chunks are cached by key on disk (bounded to three volumes per station).
+    With ``follow_end=True`` the function keeps polling for new I/E chunks
+    until the E chunk arrives or ``max_wait_seconds`` passes, calling
+    ``on_chunk(state, volume)`` after every chunk so the lowest tilt can be
+    shown within seconds. Network work stays off the caller's thread when the
+    caller runs this in a worker.
+    """
+    import time as _time
+
+    prefix, scan_time, keys = find_latest_chunk_prefix(
+        station_id, now=now, session=session, timeout=min(timeout, 10.0),
+    )
+    root = default_live_cache_dir(cache_dir) / station_id.upper() / "chunks" / prefix.rsplit("/", 1)[-1]
+    root.mkdir(parents=True, exist_ok=True)
+    sess = session or requests
+    assembler = LiveChunkAssembler(station_id, scan_time=scan_time, source_prefix=prefix, site=site, product=product)
+    seen: set[str] = set()
+    started = _time.monotonic()
+    final_keys = list(keys)
+    while True:
+        for key in final_keys:
+            if key in seen:
+                continue
+            seen.add(key)
+            cache_path = root / key.rsplit("/", 1)[-1]
+            data = b""
+            if cache_path.exists():
+                try:
+                    data = cache_path.read_bytes()
+                except OSError:
+                    data = b""
+            if not data:
+                url = CHUNK_BUCKET_URL + "/" + quote(key, safe="/")
+                try:
+                    resp = sess.get(url, timeout=timeout, headers={"User-Agent": USER_AGENT})
+                except Exception as exc:  # noqa: BLE001 - try again on next poll
+                    assembler.state.detail = f"chunk download failed: {exc}"
+                    continue
+                if getattr(resp, "status_code", 0) != 200:
+                    assembler.state.detail = f"chunk download failed: HTTP {getattr(resp, 'status_code', 0)}"
+                    continue
+                data = bytes(getattr(resp, "content", b"") or b"")
+                if data:
+                    fd, tmp = tempfile.mkstemp(prefix=cache_path.name + ".", dir=str(root))
+                    try:
+                        with os.fdopen(fd, "wb") as fh:
+                            fh.write(data)
+                        os.replace(tmp, cache_path)
+                    except OSError:
+                        try:
+                            os.unlink(tmp)
+                        except OSError:
+                            pass
+            if assembler.ingest(key, data) and on_chunk is not None:
+                on_chunk(assembler.state, assembler.snapshot(**decode_kwargs) if assembler.radials else None)
+        if assembler.state.complete or not follow_end or session is not None:
+            break
+        if _time.monotonic() - started >= max_wait_seconds:
+            assembler.state.detail += " · timed out waiting for E chunk"
+            break
+        _time.sleep(min(2.0, max(0.2, timeout)))
+        try:
+            more = list_chunk_keys(prefix, session=sess, timeout=min(timeout, 10.0))
+        except LiveNexradError:
+            more = []
+        new_keys = [k for k in more if k not in seen]
+        if not new_keys:
+            if assembler.state.complete:
+                break
+            continue
+        final_keys = sorted(more)
+    # Bound the chunk cache: keep at most three scan directories per station.
+    try:
+        scan_dirs = sorted(
+            (p for p in (default_live_cache_dir(cache_dir) / station_id.upper() / "chunks").iterdir() if p.is_dir()),
+            key=lambda p: p.stat().st_mtime, reverse=True,
+        )
+        for old in scan_dirs[3:]:
+            for child in old.iterdir():
+                child.unlink(missing_ok=True)
+            old.rmdir()
+    except OSError:
+        pass
+    final = assembler.snapshot(**decode_kwargs)
+    if final is None:
+        raise LiveNexradDecodeError(
+            f"{assembler.station_id} real-time chunks contained no usable {product} radials.",
+            kind="product_unavailable" if product == PRODUCT_VELOCITY else "clear_air",
+            station_id=assembler.station_id,
+        )
+    if assembler.state.scan_time is not None:
+        final.scan_time = assembler.state.scan_time
+    return final

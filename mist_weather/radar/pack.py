@@ -366,3 +366,234 @@ def grid_latlon(vol: DerivedVolume, iy: int, ix: int) -> tuple[float, float]:
 
 def format_frame_time(dt: datetime | None) -> str:
     return iso_utc(dt) or "—"
+
+
+# ---------------------------------------------------------------------------
+# Lightweight synthetic storm-volume builders for tests and demos.
+# The pinned historical pack in data/storm_pack is never modified here.
+# ---------------------------------------------------------------------------
+
+def synthetic_regimes() -> tuple[str, ...]:
+    return ("qlcs", "winter")
+
+
+def build_synthetic_volume(
+    regime: str = "qlcs",
+    *,
+    nx: int = 64,
+    ny: int = 64,
+    nz: int = 24,
+    product: str | None = None,
+    frame_id: str | None = None,
+) -> DerivedVolume:
+    """Build a deterministic synthetic ``DerivedVolume`` for a storm regime.
+
+    Supported regimes:
+      * ``qlcs`` — bow echo with a leading convective line, trailing stratiform
+        rain and a rear-inflow jet / bookend vortex in velocity.
+      * ``winter`` — stratiform mixed precipitation with a melting-layer
+        bright band (enhanced ZDR, lowered CC, peak reflectivity near 3 km).
+
+    The returned volume is REF by default and carries extra 3D product arrays
+    as attributes (``velocity``, ``cc``, ``zdr``, ``kdp``, ``et``, ``vil``,
+    ``hc``) for dual-field rendering. Pass ``product`` (REF/VEL/SRV/CC/ZDR/
+    KDP/ET/VIL/HC) to get a copy whose ``dbz`` array and scan product match
+    that product.
+    """
+    key = str(regime or "qlcs").strip().lower()
+    if key not in {"qlcs", "winter"}:
+        raise ValueError(f"unknown synthetic regime: {regime!r} (use 'qlcs' or 'winter')")
+    nx, ny, nz = max(8, int(nx)), max(8, int(ny)), max(6, int(nz))
+    lat_min, lat_max = 35.0, 35.8
+    lon_min, lon_max = -97.9, -97.1
+    z_min_km, z_max_km = 0.5, 18.0
+    dx_km = 2.0 * 44.0 * 1.0 / max(1, nx - 1)
+    # x: west→east (-1..1), y: south→north (-1..1), zf: 0..1 height
+    x = np.linspace(-1.0, 1.0, nx, dtype=np.float32)
+    y = np.linspace(-1.0, 1.0, ny, dtype=np.float32)
+    zf = np.linspace(0.0, 1.0, nz, dtype=np.float32)
+    X, Y = np.meshgrid(x, y)              # [ny, nx]
+    Zf = zf[:, None, None]                # [nz, 1, 1]
+    z_km = z_min_km + Zf * (z_max_km - z_min_km)
+
+    missing = np.zeros((nz, ny, nx), dtype=bool)
+    if key == "qlcs":
+        # Bow-shaped leading convective line (curved south in the middle).
+        bow_axis = 0.18 - 0.55 * (X ** 2) + 0.08 * X
+        dist_line = np.abs(Y - bow_axis)
+        line = np.exp(-(dist_line / 0.045) ** 2)
+        # Trailing stratiform region to the north/west behind the bow.
+        behind = np.clip((Y - bow_axis), 0.0, 1.0)
+        strat = np.exp(-(behind / 0.42) ** 2) * np.clip(0.55 - 0.35 * np.abs(X), 0.0, 1.0)
+        # Convective depth falls off with height.
+        depth_line = np.exp(-(np.clip(Zf - 0.05, 0.0, 1.0) / 0.55) ** 2)
+        depth_strat = np.exp(-(np.clip(Zf - 0.0, 0.0, 1.0) / 0.28) ** 2)
+        dbz = 68.0 * line[None, :, :] * depth_line + 34.0 * strat[None, :, :] * depth_strat
+        anvil = 18.0 * np.exp(-((Y - bow_axis) / 0.28) ** 2) * np.exp(-((Zf - 0.35) / 0.20) ** 2)
+        dbz = np.maximum(dbz, anvil * np.ones_like(X)[None, :, :])
+        dbz = dbz - 6.0 + 2.5 * np.sin(X * 5.0)[None, :, :]
+        echo = dbz >= 8.0
+        # Rear-inflow jet (strong inbound behind the line) and bow apex shear.
+        rw = np.exp(-(((X) / 0.55) ** 2)) * np.exp(-((np.clip(Y - bow_axis, -0.6, 0.8)) / 0.35) ** 2)
+        vel = (-42.0 * rw * np.exp(-((Zf - 0.22) / 0.24) ** 2)
+               + 26.0 * line * np.exp(-((Zf - 0.18) / 0.30) ** 2)
+               + 10.0 * np.tanh(X / 0.25) * rw)
+        cc = 0.985 - 0.10 * line * np.exp(-((Zf - 0.16) / 0.16) ** 2)
+        zdr = 1.2 + 2.4 * line * np.exp(-((Zf - 0.12) / 0.20) ** 2) - 0.5 * strat
+        kdp = 0.15 + 4.2 * line * np.exp(-((Zf - 0.12) / 0.18) ** 2)
+    else:
+        # Winter mixed precipitation: stratiform shield with a melting layer.
+        shield = np.exp(-((X / 0.72) ** 2 + ((Y - 0.1) / 0.58) ** 2))
+        depth = np.exp(-(np.clip(Zf - 0.04, 0.0, 1.0) / 0.46) ** 2)
+        bright_band = np.exp(-((z_km - 3.1) / 0.42) ** 2)
+        dbz = (12.0 + 20.0 * bright_band + 7.0 * np.exp(-(z_km / 1.8) ** 2)) * shield[None, :, :] * depth
+        dbz = dbz - 3.0
+        echo = dbz >= 6.0
+        vel = 18.0 * shield * np.sin(Zf * 2.2) - 6.0
+        # Above the melting layer: dry snow (low ZDR, high CC). Below: rain
+        # (higher ZDR, reduced CC in the melting layer).
+        below = (z_km < 2.6).astype(np.float32)
+        melting = np.exp(-((z_km - 3.0) / 0.55) ** 2)
+        cc = 0.995 - 0.16 * melting + 0.0 * below
+        zdr = 0.15 + 1.35 * below + 1.0 * melting
+        kdp = 0.02 + 0.55 * below + 0.45 * melting
+        cc = cc * np.ones_like(X)[None, :, :]
+        zdr = zdr * np.ones_like(X)[None, :, :]
+        kdp = kdp * np.ones_like(X)[None, :, :]
+        vel = vel * np.ones_like(X)[None, :, :] * (echo.astype(np.float32)[None, :, :] if False else 1.0)
+
+    dbz = np.where(echo, np.clip(dbz, 4.0, 72.0), np.nan).astype(np.float32)
+    missing = ~np.isfinite(dbz)
+    quality = np.where(missing, QUALITY_NONE, QUALITY_GATE).astype(np.uint8)
+    # Gate metadata mirrors live radial measurements.
+    gate_az = np.full((nz, ny, nx), np.nan, dtype=np.float32)
+    gate_rng = np.full((nz, ny, nx), np.nan, dtype=np.float32)
+    gate_sw = np.full((nz, ny, nx), -1, dtype=np.int16)
+    zs, ys, xs = np.nonzero(~missing)
+    if zs.size:
+        gate_az[~missing] = (np.degrees(np.arctan2(X[ys, xs], Y[ys, xs])) + 360.0) % 360.0
+        gate_rng[~missing] = np.sqrt(X[ys, xs] ** 2 + Y[ys, xs] ** 2) * 44.0
+        gate_sw[~missing] = np.minimum(4, (zs * 5 // max(1, nz))).astype(np.int16)
+
+    safe_dbz = np.where(np.isfinite(dbz), dbz, -np.inf)
+    has = np.any(np.isfinite(dbz), axis=0)
+    best_z = np.argmax(safe_dbz, axis=0)
+    comp = np.full((ny, nx), np.nan, dtype=np.float32)
+    comp_q = np.zeros((ny, nx), dtype=np.uint8)
+    comp_s = np.full((ny, nx), -1, dtype=np.int16)
+    cys, cxs = np.nonzero(has)
+    if cys.size:
+        zz = best_z[cys, cxs]
+        comp[cys, cxs] = dbz[zz, cys, cxs]
+        comp_q[cys, cxs] = QUALITY_GATE
+        comp_s[cys, cxs] = gate_sw[zz, cys, cxs]
+
+    et_kft = np.full((ny, nx), np.nan, dtype=np.float32)
+    vil = np.zeros((ny, nx), dtype=np.float32)
+    if cys.size:
+        # Echo top: highest level with >= 18 dBZ, in kft.
+        strong = np.isfinite(dbz) & (dbz >= 18.0)
+        has_top = np.any(strong, axis=0)
+        top_z = nz - 1 - np.argmax(strong[::-1], axis=0)
+        heights_km = z_min_km + top_z * (z_max_km - z_min_km) / max(1, nz - 1)
+        et_kft = np.where(has_top, heights_km * 3.28084, 0.0).astype(np.float32)
+        # VIL: crude column integral (kg/m²) of reflectivity.
+        z_step_m = (z_max_km - z_min_km) * 1000.0 / max(1, nz - 1)
+        z_vals = np.where(np.isfinite(dbz), dbz, 0.0)
+        vil = (3.44e-6 * np.power(np.maximum(z_vals, 0.0), 2.0) * z_step_m).sum(axis=0).astype(np.float32)
+
+    # Hydrometeor class index 0..10 (0 none, 3 rain, 4 snow, 5 big drops).
+    hc = np.zeros((nz, ny, nx), dtype=np.float32)
+    if key == "winter":
+        hc = np.where(z_km >= 3.4, 4.0, np.where(z_km >= 2.5, 5.0, 3.0)) * np.ones_like(X)[None, :, :]
+    else:
+        hc = np.where(dbz >= 50.0, 6.0, np.where(dbz >= 30.0, 3.0, 4.0)) * np.ones_like(X)[None, :, :]
+    hc = np.where(missing, 0.0, hc).astype(np.float32)
+
+    when = utcnow().replace(microsecond=0)
+    fid = frame_id or f"synthetic-{key}-001"
+    prov = DataProvenance(
+        source_id=fid, source="MIST synthetic test volume", product=f"synthetic {key} regime",
+        coverage="44 km synthetic grid", units="dBZ", valid_time=when, fetch_time=when,
+        mode="sample", attribution="Synthetic fixture — not real observations",
+        notes="Synthetic storm volume for automated testing and demos; never presented as live data.",
+    )
+    sweeps = [
+        RadarSweep(index=i, elevation_deg=0.5 + i * 1.1, gate_width_km=0.25,
+                   first_gate_km=2.125, max_range_km=230.0)
+        for i in range(4)
+    ]
+    scan = RadarScan(
+        frame_id=fid, station="KSYN", lat=0.5 * (lat_min + lat_max),
+        lon=0.5 * (lon_min + lon_max), elevation_m=350.0, scan_time=when,
+        volume_id=fid, product="reflectivity", mode="sample", sweeps=sweeps,
+        source_ids=[fid], provenance=prov, vcp=212, is_live=False,
+    )
+    volume = DerivedVolume(
+        scan=scan, frame_id=fid, lat_min=lat_min, lat_max=lat_max,
+        lon_min=lon_min, lon_max=lon_max, z_min_km=z_min_km, z_max_km=z_max_km,
+        nx=nx, ny=ny, nz=nz, dx_km=dx_km, dy_km=dx_km,
+        dz_km=(z_max_km - z_min_km) / max(1, nz - 1),
+        dbz=dbz, quality=quality, gate_azimuth_deg=gate_az, gate_range_km=gate_rng,
+        gate_sweep=gate_sw, composite_dbz=comp, composite_quality=comp_q,
+        composite_source_sweep=comp_s, method=f"synthetic {key} storm regime builder",
+    )
+    # Extra product fields for dual-field rendering and tests.
+    velocity = np.where(echo, np.clip(vel, -80.0, 80.0), np.nan).astype(np.float32)
+    cc_arr = np.where(echo, np.clip(cc, 0.2, 1.02), np.nan).astype(np.float32)
+    zdr_arr = np.where(echo, np.clip(zdr, -4.0, 8.0), np.nan).astype(np.float32)
+    kdp_arr = np.where(echo, np.clip(kdp, -2.0, 7.0), np.nan).astype(np.float32)
+    setattr(volume, "regime", key)
+    setattr(volume, "velocity", velocity)
+    setattr(volume, "cc", cc_arr)
+    setattr(volume, "zdr", zdr_arr)
+    setattr(volume, "kdp", kdp_arr)
+    setattr(volume, "et", np.where(np.isfinite(dbz), et_kft[None, :, :], np.nan).astype(np.float32))
+    setattr(volume, "vil", np.where(np.isfinite(dbz), vil[None, :, :], np.nan).astype(np.float32))
+    setattr(volume, "hc", hc)
+
+    if product:
+        from ..contracts import RadarProduct
+
+        prod = RadarProduct.from_value(product)
+        field = {
+            RadarProduct.REF: "dbz", RadarProduct.VEL: "velocity", RadarProduct.SRV: "velocity",
+            RadarProduct.CC: "cc", RadarProduct.ZDR: "zdr", RadarProduct.KDP: "kdp",
+            RadarProduct.ET: "et", RadarProduct.VIL: "vil", RadarProduct.HC: "hc",
+        }[prod]
+        arr = np.asarray(getattr(volume, field), dtype=np.float32)
+        if prod == RadarProduct.SRV:
+            arr = (arr - np.nanmean(arr)).astype(np.float32) if np.any(np.isfinite(arr)) else arr
+        vol = DerivedVolume(
+            scan=scan, frame_id=volume.frame_id, lat_min=lat_min, lat_max=lat_max,
+            lon_min=lon_min, lon_max=lon_max, z_min_km=z_min_km, z_max_km=z_max_km,
+            nx=nx, ny=ny, nz=nz, dx_km=dx_km, dy_km=dx_km, dz_km=volume.dz_km,
+            dbz=arr, quality=quality.copy(), gate_azimuth_deg=gate_az.copy(),
+            gate_range_km=gate_rng.copy(), gate_sweep=gate_sw.copy(),
+            composite_dbz=comp.copy(), composite_quality=comp_q.copy(),
+            composite_source_sweep=comp_s.copy(), method=volume.method,
+        )
+        vol.scan.product = "velocity" if prod == RadarProduct.VEL else "reflectivity"
+        setattr(vol, "regime", key)
+        for attr in ("velocity", "cc", "zdr", "kdp", "et", "vil", "hc"):
+            val = getattr(volume, attr)
+            setattr(vol, attr, arr.copy() if attr == field else val)
+        return vol
+    return volume
+
+
+def synthetic_bow_echo_volume(**kwargs) -> DerivedVolume:
+    """Convenience wrapper for the QLCS bow-echo synthetic volume."""
+    return build_synthetic_volume("qlcs", **kwargs)
+
+
+def synthetic_bright_band_volume(**kwargs) -> DerivedVolume:
+    """Convenience wrapper for the winter bright-band synthetic volume."""
+    return build_synthetic_volume("winter", **kwargs)
+
+
+__all__ = [
+    "DEFAULT_PACK_DIR", "StormPack", "build_synthetic_volume", "format_frame_time",
+    "grid_latlon", "sample_composite", "sample_grid_latlon", "sample_volume",
+    "synthetic_bow_echo_volume", "synthetic_bright_band_volume", "synthetic_regimes",
+]

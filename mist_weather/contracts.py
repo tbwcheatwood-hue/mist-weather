@@ -467,7 +467,7 @@ class LiveRadarTileFrame:
     frame_id: str
     timestamp: datetime | None = None
     url_template: str = ""
-    source: str = ""                 # e.g. rainviewer | iem
+    source: str = ""                 # e.g. iem | mrms
     label: str = ""
     layer: str = "reflectivity"
     is_forecast: bool = False
@@ -614,6 +614,43 @@ class AppConfig:
     notify_radius_miles: float = 25.0
     theme: str = "obsidian"
     radar_loop_speed: float = 1.0
+    # Radar Room / Storm Lab upgrade settings
+    radar_product: str = "REF"
+    split_pane_enabled: bool = False
+    split_left_product: str = "REF"
+    split_right_product: str = "SRV"
+    satellite_layer: str = "none"
+    mrms_enabled: bool = True
+    overlay_spc_outlook: bool = True
+    overlay_spc_md: bool = True
+    overlay_spc_watch: bool = True
+    overlay_spc_lsr: bool = True
+    notify_lightning: bool = True
+    # Outbound dispatch (disabled until configured)
+    dispatch_enabled: bool = False
+    dispatch_desktop: bool = True
+    dispatch_webhook_url: str = ""
+    dispatch_ntfy_topic: str = ""
+    dispatch_ntfy_server: str = "https://ntfy.sh"
+    dispatch_hermes_url: str = ""
+    dispatch_cooldown_seconds: int = 900
+    # Opt-in local read-only MCP server (off by default)
+    mcp_enabled: bool = False
+    mcp_transport: str = "stdio"
+    mcp_host: str = "127.0.0.1"
+    mcp_port: int = 8765
+
+    def dispatch_config(self) -> DispatchConfig:
+        return DispatchConfig(
+            enabled=self.dispatch_enabled, desktop=self.dispatch_desktop,
+            webhook_url=self.dispatch_webhook_url, ntfy_topic=self.dispatch_ntfy_topic,
+            ntfy_server=self.dispatch_ntfy_server, hermes_url=self.dispatch_hermes_url,
+            cooldown_seconds=max(0, int(self.dispatch_cooldown_seconds)),
+        )
+
+    def mcp_config(self) -> McpConfig:
+        return McpConfig(enabled=self.mcp_enabled, host=self.mcp_host,
+                         port=int(self.mcp_port), transport=self.mcp_transport)
 
     def ai_endpoint(self) -> AIEndpointConfig:
         return AIEndpointConfig(
@@ -677,6 +714,18 @@ class StormCellTrack:
     cone_polygon: list[tuple[float, float]] = field(default_factory=list)
     eta_minutes: float | None = None
     closest_approach_nm: float | None = None
+    motion_u_kt: float = 0.0
+    motion_v_kt: float = 0.0
+    vil: float = 0.0
+    mesh_in: float | None = None
+    gate_to_gate_shear_kt: float | None = None
+    cc_drop: bool = False
+    min_cc: float | None = None
+    lightning_jump_rate: float = 0.0
+    lightning_jump_flag: bool = False
+    impact_cones: list["CellImpactCone"] = field(default_factory=list)
+    watch_impacts: list["WatchImpact"] = field(default_factory=list)
+    product_values: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass
@@ -726,3 +775,298 @@ class SpcLocationRisk:
 #                 -> tuple[str, str, datetime]   # (key, https url, scan UTC time)
 #                 fetch_live_volume(station_id, *, cache_dir=None, session=None, timeout=...) -> LiveVolumeScan
 #                 decode_level2_bytes(data, station_id, *, is_live=True, ...) -> LiveVolumeScan
+
+
+# ---------------------------------------------------------------------------
+# v0.3.0 upgrade contracts: dual-pol radar, split pane, RHI, tracking,
+# severe overlays, dispatch and opt-in MCP. All fields have defaults.
+# ---------------------------------------------------------------------------
+
+
+class RadarProduct(str, Enum):
+    """Radar products supported by 2D, 3D and AI tools."""
+
+    REF = "REF"      # base reflectivity (dBZ)
+    VEL = "VEL"      # base radial velocity (kt, toward/away)
+    SRV = "SRV"      # storm-relative velocity (kt)
+    CC = "CC"        # correlation coefficient (unitless 0..1.05)
+    ZDR = "ZDR"      # differential reflectivity (dB)
+    KDP = "KDP"      # specific differential phase (deg/km)
+    ET = "ET"        # echo top (kft)
+    VIL = "VIL"      # vertically integrated liquid (kg/m^2)
+    HC = "HC"        # hydrometeor classification (class index)
+
+    @classmethod
+    def from_value(cls, value: "RadarProduct | str | None") -> "RadarProduct":
+        if isinstance(value, cls):
+            return value
+        text = str(value or "REF").strip().upper()
+        aliases = {"REFLECTIVITY": "REF", "REFL": "REF", "VELOCITY": "VEL",
+                   "CORRELATION": "CC", "CORRELATION_COEFFICIENT": "CC"}
+        text = aliases.get(text, text)
+        try:
+            return cls(text)
+        except ValueError:
+            return cls.REF
+
+
+@dataclass
+class RadarProductMeta:
+    """Display metadata for one radar product."""
+
+    product: RadarProduct
+    label: str
+    units: str
+    vmin: float
+    vmax: float
+    value_key: str = "dbz"
+    description: str = ""
+
+
+RADAR_PRODUCT_META: dict[RadarProduct, RadarProductMeta] = {
+    RadarProduct.REF: RadarProductMeta(RadarProduct.REF, "Base Reflectivity", "dBZ", -30.0, 75.0, "dbz"),
+    RadarProduct.VEL: RadarProductMeta(RadarProduct.VEL, "Base Velocity", "kt", -120.0, 120.0, "velocity"),
+    RadarProduct.SRV: RadarProductMeta(RadarProduct.SRV, "Storm-Relative Velocity", "kt", -120.0, 120.0, "velocity"),
+    RadarProduct.CC: RadarProductMeta(RadarProduct.CC, "Correlation Coefficient", "", 0.2, 1.05, "cc"),
+    RadarProduct.ZDR: RadarProductMeta(RadarProduct.ZDR, "Differential Reflectivity", "dB", -4.0, 8.0, "zdr"),
+    RadarProduct.KDP: RadarProductMeta(RadarProduct.KDP, "Specific Diff. Phase", "deg/km", -2.0, 7.0, "kdp"),
+    RadarProduct.ET: RadarProductMeta(RadarProduct.ET, "Echo Top", "kft", 0.0, 70.0, "et"),
+    RadarProduct.VIL: RadarProductMeta(RadarProduct.VIL, "Vertically Integrated Liquid", "kg/m²", 0.0, 80.0, "vil"),
+    RadarProduct.HC: RadarProductMeta(RadarProduct.HC, "Hydrometeor Class", "class", 0.0, 10.0, "hc"),
+}
+
+
+@dataclass
+class SweepMetadata:
+    """Metadata for one elevation sweep inside a volume."""
+
+    sweep_index: int = 0
+    elevation_deg: float = 0.5
+    product: str = "REF"
+    gate_count: int = 0
+    radial_count: int = 0
+    max_range_km: float = 230.0
+    nyquist_kt: float | None = None
+    scan_time: datetime | None = None
+
+
+@dataclass
+class ChunkAssemblyState:
+    """Progress of a live real-time chunk volume (S/I/E messages)."""
+
+    station_id: str = ""
+    status: str = "idle"          # idle | waiting | assembling | ready | error
+    started_utc: datetime | None = None
+    updated_utc: datetime | None = None
+    chunks_seen: int = 0
+    sweeps_received: int = 0
+    lowest_tilt_ready: bool = False
+    complete: bool = False
+    source_prefix: str = ""
+    detail: str = ""
+    volume_id: str = ""
+    scan_time: datetime | None = None
+
+
+@dataclass
+class MrmsLayerConfig:
+    """Optional NOAA MRMS S3 ingestion settings. Disabled sources degrade cleanly."""
+
+    enabled: bool = True
+    reflectivity: bool = True
+    rotation: bool = True
+    mesh: bool = True
+    bucket: str = "noaa-mrms-pds"
+    max_age_seconds: int = 900
+    timeout: float = 10.0
+
+
+@dataclass
+class SatelliteLayerConfig:
+    """GOES-19 ABI/GLM layer selection."""
+
+    layer: str = "none"           # none | ir | vis | glm
+    opacity: float = 0.6
+    bucket: str = "noaa-goes19"
+    product_ir: str = "ABI-L2-CMIPC"
+    product_vis: str = "ABI-L2-CMIPF"
+    max_age_seconds: int = 900
+
+
+@dataclass
+class SplitPaneState:
+    """Synchronized dual-pane Radar Room state."""
+
+    enabled: bool = False
+    left_product: str = "REF"
+    right_product: str = "SRV"
+    preset: str = ""
+    shared_bounds: tuple[float, float, float, float] | None = None  # lat_min, lon_min, lat_max, lon_max
+    crosshair_lat: float | None = None
+    crosshair_lon: float | None = None
+    active_frame_time: datetime | None = None
+
+
+@dataclass
+class RhiTransect:
+    """A->B vertical cross-section line shared by 2D Radar Room and 3D Storm Lab."""
+
+    start_lat: float = 0.0
+    start_lon: float = 0.0
+    end_lat: float = 0.0
+    end_lon: float = 0.0
+    product: str = "REF"
+    active: bool = False
+    max_height_km: float = 18.0
+
+    def length_km(self) -> float:
+        import math
+        r = 6371.0088
+        p1, p2 = math.radians(self.start_lat), math.radians(self.end_lat)
+        dp = p2 - p1
+        dl = math.radians(self.end_lon - self.start_lon)
+        a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+        return 2.0 * r * math.asin(min(1.0, math.sqrt(a)))
+
+
+@dataclass
+class RhiSlice:
+    """One computed 2D RHI grid (distance x height) for a product."""
+
+    product: str = "REF"
+    distances_km: list[float] = field(default_factory=list)
+    heights_km: list[float] = field(default_factory=list)
+    values: list[list[float | None]] = field(default_factory=list)  # [height][distance]
+    units: str = ""
+    transect: RhiTransect | None = None
+    detail: str = ""
+
+
+@dataclass
+class CellImpactCone:
+    """Forecast motion cone for one cell at one lead time."""
+
+    lead_minutes: int = 15
+    polygon: list[tuple[float, float]] = field(default_factory=list)
+    centroid_lat: float = 0.0
+    centroid_lon: float = 0.0
+    radius_km: float = 2.0
+
+
+@dataclass
+class WatchImpact:
+    """ETA from one tracked cell to a watch-list saved location."""
+
+    cell_id: str = ""
+    location_id: str = ""
+    location_name: str = ""
+    eta_minutes: float | None = None
+    closest_approach_km: float | None = None
+    bearing_deg: float = 0.0
+
+
+@dataclass
+class WarningSeverityTag:
+    """Parsed NWS storm-based warning tags used for visual escalation."""
+
+    tornado: str = ""             # OBSERVED | RADAR INDICATED | POSSIBLE
+    hail_inches: float | None = None
+    wind_mph: float | None = None
+    pds: bool = False
+    tornado_emergency: bool = False
+    flash_flood_emergency: bool = False
+    destructive: bool = False
+    severity_rank: int = 0
+    label: str = ""
+
+
+@dataclass
+class SpcMesoDiscussion:
+    """SPC Mesoscale Discussion summary with optional polygon rings."""
+
+    md_id: str = ""
+    title: str = ""
+    concerning: str = ""
+    issued_utc: str = ""
+    expire_utc: str = ""
+    rings: list[list[tuple[float, float]]] = field(default_factory=list)
+    url: str = ""
+    watch_probability: int | None = None
+
+
+@dataclass
+class SpcWatch:
+    """SPC / NWS watch polygon."""
+
+    watch_id: str = ""
+    event: str = ""
+    kind: str = "SVR"             # TOR | SVR | FFW | other
+    issued_utc: str = ""
+    expire_utc: str = ""
+    rings: list[list[tuple[float, float]]] = field(default_factory=list)
+    url: str = ""
+
+
+@dataclass
+class SpcLsr:
+    """One Local Storm Report."""
+
+    lsr_id: str = ""
+    time_utc: str = ""
+    kind: str = ""                # TOR | HAIL | WIND | other
+    magnitude: str = ""
+    city: str = ""
+    county: str = ""
+    state: str = ""
+    lat: float = 0.0
+    lon: float = 0.0
+    remarks: str = ""
+    source: str = ""
+
+
+@dataclass
+class SpcOutlookDay:
+    """One SPC Day-N outlook collection."""
+
+    day: int = 1
+    categories: list[SpcOutlookPolygon] = field(default_factory=list)
+    probabilistic: list[SpcOutlookPolygon] = field(default_factory=list)
+    valid_utc: str = ""
+    fetched_at: datetime | None = None
+    state: str = "unavailable"
+
+
+@dataclass
+class DispatchConfig:
+    """Outbound alert dispatch. All channels stay disabled until configured."""
+
+    enabled: bool = False
+    desktop: bool = True
+    webhook_url: str = ""
+    ntfy_topic: str = ""
+    ntfy_server: str = "https://ntfy.sh"
+    hermes_url: str = ""
+    cooldown_seconds: int = 900
+    timeout: float = 5.0
+
+
+@dataclass
+class McpConfig:
+    """Opt-in local read-only MCP server configuration (off by default)."""
+
+    enabled: bool = False
+    host: str = "127.0.0.1"
+    port: int = 8765
+    transport: str = "stdio"      # stdio | http
+    read_only: bool = True
+
+
+@dataclass
+class AmbientLayerState:
+    """State for optional MRMS and GOES-19 layers."""
+
+    mrms: MrmsLayerConfig = field(default_factory=MrmsLayerConfig)
+    satellite: SatelliteLayerConfig = field(default_factory=SatelliteLayerConfig)
+    status: str = "unavailable"
+    detail: str = ""
+    fetched_at: datetime | None = None

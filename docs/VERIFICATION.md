@@ -133,11 +133,23 @@ Headless Python smoke on 2026-12-19 (UTC):
 - Nearest radar sites: **KFFC** (66 km SE), KHTX, KJGX.
 - NWS + Open-Meteo snapshot merge returned **156 hourly**, **14 daily** periods, `forecast=fresh`, `obs=fresh`, alerts state `none`, and present supplemental metrics (US AQI, PM2.5, ozone, UV, sunrise/sunset, precipitation).
 - Live NEXRAD S3 listing resolved the latest key `2026/12/19/KFFC/KFFC20261219_161904_V06`; a live KFFC Level II volume decoded successfully (VCP 35, 28×96×96 grid, observed dBZ values).
-- RainViewer returned **4** live frames.
+- IEM TMS/WMS live radar tiles and frames are exercised through the upgraded provider tests; the old third-party tile index is no longer used.
 
 ### Capture warning note
 
 The xcb screenshot capture exited 0 after all eight captures. Qt printed `QOpenGLTexturePrivate::destroy() called without a current context` warnings at process teardown, after capture checks completed. This does not affect the screenshots or normal window close, but is recorded as a known teardown warning.
+
+## 6.1 v0.3.0 upgrade verification (radar, overlays, AI and MCP)
+
+This section records the upgrade pass: Unidata archive and real-time chunks, IEM/MRMS, GOES-19/GLM, dual-pol Radar Room with synchronized split pane and RHI slicer, live 3D pipeline, SPC/SBW overlays and dispatch, grounded AI tools and the opt-in read-only MCP server.
+
+- Offscreen suite: run with `QT_QPA_PLATFORM=offscreen MIST_DISABLE_POLLING=1 .venv/bin/python -m pytest -q` (see section 2 for the latest count and skips).
+- AI trust suite plus new MCP/tool tests: `tests/test_ai_trust.py` (50 passed, 1 opt-in skip) and `tests/test_ai_mcp_upgrade.py` (14 passed) on 2026-12-23 UTC.
+- Real GL render check: `QT_QPA_PLATFORM=xcb DISPLAY=:0 MIST_GL_TEST=1 .venv/bin/python -m pytest tests/test_render.py -q` (see section 2).
+- `python tools/verify_alerts.py` validates live NWS alert geometry and warning tag parsing.
+- `python tools/profile_storm.py` writes the 1080p profile compared with `profile/storm_profile_1080p.json`; no VRAM or FPS claim is made when the tool cannot measure it.
+- MCP server remains off by default. `python -m mist_weather --help` lists `--mcp` and `--mcp-http`; the HTTP mode refuses non-loopback hosts. The standalone server reports unavailable radar/stale data explicitly rather than inventing values.
+- Network-dependent upgrades (MRMS GRIB2, GOES-19 ABI/GLM, live Unidata chunk streaming, SPC/AFD live endpoints) are covered by mocked fixtures plus explicit unavailable-path tests; a live network run was not repeated for every new endpoint.
 
 ## 7. Acceptance-gate summary
 
@@ -152,7 +164,7 @@ The xcb screenshot capture exited 0 after all eight captures. Qt printed `QOpenG
 | Real GL rendering and cleanup | Pass | Opt-in GL test 12 passed on RTX 3050; GL cleanup tests; screenshot 04. |
 | Alerts: active/updated/upgraded/cancelled/expired/no-alert/feed-unavailable/no-geometry | Pass (fixtures) | `tests/test_alerts.py` and notification tests; sample card shows “not checked”; live Denver/30132 returned no active alerts and displayed “none” without claiming all-clear. Real live alert polygons were not active during testing; geometry drawing is covered by fixture/UI tests. |
 | Alerts work with AI disabled; replay never current | Pass | AI off by default; replay alerts excluded from current; Radar Room live layer only for current alerts. |
-| Live radar tiles and basemap | Pass (live smoke/fixtures) | RainViewer frames live; Esri World Dark Gray basemap tiles return map images (no key or watermark) with OSM fallback; IEM fallback, tile cache bounds, Web Mercator, compare/layers/timers, offline layer switch and location recenter covered by tests. |
+| Live radar tiles and basemap | Pass (fixtures/live smoke) | IEM TMS/WMS frames, optional MRMS S3 ingestion, tile cache bounds, Web Mercator, compare/layers/timers, offline layer switch and location recenter covered by tests; Esri World Dark Gray basemap tiles return map images with OSM fallback. |
 | Live NEXRAD volume decode | Pass | ZIP 30132 smoke fetched/decoded KFFC VCP 35; decoder/XML/radial safety covered by tests. |
 | Historical archive replay, known values, missing frame | Pass | Pack checksums/manifest, independent reference samples, measured/gridded/outside inspections, missing-slot cursor tests and screenshots. |
 | AI trust: dry-window, presets, highlight, source, missing hours/ties | Pass | `test_dry_window.py`, `test_ai_trust.py`, UI tests; deterministic answer printed in capture. |
@@ -168,7 +180,7 @@ The xcb screenshot capture exited 0 after all eight captures. Qt printed `QOpenG
 - RTX 5060 Ti 16 GB, 4K viewport, GPU split scheduling, device-ID selection across mixed cards and peak VRAM attribution.
 - Real LM Studio / llama-server / vLLM servers; only Ollama live was exercised, with HTTP fixtures for other adapters.
 - Live alert polygon geometry; no active alert was returned during the test window, so it is fixture/UI-tested only.
-- Live NEXRAD supports reflectivity products only — no radial velocity, dual-pol products, lightning, storm reports or hazard boundaries. Corrupt/empty/unsupported frames are rejected explicitly.
+- Live NEXRAD now decodes dual-pol products (reflectivity, base/storm-relative velocity with Nyquist dealiasing, CC, ZDR, KDP, echo top, VIL, hydrometeor class) and real-time chunks; optional MRMS GRIB2 decoding requires an external decoder library and degrades to unavailable when absent. Corrupt/empty/unsupported frames are rejected explicitly.
 - Live basemap/radar tiles require network or cached tiles; third-party tile availability and terms are outside MIST's control.
 - Full end-to-end GUI automation beyond offscreen pytest window checks, smoke runs and capture-script assertions; no manual click-through of every control was recorded.
 - Capture process teardown prints Qt texture-destroy warnings on xcb as noted above.

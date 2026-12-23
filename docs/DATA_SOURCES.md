@@ -23,7 +23,15 @@ Requests are made only for the selected place:
 - **Units:** NWS values are normalized into MIST units (temperature °F, wind mph, pressure inHg where supplied, visibility miles, etc.) with the original unit recorded. Fields the provider does not supply stay `None`; MIST does not substitute zero. “Feels like” and dew point are shown only when provided (or clearly marked derived where applicable). The NWS observation used in testing did not report a condition string; MIST displayed “Condition not reported” rather than inventing one.
 - **Caching:** SQLite metadata and cached response bodies live under the MIST data directory (`MIST_HOME`, default `~/.local/share/mist-weather`; cache root under the data dir or `~/.cache/mist-weather`). Freshness is tracked separately for forecasts, observations and alerts. Stale cache is shown with its age. Live mode never silently falls back to sample data. The HTTP cache is bounded by entry count and bytes; ETag/304 revalidation is supported.
 - **Alerts:** statuses include active, updated, upgraded, cancelled, expired, no active alerts returned, and feed unavailable. An alert without geometry is still listed with its text, authority, area and times. “No active alerts returned” is distinct from “feed unavailable”, and neither is shown as an all-clear when the feed is unavailable or when the place is the fictional sample city (`sample · not checked`).
+- **Storm-based warning tags:** MIST parses NWS `parameters` tags for `TORNADO=OBSERVED/RADAR INDICATED/POSSIBLE`, `HAIL>=2.00"`, `WIND>=70 mph`, `PDS`, `TORNADO EMERGENCY` and `FLASH FLOOD EMERGENCY` into `WarningSeverityTag` records used for visual escalation, notification priority and AI grounding. Missing tags are not guessed.
+- **Area Forecast Discussion (AFD):** the nearest WFO AFD is fetched from the NWS API products endpoint, cached with ETag/stale handling, and exposed as a bounded excerpt in Today, the AI tools (`get_afd_excerpt`) and the MCP summary tool.
 - **Rights:** NWS information is a U.S. Government work and is in the public domain in the United States. MIST is not affiliated with or endorsed by NOAA or the National Weather Service. NWS data is advisory; official warnings remain the authority.
+
+### 1.1.1 SPC severe-weather overlays and Local Storm Reports
+
+- **Source:** NOAA Storm Prediction Center public GeoJSON services on spc.noaa.gov, fetched and cached by `mist_weather/providers/spc.py`: Day 1-3 Convective Outlook polygons (Categorical plus Tornado/Wind/Hail probabilistic), Mesoscale Discussions (with polygons where supplied), watch polygons (from SPC/NWS) and Local Storm Reports (tornado, hail, wind).
+- **Use:** map layers and click inspection in Radar Room, severe badges in Today and the top bar, watch-list intersection checks in proactive notification rules, AI/MCP summaries and weekly severe summaries. Missing or failed layers show as unavailable rather than empty clear weather.
+- **Rights:** NOAA SPC products are U.S. Government works in the public domain. MIST is not an official warning product.
 
 ### 1.2 Open-Meteo (enrichment and forecast fallback)
 
@@ -111,11 +119,11 @@ Attribution is also shown in the Radar Room footer, Storm Lab offline-pack card,
 
 ## 3. Live radar and basemap
 
-### 3.1 Live 2D radar tiles
+### 3.1 Live 2D radar tiles — Iowa Environmental Mesonet (IEM) and NOAA MRMS
 
-- **Primary:** RainViewer public weather-maps API (`https://api.rainviewer.com/public/weather-maps.json`) and its tile host (`https://tilecache.rainviewer.com`). Frames include recent past observations and the short-range nowcast; forecast frames are labelled as forecast in metadata. No API key is used.
-- **Fallback:** Iowa Environmental Mesonet (IEM) public NEXRAD tile cache (`https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/nexrad-n0q-900913/{z}/{x}/{y}.png`) supplies one current base-reflectivity composite frame if RainViewer fails.
-- Tiles are fetched on demand in background workers, cached on disk (radar and basemap subfolders, bounded to 500 files / 32 MB per cache and pruned), and never bundled in the repository. Attribution appears in the Radar Room footer: `Radar: RainViewer · IEM NEXRAD` / basemap attribution as applicable.
+- **Primary:** Iowa Environmental Mesonet (IEM) public NEXRAD tile services (`https://mesonet.agron.iastate.edu/c/tile.py/1.0.0/`): TMS composite layers `ridge::USCOMP-N0Q-...` for CONUS base reflectivity and single-site layers `ridge::{SITE}-N0B-...`; WMS-T loops (`n0q-t.cgi`, `ridge.cgi`, `eet.cgi`) supply timestamped composite frames for loops. No API key is used.
+- **Optional MRMS backbone:** unsigned anonymous `s3://noaa-mrms-pds/` objects for 2-minute CONUS Composite Reflectivity, Azimuthal Shear / Rotation Tracks and MESH hail grids. MRMS GRIB2 decoding is optional; when the GRIB2 decoder library is absent or the feed is unreachable, MRMS layers are marked unavailable and the app keeps working with IEM tiles.
+- Tiles are fetched on demand in background workers with cancellation and timeouts, cached on disk (radar and basemap subfolders, bounded to 500 files / 32 MB per cache and pruned), and never bundled in the repository. Attribution appears in the Radar Room footer: `Radar: IEM NEXRAD / NOAA MRMS` / basemap attribution as applicable.
 
 ### 3.2 Basemap tiles
 
@@ -124,11 +132,18 @@ Attribution is also shown in the Radar Room footer, Storm Lab offline-pack card,
 - If live tiles are unavailable, Radar Room falls back to its original schematic vector sketch (no network).
 - **Attribution/terms:** Esri, HERE, Garmin, © OpenStreetMap contributors, and the GIS user community; OpenStreetMap data © OpenStreetMap contributors (ODbL). Tile use is subject to each provider's acceptable-use policy; MIST caches tiles locally only and does not redistribute them.
 
-### 3.3 Live NEXRAD Level II (Storm Lab)
+### 3.3 Live NEXRAD Level II archive and real-time chunks
 
-- **Source:** NOAA NEXRAD Level II archive via the Unidata public S3 mirror (`https://unidata-nexrad-level2.s3.amazonaws.com/{YYYY}/{MM}/{DD}/{STATION}/`). MIST lists the latest V06 object for a WSR-88D station, checking the previous UTC day when the current prefix is empty (date rollover around 00:00Z), and rejects DTD/entity XML in listings.
-- **Processing:** MIST downloads the object into a local cache (at most three recent volumes per station), then decodes gzip/bzip2 Archive II messages in pure Python (`mist_weather/radar/live_nexrad.py`) into a derived reflectivity volume. The decoder guards corrupt/truncated frames, empty sweeps and malformed radials; unsupported or empty products show an explicit error rather than invented data. The live volume is cached locally and not redistributed.
+- **Archive source:** completed NOAA NEXRAD Level II volumes from unsigned/anonymous `s3://unidata-nexrad-level2/` (HTTPS: `https://unidata-nexrad-level2.s3.amazonaws.com/{YYYY}/{MM}/{DD}/{STATION}/`). MIST lists the latest V06 object for a WSR-88D station, checks the previous UTC day when the current prefix is empty (date rollover around 00:00Z), rejects DTD/entity XML in listings, and downloads into a local cache (at most three recent volumes per station).
+- **Real-time chunk source:** unsigned/anonymous `s3://unidata-nexrad-level2-chunks/` delivers `S` (start/header), `I` (intermediate sweeps) and `E` (end) chunks. MIST assembles chunks incrementally in memory with clean scan rollover, so lowest-tilt sweeps render within seconds while the rest of the volume arrives. `ChunkAssemblyState` records progress. Assembly, parsing and decoding run off the UI thread with cancellation.
+- **Processing:** pure-Python gzip/bzip2 Archive II message splitting and Message 31 dual-pol decoding (`mist_weather/radar/live_nexrad.py`) produce reflectivity, base/storm-relative velocity (with Nyquist dealiasing), correlation coefficient, ZDR, KDP and derived echo-top/VIL/hydrometeor products. The decoder guards corrupt/truncated frames, empty sweeps and malformed radials; unsupported or empty products show an explicit error rather than invented data. Live volumes are cached locally and not redistributed.
 - **Rights:** NOAA NEXRAD Level II data are U.S. Government works in the public domain. MIST is not an official warning product.
+
+### 3.4 GOES-19 satellite and GLM lightning
+
+- **Source:** all GOES-East endpoints use `s3://noaa-goes19/`. MIST ingests GOES-19 ABI Band 13 (Clean IR, `ABI-L2-CMIPC`) and Band 02 (Visible, `ABI-L2-CMIPF`) for satellite overlays aligned to the radar viewport, plus GOES-19 GLM lightning / strike density for rolling lightning-jump rate detection per storm cell and watch-list radius.
+- **Fallback:** when the S3 feed is offline, timeout expires or a decoder is absent, satellite and GLM layers show explicit unavailable states; they never block the UI thread or invent imagery/strikes.
+- **Rights:** NOAA GOES-19 ABI/GLM data are U.S. Government works in the public domain.
 
 ## 4. Sample city and sample weather fixtures
 
@@ -137,7 +152,8 @@ Attribution is also shown in the Radar Room footer, Storm Lab offline-pack card,
 ## 5. Local and private-network AI — what is sent and where
 
 - AI is **off by default**. No model is downloaded, started or configured by MIST or its installer. No API key is required by MIST.
-- Supported server types: **Ollama**, **LM Studio**, **llama-server**, **vLLM** and **OpenAI-compatible** endpoints. Defaults are loopback: Ollama `http://127.0.0.1:11434`, LM Studio `http://127.0.0.1:1234/v1`, llama-server `http://127.0.0.1:8080/v1`, vLLM/OpenAI-compatible `http://127.0.0.1:8000/v1`. `MIST_OLLAMA_URL` and `MIST_LMSTUDIO_URL` override defaults.
+- Supported server types: **Ollama**, **LM Studio**, **llama-server**, **vLLM** and **OpenAI-compatible** endpoints. Defaults are loopback: Ollama `http://127.0.0.1:11434`, LM Studio `http://127.0.0.1:1234/v1`, llama-server `http://127.0.0.1:8080/v1`, vLLM/OpenAI-compatible `http://127.0.0.1:8000/v1`. `MIST_OLLAMA_URL` and `MIST_LMSTUDIO_URL` override defaults. Tool-call loops in `lmstudio.py` and `ollama.py` are bounded by round count, one overall deadline and cancellation checks.
+- **Read-only MCP server (opt-in, off by default):** `mist-weather --mcp` serves JSON-RPC 2.0 over stdio; `--mcp-http` serves the same read-only tools on a loopback address from config (`mcp_host`, default `127.0.0.1`, `mcp_port`, default `8765`). The server exposes `get_live_weather_snapshot`, `get_active_alerts`, `get_tracked_storm_cells`, `get_watchlist_impacts` and `get_spc_and_afd_summary`; no write, shell, browse or file tools exist. The standalone server fetches NWS weather/alerts for the active saved location and reports unavailable/stale data explicitly; it sends no data to third parties.
 - **Allowed destinations:** loopback (`127.0.0.1`, `localhost`, `::1`), RFC1918/private/link-local LAN addresses, Tailscale (`100.64.0.0/10` or `*.ts.net`) and mDNS (`*.local`) hosts. Public internet hosts, lookalike hostnames, credentials in URLs, queries/fragments and non-`http`/`https` schemes are rejected by `validate_endpoint_url()`. A LAN/Tailscale endpoint is an explicit user choice; the default remains loopback.
 - When AI is enabled, MIST sends the configured model server a bounded compact structured snapshot (place, timezone, units, local times, active/selected forecast periods, selected layer/scan/slice and sample, data freshness, mode, source IDs and URLs, saved-city summaries, live-radar status, supplemental metrics and alert summaries) plus the user's question and read-only tool results. It does not send shell access, arbitrary files, credentials or browsing capability.
 - Local model servers do not call the internet as part of MIST's use. MIST does not add telemetry or analytics.

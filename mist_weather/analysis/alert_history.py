@@ -224,3 +224,370 @@ __all__ = [
     "save_history",
     "summarize_history",
 ]
+
+
+# ---------------------------------------------------------------------------
+# Outbound alert dispatch: dedup + cooldown, payload builders, non-blocking send
+# ---------------------------------------------------------------------------
+import threading
+from urllib.parse import urlparse
+
+import requests
+
+DEFAULT_DISPATCH_COOLDOWN = 900.0
+DEFAULT_DISPATCH_TIMEOUT = 5.0
+
+
+def _alert_get(alert: Any, key: str, default: Any = None) -> Any:
+    if isinstance(alert, dict):
+        return alert.get(key, default)
+    return getattr(alert, key, default)
+
+
+def alert_change_key(alert: Any, change_kind: str) -> str:
+    """Stable dedup key for one alert lifecycle change."""
+    aid = str(_alert_get(alert, "id", "") or "").strip()
+    kind = str(change_kind or "new").strip().lower()
+    event = str(_alert_get(alert, "event", "") or "").strip()
+    tag = getattr(alert, "warning_tags", None) if not isinstance(alert, dict) else None
+    rank = int(getattr(tag, "severity_rank", 0) or 0)
+    return f"{aid}|{kind}|{event}|{rank}"
+
+
+def validate_dispatch_url(url: str, *, allow_http: bool = True) -> tuple[bool, str]:
+    """Allow only absolute http(s) URLs without embedded credentials."""
+    text = str(url or "").strip()
+    if not text:
+        return False, "empty URL"
+    try:
+        parsed = urlparse(text)
+    except ValueError:
+        return False, "invalid URL"
+    if parsed.scheme not in ({"http", "https"} if allow_http else {"https"}):
+        return False, "URL must use https (or http)"
+    if not parsed.netloc or "@" in parsed.netloc:
+        return False, "URL host missing or contains credentials"
+    return True, ""
+
+
+class DispatchDeduper:
+    """Tracks dispatched alert changes with a cooldown window.
+
+    State is kept in memory and optionally persisted atomically to ``path``.
+    """
+
+    def __init__(self, path: str | Path | None = None, *, cooldown_seconds: float = DEFAULT_DISPATCH_COOLDOWN,
+                 now_fn: Any = None):
+        self.path = Path(path).expanduser() if path is not None else None
+        self.cooldown_seconds = max(0.0, float(cooldown_seconds))
+        self.now_fn = now_fn or utcnow
+        self._lock = threading.Lock()
+        self._sent: dict[str, datetime] = {}
+        self._load()
+
+    def _load(self) -> None:
+        if self.path is None:
+            return
+        try:
+            if not self.path.exists():
+                return
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return
+        entries = raw.get("sent") if isinstance(raw, dict) else None
+        if not isinstance(entries, dict):
+            return
+        for key, ts in entries.items():
+            parsed = _as_time(ts)
+            if parsed is not None:
+                self._sent[str(key)] = parsed
+
+    def _save(self) -> None:
+        if self.path is None:
+            return
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {"sent": {k: iso_utc(v) for k, v in self._sent.items()}}
+            fd, tmp = tempfile.mkstemp(prefix=self.path.name + ".", suffix=".tmp", dir=str(self.path.parent))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp, self.path)
+            except Exception:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+    def should_send(self, key: str, *, now: datetime | None = None) -> bool:
+        stamp = _as_time(now) or _as_time(self.now_fn()) or utcnow()
+        with self._lock:
+            last = self._sent.get(str(key))
+            if last is None:
+                return True
+            return (stamp - last).total_seconds() >= self.cooldown_seconds
+
+    def mark_sent(self, key: str, *, now: datetime | None = None) -> None:
+        stamp = _as_time(now) or _as_time(self.now_fn()) or utcnow()
+        with self._lock:
+            self._sent[str(key)] = stamp
+            self._prune_locked(stamp)
+            self._save()
+
+    def _prune_locked(self, now: datetime, *, max_entries: int = 500) -> None:
+        if len(self._sent) <= max_entries:
+            return
+        keep = sorted(self._sent.items(), key=lambda kv: kv[1])[-max_entries:]
+        self._sent = dict(keep)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._sent.clear()
+            self._save()
+
+    def snapshot(self) -> dict[str, str]:
+        with self._lock:
+            return {k: iso_utc(v) or "" for k, v in self._sent.items()}
+
+
+def _place_fields(place: Any) -> dict[str, Any]:
+    if place is None:
+        return {}
+    if isinstance(place, dict):
+        return {"id": place.get("id", ""), "name": place.get("name", place.get("label", "")),
+                "lat": place.get("lat"), "lon": place.get("lon")}
+    return {"id": getattr(place, "id", ""),
+            "name": getattr(place, "label", None) or getattr(place, "name", ""),
+            "lat": getattr(place, "lat", None), "lon": getattr(place, "lon", None)}
+
+
+def build_alert_event(alert: Any, change_kind: str, *, place: Any = None,
+                      now: datetime | None = None) -> dict[str, Any]:
+    """Normalize one alert change into a JSON-safe event dictionary."""
+    stamp = _as_time(now) or utcnow()
+    tag = None
+    try:
+        from .alerts import parse_warning_tags
+        tag = parse_warning_tags(alert)
+    except Exception:
+        tag = None
+    expires = _as_time(_alert_get(alert, "expires")) or _as_time(_alert_get(alert, "ends"))
+    return {
+        "id": str(_alert_get(alert, "id", "") or ""),
+        "kind": str(change_kind or "new"),
+        "event": str(_alert_get(alert, "event", "Weather alert") or "Weather alert"),
+        "headline": str(_alert_get(alert, "headline", "") or ""),
+        "severity": str(_alert_get(alert, "severity", "Unknown") or "Unknown"),
+        "urgency": str(_alert_get(alert, "urgency", "Unknown") or "Unknown"),
+        "certainty": str(_alert_get(alert, "certainty", "Unknown") or "Unknown"),
+        "area": str(_alert_get(alert, "area_desc", "") or ""),
+        "issued": iso_utc(_as_time(_alert_get(alert, "issued"))),
+        "expires": iso_utc(expires) if expires else "",
+        "url": str(_alert_get(alert, "url", "") or ""),
+        "source_id": str(_alert_get(alert, "source_id", "") or ""),
+        "escalation": {
+            "rank": int(getattr(tag, "severity_rank", 0) or 0) if tag else 0,
+            "label": str(getattr(tag, "label", "") or "") if tag else "",
+            "tornado": str(getattr(tag, "tornado", "") or "") if tag else "",
+            "hail_inches": getattr(tag, "hail_inches", None) if tag else None,
+            "wind_mph": getattr(tag, "wind_mph", None) if tag else None,
+            "pds": bool(getattr(tag, "pds", False)) if tag else False,
+            "tornado_emergency": bool(getattr(tag, "tornado_emergency", False)) if tag else False,
+            "flash_flood_emergency": bool(getattr(tag, "flash_flood_emergency", False)) if tag else False,
+            "destructive": bool(getattr(tag, "destructive", False)) if tag else False,
+        },
+        "place": _place_fields(place),
+        "timestamp": iso_utc(stamp) or "",
+        "source": "MIST weather workstation",
+    }
+
+
+def build_webhook_payload(alert: Any, change_kind: str, *, place: Any = None,
+                          now: datetime | None = None) -> dict[str, Any]:
+    event = build_alert_event(alert, change_kind, place=place, now=now)
+    text = f"{event['event']} ({event['kind']})"
+    if event["area"]:
+        text += f" — {event['area']}"
+    if event["escalation"]["label"]:
+        text += f" [{event['escalation']['label']}]"
+    event["text"] = text
+    return event
+
+
+def build_ntfy_payload(alert: Any, change_kind: str, *, place: Any = None,
+                       now: datetime | None = None) -> dict[str, Any]:
+    event = build_alert_event(alert, change_kind, place=place, now=now)
+    rank = int(event["escalation"]["rank"] or 0)
+    priority = 5 if rank >= 150 else 4 if rank >= 55 else 3
+    title = f"{event['event']} — {event['kind'].upper()}"
+    body_lines = [event["headline"] or event["event"]]
+    if event["area"]:
+        body_lines.append(f"Area: {event['area']}")
+    if event["escalation"]["label"]:
+        body_lines.append(f"Tags: {event['escalation']['label']}")
+    if event["expires"]:
+        body_lines.append(f"Expires: {event['expires']}")
+    if event["url"]:
+        body_lines.append(event["url"])
+    return {
+        "title": title,
+        "message": "\n".join(body_lines),
+        "priority": priority,
+        "tags": ["warning", "rotating_light"] if rank >= 100 else ["warning"],
+        "click": event["url"],
+        "event": event,
+    }
+
+
+def build_hermes_payload(alert: Any, change_kind: str, *, place: Any = None,
+                         now: datetime | None = None) -> dict[str, Any]:
+    event = build_alert_event(alert, change_kind, place=place, now=now)
+    text = f"{event['event']} ({event['kind']})"
+    if event["area"]:
+        text += f" — {event['area']}"
+    if event["escalation"]["label"]:
+        text += f" [{event['escalation']['label']}]"
+    return {
+        "gateway": "hermes",
+        "type": "weather_alert",
+        "version": 1,
+        "text": text,
+        "alert": event,
+        "source": "mist-weather",
+        "timestamp": event["timestamp"],
+    }
+
+
+def dispatch_outbound(
+    alert: Any, change_kind: str, config: Any, deduper: DispatchDeduper | None = None,
+    *, place: Any = None, session: Any = None, now: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Send one alert change to configured webhook / ntfy / Hermes endpoints.
+
+    Disabled or unconfigured channels are skipped. Each send has a short
+    timeout and errors are returned, never raised. Call from a worker thread
+    (or use ``dispatch_outbound_async``) so the UI never blocks.
+    """
+    results: list[dict[str, Any]] = []
+    if config is None or not bool(getattr(config, "enabled", False)):
+        return results
+    if deduper is not None:
+        key = alert_change_key(alert, change_kind)
+        if not deduper.should_send(key, now=now):
+            return [{"channel": "dedup", "ok": False, "skipped": True, "detail": "cooldown"}]
+    sess = session if session is not None else requests
+    timeout = float(getattr(config, "timeout", DEFAULT_DISPATCH_TIMEOUT) or DEFAULT_DISPATCH_TIMEOUT)
+    headers_base = {"User-Agent": "MIST-weather/0.3 (local weather workstation)"}
+
+    webhook = str(getattr(config, "webhook_url", "") or "").strip()
+    if webhook:
+        ok, why = validate_dispatch_url(webhook)
+        if not ok:
+            results.append({"channel": "webhook", "ok": False, "detail": why})
+        else:
+            try:
+                payload = build_webhook_payload(alert, change_kind, place=place, now=now)
+                resp = sess.post(webhook, json=payload, timeout=timeout,
+                                 headers={**headers_base, "Content-Type": "application/json"})
+                code = int(getattr(resp, "status_code", 0))
+                results.append({"channel": "webhook", "ok": 200 <= code < 300, "status": code})
+            except Exception as exc:  # noqa: BLE001
+                results.append({"channel": "webhook", "ok": False, "detail": str(exc)})
+
+    topic = str(getattr(config, "ntfy_topic", "") or "").strip()
+    if topic:
+        server = str(getattr(config, "ntfy_server", "") or "https://ntfy.sh").strip().rstrip("/")
+        url = f"{server}/{topic.strip('/')}"
+        ok, why = validate_dispatch_url(url)
+        if not ok:
+            results.append({"channel": "ntfy", "ok": False, "detail": why})
+        else:
+            try:
+                payload = build_ntfy_payload(alert, change_kind, place=place, now=now)
+                headers = {
+                    **headers_base,
+                    "Title": payload["title"],
+                    "Priority": str(payload["priority"]),
+                    "Tags": ",".join(payload["tags"]),
+                    "Content-Type": "text/plain; charset=utf-8",
+                }
+                if payload.get("click"):
+                    headers["Click"] = str(payload["click"])
+                data = payload["message"].encode("utf-8")
+                resp = sess.post(url, data=data, timeout=timeout, headers=headers)
+                code = int(getattr(resp, "status_code", 0))
+                results.append({"channel": "ntfy", "ok": 200 <= code < 300, "status": code})
+            except Exception as exc:  # noqa: BLE001
+                results.append({"channel": "ntfy", "ok": False, "detail": str(exc)})
+
+    hermes = str(getattr(config, "hermes_url", "") or "").strip()
+    if hermes:
+        ok, why = validate_dispatch_url(hermes)
+        if not ok:
+            results.append({"channel": "hermes", "ok": False, "detail": why})
+        else:
+            try:
+                payload = build_hermes_payload(alert, change_kind, place=place, now=now)
+                resp = sess.post(hermes, json=payload, timeout=timeout,
+                                 headers={**headers_base, "Content-Type": "application/json"})
+                code = int(getattr(resp, "status_code", 0))
+                results.append({"channel": "hermes", "ok": 200 <= code < 300, "status": code})
+            except Exception as exc:  # noqa: BLE001
+                results.append({"channel": "hermes", "ok": False, "detail": str(exc)})
+
+    if deduper is not None and any(r.get("ok") for r in results):
+        deduper.mark_sent(alert_change_key(alert, change_kind), now=now)
+    return results
+
+
+def dispatch_outbound_async(
+    alert: Any, change_kind: str, config: Any, deduper: DispatchDeduper | None = None,
+    *, place: Any = None, now: datetime | None = None, callback: Any = None,
+) -> threading.Thread | None:
+    """Run :func:`dispatch_outbound` on a daemon thread; returns the thread."""
+    if config is None or not bool(getattr(config, "enabled", False)):
+        return None
+    if not any(str(getattr(config, name, "") or "").strip()
+               for name in ("webhook_url", "ntfy_topic", "hermes_url")):
+        return None
+    if deduper is not None:
+        key = alert_change_key(alert, change_kind)
+        if not deduper.should_send(key, now=now):
+            return None
+
+    def work() -> None:
+        results = dispatch_outbound(alert, change_kind, config, deduper, place=place, now=now)
+        if callable(callback):
+            try:
+                callback(results)
+            except Exception:
+                pass
+
+    thread = threading.Thread(target=work, name="mist-alert-dispatch", daemon=True)
+    thread.start()
+    return thread
+
+
+__all__ = [
+    "DEFAULT_DISPATCH_COOLDOWN",
+    "DEFAULT_DISPATCH_TIMEOUT",
+    "DispatchDeduper",
+    "HISTORY_KEYS",
+    "alert_change_key",
+    "append_events",
+    "build_alert_event",
+    "build_hermes_payload",
+    "build_ntfy_payload",
+    "build_webhook_payload",
+    "dispatch_outbound",
+    "dispatch_outbound_async",
+    "events_from_changes",
+    "load_history",
+    "save_history",
+    "summarize_history",
+    "validate_dispatch_url",
+]

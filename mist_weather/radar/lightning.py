@@ -807,7 +807,203 @@ __all__ = [
     "LightningFeed",
     "StdlibWebSocket",
     "apply_replay_discharges",
+    "detect_lightning_jumps",
+    "poll_glm",
+    "strike_density_grid",
+    "strikes_within_radius",
     "haversine_nm",
     "parse_feed_payload",
     "replay_discharges",
 ]
+
+
+# ---------------------------------------------------------------------------
+# v0.3.0: GOES-19 GLM ingestion, strike density and lightning-jump detection
+# ---------------------------------------------------------------------------
+def _strike_time(strike: LightningStrike, now_f: float) -> float:
+    if strike.timestamp_utc is not None:
+        ts = strike.timestamp_utc
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        return ts.timestamp()
+    return now_f - float(getattr(strike, "age_seconds", 0.0) or 0.0)
+
+
+def strike_density_grid(
+    strikes: Iterable[LightningStrike],
+    *,
+    lat_min: float,
+    lat_max: float,
+    lon_min: float,
+    lon_max: float,
+    nx: int = 64,
+    ny: int = 64,
+) -> np.ndarray:
+    """Count strikes per grid cell for the given bounds (float32 [ny, nx]).
+
+    Strikes outside the bounds are ignored; no smoothing or interpolation is
+    performed so the density reflects measured strike locations only.
+    """
+    grid = np.zeros((max(1, int(ny)), max(1, int(nx))), dtype=np.float32)
+    if lat_max <= lat_min or lon_max <= lon_min:
+        return grid
+    for s in strikes:
+        lat, lon = float(s.lat), float(s.lon)
+        if not (np.isfinite(lat) and np.isfinite(lon)):
+            continue
+        if not (lat_min <= lat <= lat_max and lon_min <= lon <= lon_max):
+            continue
+        ix = min(nx - 1, max(0, int((lon - lon_min) / (lon_max - lon_min) * nx)))
+        iy = min(ny - 1, max(0, int((lat - lat_min) / (lat_max - lat_min) * ny)))
+        grid[iy, ix] += 1.0
+    return grid
+
+
+def strikes_within_radius(
+    strikes: Iterable[LightningStrike],
+    lat: float,
+    lon: float,
+    radius_nm: float,
+) -> list[LightningStrike]:
+    """Return strikes within ``radius_nm`` nautical miles of a point."""
+    r = max(0.0, float(radius_nm))
+    return [s for s in strikes if haversine_nm(lat, lon, s.lat, s.lon) <= r]
+
+
+class LightningJumpDetector:
+    """Rolling lightning-jump detector for one storm cell or watch radius.
+
+    A jump is flagged when the recent flash rate (strikes per minute over
+    ``window_minutes``) rises by at least ``ratio`` over the preceding
+    ``baseline_minutes`` baseline and exceeds ``min_rate`` flashes per minute.
+    Rates come only from real strike timestamps; missing data never flags.
+    """
+
+    def __init__(
+        self,
+        *,
+        window_minutes: float = 6.0,
+        baseline_minutes: float = 30.0,
+        ratio: float = 2.0,
+        min_rate: float = 5.0,
+    ):
+        self.window_seconds = max(1.0, float(window_minutes) * 60.0)
+        self.baseline_seconds = max(self.window_seconds, float(baseline_minutes) * 60.0)
+        self.ratio = max(1.0, float(ratio))
+        self.min_rate = max(0.0, float(min_rate))
+        self.history: list[tuple[float, float]] = []  # (time, rate_per_min)
+
+    def evaluate(self, strike_times: Iterable[float], now_f: float) -> dict[str, float | bool]:
+        """Compute current rate, baseline and jump flag from strike epochs."""
+        times = [float(t) for t in strike_times if np.isfinite(t) and t <= now_f + 1.0]
+        recent_start = now_f - self.window_seconds
+        baseline_start = now_f - self.baseline_seconds
+        recent = sum(1 for t in times if recent_start < t <= now_f + 1.0)
+        base = sum(1 for t in times if baseline_start < t <= recent_start)
+        rate = recent / (self.window_seconds / 60.0)
+        base_window = max(60.0, self.baseline_seconds - self.window_seconds)
+        baseline_rate = base / (base_window / 60.0)
+        ratio = rate / baseline_rate if baseline_rate > 0.05 else (rate / 0.05 if rate > 0 else 0.0)
+        spike = bool(rate >= self.min_rate and (baseline_rate <= 0.05 or ratio >= self.ratio) and recent > 0)
+        result: dict[str, float | bool] = {
+            "rate_per_min": round(rate, 3),
+            "baseline_per_min": round(baseline_rate, 3),
+            "ratio": round(ratio, 3),
+            "jump": spike,
+            "recent_count": float(recent),
+        }
+        self.history.append((now_f, float(rate)))
+        if len(self.history) > 240:
+            self.history = self.history[-240:]
+        return result
+
+
+def detect_lightning_jumps(
+    strikes: Iterable[LightningStrike],
+    cells: Iterable[Any],
+    *,
+    now: datetime | None = None,
+    window_minutes: float = 6.0,
+    baseline_minutes: float = 30.0,
+    ratio: float = 2.0,
+    min_rate: float = 5.0,
+    cell_radius_nm: float = 12.0,
+    watch_points: Iterable[Any] = (),
+    watch_radius_nm: float = 25.0,
+) -> dict[str, dict[str, Any]]:
+    """Evaluate lightning jumps for tracked cells and watch-list points.
+
+    ``cells`` provides ``cell_id``, ``centroid_lat``/``centroid_lon`` or
+    ``lat``/``lon``. ``watch_points`` provides ``id``/``latitude``/``longitude``
+    or ``lat``/``lon``. Returns ``{cell_id: {...}}`` with jump metrics and
+    watch-radius counts. Only strikes inside each radius are counted.
+    """
+    now_dt = now or datetime.now(timezone.utc)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=timezone.utc)
+    now_f = now_dt.timestamp()
+    all_strikes = list(strikes)
+    watches = []
+    for w in watch_points:
+        wlat = getattr(w, "latitude", getattr(w, "lat", None))
+        wlon = getattr(w, "longitude", getattr(w, "lon", None))
+        if wlat is None or wlon is None:
+            continue
+        watches.append((str(getattr(w, "id", "")), float(wlat), float(wlon)))
+    out: dict[str, dict[str, Any]] = {}
+    for cell in cells:
+        cid = str(getattr(cell, "cell_id", "") or "")
+        if not cid:
+            continue
+        clat = getattr(cell, "centroid_lat", getattr(cell, "lat", None))
+        clon = getattr(cell, "centroid_lon", getattr(cell, "lon", None))
+        if clat is None or clon is None:
+            continue
+        local = strikes_within_radius(all_strikes, float(clat), float(clon), cell_radius_nm)
+        times = [_strike_time(s, now_f) for s in local]
+        det = LightningJumpDetector(
+            window_minutes=window_minutes, baseline_minutes=baseline_minutes,
+            ratio=ratio, min_rate=min_rate,
+        )
+        metrics = det.evaluate(times, now_f)
+        watch_counts: dict[str, int] = {}
+        for wid, wlat, wlon in watches:
+            watch_counts[wid] = len(strikes_within_radius(all_strikes, wlat, wlon, watch_radius_nm))
+        metrics["watch_radius_counts"] = watch_counts
+        metrics["cell_strikes"] = int(len(local))
+        out[cid] = metrics
+    return out
+
+
+def poll_glm(
+    feed: LightningFeed,
+    *,
+    now: datetime | None = None,
+    session: Any = None,
+    timeout: float = 20.0,
+    decoder: Any = None,
+) -> int:
+    """Fetch one GOES-19 GLM granule and add its strikes to a live buffer.
+
+    Only runs in LIVE mode. Returns the number of strikes added. Exceptions
+    from the satellite module propagate as explicit unavailable errors; the
+    caller decides how to show them. No network on the UI thread.
+    """
+    if feed.is_replay():
+        return 0
+    from .satellite import fetch_glm_strikes
+
+    strikes = fetch_glm_strikes(now=now, session=session, timeout=timeout, decoder=decoder)
+    ref = now or datetime.now(timezone.utc)
+    if ref.tzinfo is None:
+        ref = ref.replace(tzinfo=timezone.utc)
+    now_f = ref.timestamp()
+    added = 0
+    for s in strikes:
+        when = _strike_time(s, now_f)
+        strike = feed.buffer.add_strike(
+            s.lat, s.lon, when, s.strike_id or "", is_replay=False, now=now_f,
+        )
+        if strike is not None:
+            added += 1
+    return added

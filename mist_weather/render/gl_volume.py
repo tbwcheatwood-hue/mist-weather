@@ -47,10 +47,12 @@ from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from ..contracts import DerivedVolume, LightningStrike, StormCellTrack
 from ..radar.colormap import (
     PRODUCT_VELOCITY,
+    dbz_to_rgb,
     dbz_to_rgba_volume,
     legend_entries_for_product,
     product_title_units,
     radar_product,
+    velocity_to_rgb,
     velocity_to_rgba_volume,
 )
 from ..radar.storm_cells import destination_point, format_cell_badge, haversine_nm
@@ -85,7 +87,18 @@ in vec2 vUv;
 out vec4 fragColor;
 
 uniform sampler3D uVolume;
+uniform sampler3D uTint;
 uniform sampler2D uSlice;
+uniform sampler2D uRhiSlice;
+uniform int uDualField;
+uniform float uDualMix;
+uniform vec3 uClipMin;
+uniform vec3 uClipMax;
+uniform int uRhiEnabled;
+uniform vec3 uRhiOrigin;
+uniform vec3 uRhiNormal;
+uniform vec3 uRhiAlong;
+uniform float uRhiLength;
 uniform vec3 uCamPos;
 uniform vec3 uCamRight;
 uniform vec3 uCamUp;
@@ -226,9 +239,11 @@ void main() {
     vec3 lightDir = normalize(vec3(-0.42, 0.84, 0.34));
 
     if (uHasVolume == 1) {
+        vec3 cmin = mix(uBoxMin, uBoxMax, clamp(uClipMin, 0.0, 1.0));
+        vec3 cmax = mix(uBoxMin, uBoxMax, clamp(uClipMax, 0.0, 1.0));
         vec3 inv = 1.0 / rd;
-        vec3 ta = (uBoxMin - ro) * inv;
-        vec3 tb = (uBoxMax - ro) * inv;
+        vec3 ta = (cmin - ro) * inv;
+        vec3 tb = (cmax - ro) * inv;
         vec3 tminv = min(ta, tb);
         vec3 tmaxv = max(ta, tb);
         float tn = max(max(tminv.x, tminv.y), tminv.z);
@@ -312,6 +327,14 @@ void main() {
                         float alpha = 1.0 - exp(-sigma * 26.0 * dt);
                         alpha = clamp(alpha, 0.0, 0.94);
                         vec3 src = s.rgb * lightAcc + emission;
+                        if (uDualField == 1) {
+                            vec4 tv = texture(uTint, uvw);
+                            if (tv.a > 0.01) {
+                                float lumS = dot(s.rgb, vec3(0.2126, 0.7152, 0.0722));
+                                vec3 tinted = tv.rgb * (0.55 + 0.85 * smoothstep(0.05, 0.75, lumS));
+                                src = mix(src, tinted, clamp(uDualMix, 0.0, 1.0));
+                            }
+                        }
                         // Mild saturation lift so severe cores stay rich.
                         float lum = dot(src, vec3(0.2126, 0.7152, 0.0722));
                         src = max(mix(vec3(lum), src, 1.28), vec3(0.0));
@@ -335,7 +358,8 @@ void main() {
             vec3 uvw = (p - uBoxMin) / (uBoxMax - uBoxMin);
             float hcoord = mix(uvw.x, uvw.z, uSliceAxis);
             bool clipped = (uClipEnabled > 0.5) && (dot(p, uClipPlane.xyz) + uClipPlane.w > 0.035);
-            if (!clipped && hcoord >= 0.0 && hcoord <= 1.0 && uvw.y >= 0.0 && uvw.y <= 1.0) {
+            bool inClip = uvw.x >= uClipMin.x && uvw.x <= uClipMax.x && uvw.y >= uClipMin.y && uvw.y <= uClipMax.y && uvw.z >= uClipMin.z && uvw.z <= uClipMax.z;
+            if (!clipped && inClip && hcoord >= 0.0 && hcoord <= 1.0 && uvw.y >= 0.0 && uvw.y <= 1.0) {
                 vec4 sc = texture(uSlice, mix(vec2(uvw.x, uvw.y), vec2(uvw.z, uvw.y), uSliceAxis));
                 float sa = sc.a * uSliceAlpha;
                 if (sa > 0.004) {
@@ -355,6 +379,24 @@ void main() {
                         }
                     }
                     col = mix(col, scz, sa);
+                }
+            }
+        }
+    }
+
+    // Arbitrary vertical slice synced to the 2D Radar Room RHI transect.
+    if (uRhiEnabled == 1 && abs(dot(rd, uRhiNormal)) > 1e-6) {
+        float tr = dot(uRhiOrigin - ro, uRhiNormal) / dot(rd, uRhiNormal);
+        if (tr > 0.0) {
+            vec3 rp = ro + rd * tr;
+            vec3 ruvw = (rp - uBoxMin) / max(uBoxMax - uBoxMin, vec3(1e-4));
+            float sCoord = dot(rp - uRhiOrigin, uRhiAlong) / max(uRhiLength, 1e-4);
+            bool rInClip = ruvw.x >= uClipMin.x && ruvw.x <= uClipMax.x && ruvw.y >= uClipMin.y && ruvw.y <= uClipMax.y && ruvw.z >= uClipMin.z && ruvw.z <= uClipMax.z;
+            if (rInClip && sCoord >= 0.0 && sCoord <= 1.0 && ruvw.y >= 0.0 && ruvw.y <= 1.0) {
+                vec4 rc = texture(uRhiSlice, vec2(sCoord, ruvw.y));
+                float ra = rc.a * uSliceAlpha;
+                if (ra > 0.004) {
+                    col = mix(col, rc.rgb, ra);
                 }
             }
         }
@@ -489,6 +531,28 @@ class VolumeRenderWidget(QOpenGLWidget):
         self._show_cells = True
         self._show_lightning = True
         self._rhi_clip = False
+        # Clipping box, dual-field tint and RHI transect sync (v0.3 upgrade).
+        self._clip_min = np.array([0.0, 0.0, 0.0], dtype=np.float32)
+        self._clip_max = np.array([1.0, 1.0, 1.0], dtype=np.float32)
+        self._dual_field = "off"
+        self._dual_volume: DerivedVolume | None = None
+        self._dual_mix = 0.65
+        self._tint_tex: QOpenGLTexture | None = None
+        self._tex_tint_dims: tuple | None = None
+        self._tex_tint_key: tuple | None = None
+        self._rgba_tint: np.ndarray | None = None
+        self._rhi_transect = None
+        self._rhi_slice = None
+        self._rhi_slice_tex: QOpenGLTexture | None = None
+        self._tex_rhi_key: tuple | None = None
+        self._interactive = False
+        self._interactive_timer = QTimer(self)
+        self._interactive_timer.setSingleShot(True)
+        self._interactive_timer.setInterval(160)
+        self._interactive_timer.timeout.connect(self._end_interaction)
+        self._raymarch_steps = 128
+        self._render_scale = 1.0
+        self._adaptive_enabled = True
         self._active_preset = "perspective"
         self._anim_timer = QTimer(self)
         self._anim_timer.setInterval(16)
@@ -651,6 +715,139 @@ class VolumeRenderWidget(QOpenGLWidget):
 
     def rhi_clip(self) -> bool:
         return self._rhi_clip
+
+    # ---- clipping planes, dual field, RHI sync -----------------------
+    def _normalize_clip(self, value, current: np.ndarray) -> np.ndarray:
+        if value is None:
+            return current
+        try:
+            if isinstance(value, (tuple, list)) and len(value) == 2:
+                lo, hi = float(value[0]), float(value[1])
+            else:
+                lo, hi = 0.0, float(value)
+        except (TypeError, ValueError):
+            return current
+        if lo > hi:
+            lo, hi = hi, lo
+        lo = max(0.0, min(1.0, lo))
+        hi = max(0.0, min(1.0, hi))
+        if hi - lo < 0.01:
+            hi = min(1.0, lo + 0.01)
+        return np.array([lo, hi], dtype=np.float32)
+
+    def set_clip_planes(self, x=None, y=None, z=None, *, reset: bool = False) -> None:
+        """Set axis-aligned clip box fractions (0..1) in box coordinates.
+
+        ``x`` is east, ``y`` is vertical height, ``z`` is north. Each value is
+        either ``(low, high)`` or a single upper fraction (keep 0..value).
+        """
+        if reset:
+            self._clip_min = np.array([0.0, 0.0, 0.0], dtype=np.float32)
+            self._clip_max = np.array([1.0, 1.0, 1.0], dtype=np.float32)
+        else:
+            for axis, val in ((0, x), (1, y), (2, z)):
+                cur = np.array([self._clip_min[axis], self._clip_max[axis]], dtype=np.float32)
+                if val is not None:
+                    new = self._normalize_clip(val, cur)
+                    self._clip_min[axis], self._clip_max[axis] = float(new[0]), float(new[1])
+        self.update()
+
+    def clip_planes(self) -> dict[str, tuple[float, float]]:
+        return {
+            "x": (float(self._clip_min[0]), float(self._clip_max[0])),
+            "y": (float(self._clip_min[1]), float(self._clip_max[1])),
+            "z": (float(self._clip_min[2]), float(self._clip_max[2])),
+        }
+
+    def set_dual_field(self, field: str = "off", volume: DerivedVolume | None = None, *,
+                       mix: float | None = None) -> None:
+        """Tint the reflectivity volume with velocity, shear or CC.
+
+        ``field`` is ``off``, ``velocity``, ``shear`` or ``cc``. ``volume`` is
+        an optional secondary volume; when omitted the attribute arrays on the
+        reflectivity volume (``velocity``, ``cc``) are used.
+        """
+        key = str(field or "off").strip().lower()
+        if key in {"srv", "vel", "velocity"}:
+            key = "velocity"
+        elif key in {"correlation", "correlation_coefficient"}:
+            key = "cc"
+        elif key not in {"off", "shear", "cc"}:
+            key = "off"
+        self._dual_field = key
+        self._dual_volume = volume
+        if mix is not None:
+            try:
+                self._dual_mix = max(0.0, min(1.0, float(mix)))
+            except (TypeError, ValueError):
+                pass
+        self._tex_tint_key = None
+        self.update()
+
+    def dual_field(self) -> str:
+        return self._dual_field
+
+    def dual_volume(self) -> DerivedVolume | None:
+        return self._dual_volume
+
+    def set_rhi_transect(self, transect, slice_data=None) -> None:
+        """Sync an RHI A→B transect and its computed slice (RhiSlice) into 3D."""
+        self._rhi_transect = transect
+        self._rhi_slice = slice_data
+        self._tex_rhi_key = None
+        if transect is not None and bool(getattr(transect, "active", True)):
+            self._rhi_clip = True
+        self.update()
+
+    def rhi_transect(self):
+        return self._rhi_transect
+
+    def rhi_slice(self):
+        return self._rhi_slice
+
+    # ---- adaptive raymarching ----------------------------------------
+    def _begin_interaction(self) -> None:
+        if not self._adaptive_enabled:
+            return
+        was = self._interactive
+        self._interactive = True
+        try:
+            self._interactive_timer.start()
+        except Exception:
+            pass
+        if not was:
+            self.update()
+
+    def _end_interaction(self) -> None:
+        if self._interactive:
+            self._interactive = False
+            self.update()
+
+    def set_interactive(self, active: bool) -> None:
+        """Test/UI hook: force interactive budget (half-res + fewer steps)."""
+        self._interactive = bool(active)
+        self.update()
+
+    def adaptive_step_budget(self, *, interactive: bool | None = None) -> float:
+        """Dynamic raymarch budget derived from paint time and interaction state."""
+        inter = self._interactive if interactive is None else bool(interactive)
+        base = 128.0
+        if not self._adaptive_enabled:
+            return base
+        if inter:
+            return 64.0
+        if self._paint_samples:
+            med = float(statistics.median(self._paint_samples))
+            if med > 12.0:
+                return 80.0
+            if med > 7.0:
+                return 96.0
+            if med < 2.0:
+                return 144.0
+        return base
+
+    def render_scale(self) -> float:
+        return 0.5 if (self._interactive and self._adaptive_enabled) else 1.0
 
     # ---- camera -------------------------------------------------------
     def preset_target(self, name: str) -> CameraState:
@@ -990,10 +1187,15 @@ class VolumeRenderWidget(QOpenGLWidget):
             self._uniform_locs = {}
             self._vol_tex = None
             self._slice_tex = None
+            self._tint_tex = None
+            self._rhi_slice_tex = None
             self._tex_volume_dims = None
             self._tex_slice_dims = None
             self._tex_volume_key = None
             self._tex_slice_key = None
+            self._tex_tint_key = None
+            self._tex_tint_dims = None
+            self._tex_rhi_key = None
             ctx = self.context()
             fmt = ctx.format() if ctx is not None else None
             if ctx is None or not ctx.isValid() or fmt is None or fmt.majorVersion() < 3 or (
@@ -1048,6 +1250,8 @@ class VolumeRenderWidget(QOpenGLWidget):
                     "uSliceAlpha", "uSteps", "uExposure", "uClipEnabled", "uClipPlane",
                     "uHasVolume", "uHasSlice", "uLightningCount", "uLightningPos", "uLightningIntensity",
                     "uShowLightning", "uShowBaseplate",
+                    "uTint", "uRhiSlice", "uDualField", "uDualMix", "uClipMin", "uClipMax",
+                    "uRhiEnabled", "uRhiOrigin", "uRhiNormal", "uRhiAlong", "uRhiLength",
                     "u_lightning_pos", "u_lightning_intensity", "uLightningPos[0]", "uLightningIntensity[0]",
                     "u_lightning_pos[0]", "u_lightning_intensity[0]",
                 )
@@ -1079,7 +1283,7 @@ class VolumeRenderWidget(QOpenGLWidget):
             self.rendererFailed.emit(message)
 
     def _destroy_textures(self) -> None:
-        for attr in ("_vol_tex", "_slice_tex"):
+        for attr in ("_vol_tex", "_slice_tex", "_tint_tex", "_rhi_slice_tex"):
             tex = getattr(self, attr, None)
             if tex is not None:
                 try:
@@ -1095,8 +1299,12 @@ class VolumeRenderWidget(QOpenGLWidget):
         self._tex_slice_dims = None
         self._tex_volume_key = None
         self._tex_slice_key = None
+        self._tex_tint_key = None
+        self._tex_tint_dims = None
+        self._tex_rhi_key = None
         self._rgba_volume = None
         self._rgba_slice = None
+        self._rgba_tint = None
 
     def _release_gl_objects(self) -> None:
         """Destroy textures/VAO/program. The caller must make the context current."""
@@ -1151,12 +1359,18 @@ class VolumeRenderWidget(QOpenGLWidget):
             # warning. Drop references; the native context already freed them.
             self._vol_tex = None
             self._slice_tex = None
+            self._tint_tex = None
+            self._rhi_slice_tex = None
             self._tex_volume_dims = None
             self._tex_slice_dims = None
             self._tex_volume_key = None
             self._tex_slice_key = None
+            self._tex_tint_key = None
+            self._tex_tint_dims = None
+            self._tex_rhi_key = None
             self._rgba_volume = None
             self._rgba_slice = None
+            self._rgba_tint = None
             self._funcs = None
             for attr in ("_vao", "_program"):
                 setattr(self, attr, None)
@@ -1199,6 +1413,109 @@ class VolumeRenderWidget(QOpenGLWidget):
         self._slice_tex.setData(QOpenGLTexture.PixelFormat.RGBA, QOpenGLTexture.PixelType.UInt8,
                                 np.ascontiguousarray(rgba).tobytes())
 
+    def _ensure_tint_texture(self, rgba: np.ndarray) -> None:
+        ny, nz, nx = rgba.shape[:3]
+        if self._tint_tex is None or self._tex_tint_dims != (nx, nz, ny):
+            if self._tint_tex is not None:
+                self._tint_tex.destroy()
+            tex = QOpenGLTexture(QOpenGLTexture.Target.Target3D)
+            tex.setFormat(QOpenGLTexture.TextureFormat.RGBA8_UNorm)
+            tex.setSize(nx, nz, ny)
+            tex.setMipLevels(1)
+            tex.setMinMagFilters(QOpenGLTexture.Filter.Linear, QOpenGLTexture.Filter.Linear)
+            tex.setWrapMode(QOpenGLTexture.WrapMode.ClampToEdge)
+            tex.allocateStorage()
+            self._tint_tex = tex
+            self._tex_tint_dims = (nx, nz, ny)
+        self._tint_tex.bind(2)
+        self._tint_tex.setData(QOpenGLTexture.PixelFormat.RGBA, QOpenGLTexture.PixelType.UInt8,
+                               np.ascontiguousarray(rgba).tobytes())
+
+    def _ensure_rhi_texture(self, rgba: np.ndarray) -> None:
+        nz, nx = rgba.shape[:2]
+        if self._rhi_slice_tex is None or getattr(self, "_tex_rhi_dims", None) != (nx, nz):
+            if self._rhi_slice_tex is not None:
+                self._rhi_slice_tex.destroy()
+            tex = QOpenGLTexture(QOpenGLTexture.Target.Target2D)
+            tex.setFormat(QOpenGLTexture.TextureFormat.RGBA8_UNorm)
+            tex.setSize(nx, nz)
+            tex.setMipLevels(1)
+            tex.setMinMagFilters(QOpenGLTexture.Filter.Linear, QOpenGLTexture.Filter.Linear)
+            tex.setWrapMode(QOpenGLTexture.WrapMode.ClampToEdge)
+            tex.allocateStorage()
+            self._rhi_slice_tex = tex
+            self._tex_rhi_dims = (nx, nz)
+        self._rhi_slice_tex.bind(3)
+        self._rhi_slice_tex.setData(QOpenGLTexture.PixelFormat.RGBA, QOpenGLTexture.PixelType.UInt8,
+                                    np.ascontiguousarray(rgba).tobytes())
+
+    def _build_tint_rgba(self, vol: DerivedVolume) -> np.ndarray | None:
+        field = self._dual_field
+        if field == "off":
+            return None
+        src = None
+        if self._dual_volume is not None:
+            src = np.asarray(self._dual_volume.dbz, dtype=np.float32)
+        elif field == "velocity":
+            raw = getattr(vol, "velocity", None)
+            if raw is None and radar_product(vol) == PRODUCT_VELOCITY:
+                raw = vol.dbz
+            if raw is not None:
+                src = np.asarray(raw, dtype=np.float32)
+        elif field == "cc":
+            raw = getattr(vol, "cc", None)
+            if raw is not None:
+                src = np.asarray(raw, dtype=np.float32)
+        elif field == "shear":
+            raw = getattr(vol, "velocity", None)
+            if raw is None and radar_product(vol) == PRODUCT_VELOCITY:
+                raw = vol.dbz
+            if raw is not None:
+                arr = np.asarray(raw, dtype=np.float32)
+                clean = np.nan_to_num(arr, nan=0.0)
+                gx = np.gradient(clean, axis=2)
+                gz = np.gradient(clean, axis=1)
+                src = np.hypot(gx, gz).astype(np.float32) * 6.0
+        if src is None or src.shape != (vol.nz, vol.ny, vol.nx):
+            return None
+        mask = np.isfinite(src)
+        rgba = np.zeros((vol.nz, vol.ny, vol.nx, 4), dtype=np.uint8)
+        if field == "cc":
+            cc = np.clip(src, 0.4, 1.05)
+            t = (cc - 0.4) / 0.65
+            r = np.clip(1.6 - 1.6 * t, 0.0, 1.0)
+            g = np.clip(0.35 + 1.3 * t, 0.0, 1.0)
+            b = np.clip(1.6 * t - 0.2, 0.0, 1.0)
+            rgb = np.stack([r, g, b], axis=-1) * 255.0
+        elif field == "velocity":
+            rgb = velocity_to_rgb(np.nan_to_num(src, nan=0.0)).astype(np.float32)
+        else:
+            rgb = dbz_to_rgb(np.nan_to_num(src, nan=0.0), accessible=False).astype(np.float32)
+        rgba[..., :3] = np.clip(np.nan_to_num(rgb, nan=0.0, posinf=255.0, neginf=0.0), 0, 255).astype(np.uint8)
+        rgba[..., 3] = np.where(mask, 255, 0).astype(np.uint8)
+        return np.ascontiguousarray(np.transpose(rgba, (1, 0, 2, 3)))
+
+    def _build_rhi_rgba(self) -> np.ndarray | None:
+        sl = self._rhi_slice
+        if sl is None:
+            return None
+        vals = getattr(sl, "values", None)
+        if not vals:
+            return None
+        try:
+            arr = np.array([[np.nan if v is None else float(v) for v in row] for row in vals], dtype=np.float32)
+        except (TypeError, ValueError):
+            return None
+        if arr.ndim != 2 or arr.size == 0:
+            return None
+        product = str(getattr(sl, "product", "REF") or "REF").upper()
+        mask = np.isfinite(arr)
+        rgb = velocity_to_rgb(np.nan_to_num(arr, nan=0.0)) if product in {"VEL", "SRV"} else dbz_to_rgb(np.nan_to_num(arr, nan=-30.0), accessible=False)
+        rgba = np.zeros(arr.shape + (4,), dtype=np.uint8)
+        rgba[..., :3] = np.clip(rgb, 0, 255).astype(np.uint8)
+        rgba[..., 3] = np.where(mask, 235, 0).astype(np.uint8)
+        return np.ascontiguousarray(rgba)
+
     def _upload_pending(self) -> None:
         vol = self._volume
         if vol is None:
@@ -1233,6 +1550,32 @@ class VolumeRenderWidget(QOpenGLWidget):
             self._tex_slice_key = skey
         self._ensure_slice_texture(self._rgba_slice)
 
+        # Dual-field tint volume texture (optional).
+        if self._dual_field != "off":
+            tkey = (vol.frame_id, self._dual_field, id(self._dual_volume), getattr(self._dual_volume, "frame_id", ""),
+                    round(self._dual_mix, 3))
+            if tkey != self._tex_tint_key or self._rgba_tint is None:
+                self._rgba_tint = self._build_tint_rgba(vol)
+                self._tex_tint_key = tkey
+            if self._rgba_tint is not None:
+                self._ensure_tint_texture(self._rgba_tint)
+        else:
+            self._rgba_tint = None
+            self._tex_tint_key = None
+
+        # RHI transect slice texture (optional).
+        transect = self._rhi_transect
+        if transect is not None and bool(getattr(transect, "active", True)) and self._rhi_slice is not None:
+            rkey = (id(self._rhi_slice), str(getattr(self._rhi_slice, "product", "")))
+            if rkey != self._tex_rhi_key or getattr(self, "_rgba_rhi", None) is None:
+                self._rgba_rhi = self._build_rhi_rgba()
+                self._tex_rhi_key = rkey
+            if getattr(self, "_rgba_rhi", None) is not None:
+                self._ensure_rhi_texture(self._rgba_rhi)
+        else:
+            self._rgba_rhi = None
+            self._tex_rhi_key = None
+
     def paintGL(self) -> None:
         if (
             not self._gl_ready
@@ -1262,7 +1605,21 @@ class VolumeRenderWidget(QOpenGLWidget):
         dpr = max(1.0, float(self.devicePixelRatioF()))
         fw = max(1, int(round(self.width() * dpr)))
         fh = max(1, int(round(self.height() * dpr)))
-        funcs.glViewport(0, 0, fw, fh)
+        # Half-resolution interactive orbit / scrub with full-resolution settle.
+        fbo = None
+        render_w, render_h = fw, fh
+        use_half = self._interactive and self._adaptive_enabled and fw > 8 and fh > 8
+        if use_half:
+            try:
+                from PySide6.QtOpenGL import QOpenGLFramebufferObject
+                cand = QOpenGLFramebufferObject(max(1, fw // 2), max(1, fh // 2))
+                if cand.isValid():
+                    cand.bind()
+                    fbo = cand
+                    render_w, render_h = cand.width(), cand.height()
+            except Exception:
+                fbo = None
+        funcs.glViewport(0, 0, render_w, render_h)
         funcs.glDisable(0x0B71)   # GL_DEPTH_TEST
         funcs.glDisable(0x0B44)   # GL_CULL_FACE
         funcs.glDisable(0x0BE2)   # GL_BLEND
@@ -1323,8 +1680,32 @@ class VolumeRenderWidget(QOpenGLWidget):
             setu("uVolumeGain", 0.031 if self._cinematic else 0.024)
             setu("uDensity", 1.35)
             setu("uSliceAlpha", 0.985)
-            setu("uSteps", 128.0)
+            setu("uSteps", float(self.adaptive_step_budget()))
             setu("uExposure", 1.7)
+            setu("uTint", 2)
+            setu("uRhiSlice", 3)
+            setu("uDualField", 1 if (self._dual_field != "off" and self._rgba_tint is not None) else 0)
+            setu("uDualMix", float(self._dual_mix))
+            setu("uClipMin", _qvec(self._clip_min))
+            setu("uClipMax", _qvec(self._clip_max))
+            rhi_on = self._rhi_transect is not None and bool(getattr(self._rhi_transect, "active", True)) and getattr(self, "_rgba_rhi", None) is not None
+            setu("uRhiEnabled", 1 if rhi_on else 0)
+            if rhi_on:
+                tr = self._rhi_transect
+                origin = self._latlon_to_world(tr.start_lat, tr.start_lon, vol.z_min_km) or (0.0, 0.0, 0.0)
+                endp = self._latlon_to_world(tr.end_lat, tr.end_lon, vol.z_min_km) or (0.0, 0.0, 1.0)
+                dx, dy, dz = endp[0] - origin[0], endp[1] - origin[1], endp[2] - origin[2]
+                alen = math.sqrt(dx * dx + dy * dy + dz * dz)
+                if alen < 1e-6:
+                    along = (0.0, 0.0, 1.0)
+                    alen = 1.0
+                else:
+                    along = (dx / alen, dy / alen, dz / alen)
+                normal = _norm((-along[2], 0.0, along[0]))
+                setu("uRhiOrigin", _qvec(origin))
+                setu("uRhiNormal", _qvec(normal))
+                setu("uRhiAlong", _qvec(along))
+                setu("uRhiLength", float(alen))
             setu("uHasVolume", 1)
             setu("uHasSlice", 1 if self._rgba_slice is not None else 0)
             setu("uShowLightning", 1 if self._show_lightning else 0)
@@ -1366,16 +1747,31 @@ class VolumeRenderWidget(QOpenGLWidget):
                 self._vol_tex.bind(0)
             if self._slice_tex is not None:
                 self._slice_tex.bind(1)
+            if self._tint_tex is not None and self._dual_field != "off":
+                self._tint_tex.bind(2)
+            if self._rhi_slice_tex is not None and rhi_on:
+                self._rhi_slice_tex.bind(3)
             self._vao.bind()
             funcs.glDrawArrays(0x0004, 0, 3)  # GL_TRIANGLES
             self._vao.release()
             program.release()
+
+        fbo_image = None
+        if fbo is not None:
+            try:
+                fbo.release()
+                fbo_image = fbo.toImage()
+            except Exception:
+                fbo_image = None
+            fbo = None
 
         # ---- QPainter overlay: frame, slice edge, markers, labels ---------
         p = QPainter(self)
         try:
             p.setRenderHint(QPainter.Antialiasing, True)
             p.setRenderHint(QPainter.TextAntialiasing, True)
+            if fbo_image is not None:
+                p.drawImage(self.rect(), fbo_image)
             if vol is not None and upload_ok:
                 self._paint_overlay_depth(p, bmin, bmax, slice_z)
             else:
@@ -1739,6 +2135,7 @@ class VolumeRenderWidget(QOpenGLWidget):
         if abs(dx) + abs(dy) > 3.0:
             self._moved = True
         if self._drag_mode == "orbit" and (event.buttons() & Qt.LeftButton):
+            self._begin_interaction()
             cam = self._press_camera.copy()
             cam.azimuth_deg = cam.azimuth_deg - dx * 0.32
             cam.pitch_deg = max(2.0, min(86.0, cam.pitch_deg + dy * 0.26))
@@ -1791,6 +2188,7 @@ class VolumeRenderWidget(QOpenGLWidget):
     def wheelEvent(self, event) -> None:
         delta = event.angleDelta().y()
         if delta:
+            self._begin_interaction()
             factor = math.exp(-delta / 720.0)
             target = max(0.42, min(2.8, self._camera.zoom * factor))
             if self.isVisible():

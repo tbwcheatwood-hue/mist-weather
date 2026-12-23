@@ -159,6 +159,14 @@ class DeskRequest:
     lightning_count: int = 0
     app_mode: str = AppMode.LIVE.value
     preset: DryWindowPreset | None = None
+    watch_impacts: list[Any] = field(default_factory=list)
+    spc_outlooks: list[Any] = field(default_factory=list)
+    spc_mds: list[Any] = field(default_factory=list)
+    spc_watches: list[Any] = field(default_factory=list)
+    spc_lsrs: list[Any] = field(default_factory=list)
+    afd: Any = None
+    radar_status: dict | None = None
+    feed_status: dict | None = None
     ai_base_url: str = ""
     ai_endpoint: AIEndpointConfig | None = None
     stream_callback: Callable[[AIStreamChunk], None] | None = None

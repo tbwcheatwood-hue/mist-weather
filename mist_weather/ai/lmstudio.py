@@ -319,6 +319,88 @@ class LMStudioAdapter(AIAdapter):
             _close(resp)
 
 
+    def run_tool_loop(
+        self,
+        messages: list[dict],
+        tools: list[dict],
+        execute_tool: Callable[[str, dict], dict],
+        *,
+        max_rounds: int = 4,
+        timeout: float | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> str:
+        """Bounded, cancellable tool-call loop.
+
+        Every round obeys one overall deadline and checks cancellation. Tool
+        execution is limited to ``max_rounds`` (capped at 8) and never happens
+        if the deadline has passed. Read-only tools are expected; the loop has
+        no write capability of its own.
+        """
+        if not self.model:
+            raise AdapterError(f"No {self.display_name} model selected.")
+        event = self._begin(cancel_event)
+        read_timeout = float(timeout if timeout is not None else self.timeout)
+        deadline = time.monotonic() + read_timeout
+        convo = [dict(m) for m in messages]
+        rounds = max(1, min(8, int(max_rounds)))
+        for _round in range(rounds):
+            if event.is_set():
+                raise AdapterCancelled("Model request cancelled.")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AdapterError(f"{self.display_name} tool loop timed out after {read_timeout:g} s.")
+            payload = {
+                "model": self.model, "messages": convo, "temperature": 0.1, "stream": False,
+            }
+            if tools:
+                payload["tools"] = tools
+            try:
+                resp = self.session.post(
+                    f"{self.base_url}/chat/completions", json=payload,
+                    timeout=(min(3.0, remaining), remaining), headers=self._headers() or None,
+                )
+            except Exception as exc:  # noqa: BLE001
+                if event.is_set():
+                    raise AdapterCancelled("Model request cancelled.") from exc
+                raise AdapterError(f"{self.display_name} request failed: {exc}") from exc
+            self._set_active_response(resp)
+            try:
+                if getattr(resp, "status_code", 200) >= 400:
+                    raise AdapterError(f"{self.display_name} returned HTTP {resp.status_code}")
+                data = resp.json()
+                choices = data.get("choices") if isinstance(data, dict) else None
+                if not isinstance(choices, list) or not choices:
+                    raise AdapterError(f"{self.display_name} returned no choices.")
+                message = choices[0].get("message") if isinstance(choices[0], dict) else {}
+                tool_calls = message.get("tool_calls") if isinstance(message, dict) else None
+                if not tool_calls:
+                    return str((message or {}).get("content") or "").strip()
+                convo.append({"role": "assistant", "content": message.get("content") or "",
+                              "tool_calls": tool_calls})
+                for call in tool_calls:
+                    if event.is_set():
+                        raise AdapterCancelled("Model request cancelled.")
+                    if time.monotonic() > deadline:
+                        raise AdapterError(f"{self.display_name} tool loop timed out after {read_timeout:g} s.")
+                    fn = call.get("function") if isinstance(call, dict) else {}
+                    name = str((fn or {}).get("name") or "")
+                    raw_args = (fn or {}).get("arguments") or "{}"
+                    try:
+                        args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                    except (TypeError, ValueError):
+                        args = {}
+                    try:
+                        result = execute_tool(name, args if isinstance(args, dict) else {})
+                        content = json.dumps(result, ensure_ascii=False, default=str)
+                    except Exception as exc:  # noqa: BLE001 - report the tool error to the model
+                        content = json.dumps({"error": str(exc)}, ensure_ascii=False)
+                    convo.append({"role": "tool", "tool_call_id": call.get("id") or name, "content": content})
+            finally:
+                self._clear_active_response(resp)
+                _close(resp)
+        raise AdapterError(f"{self.display_name} exceeded the {rounds}-round tool limit.")
+
+
 def _close(resp) -> None:
     close = getattr(resp, "close", None)
     if callable(close):

@@ -16,7 +16,7 @@ from typing import Any, Iterable, Sequence
 
 import numpy as np
 
-from ..contracts import DerivedVolume, QUALITY_NONE, StormCellTrack
+from ..contracts import CellImpactCone, DerivedVolume, QUALITY_NONE, StormCellTrack, WatchImpact
 
 CORE_DBZ = 45.0
 ECHO_TOP_DBZ = 18.0
@@ -106,6 +106,48 @@ def _composite_grid(volume: DerivedVolume) -> np.ndarray | None:
     return np.nanmax(arr, axis=0)
 
 
+def _product_grid_2d(volume: DerivedVolume, *names: str) -> np.ndarray | None:
+    """Locate a 2D product grid stored on a volume under common attribute names."""
+    for name in names:
+        for attr in (name, f"product_{name}", f"{name}_grid", f"composite_{name}"):
+            grid = getattr(volume, attr, None)
+            if grid is not None:
+                arr = np.asarray(grid, dtype=np.float32)
+                if arr.ndim == 2 and arr.size:
+                    return arr
+    return None
+
+
+def _vil_proxy(peak_dbz: float, echo_top_km: float, z_min_km: float) -> float:
+    """Coarse VIL estimate (kg/m^2) from peak dBZ and echo depth; 0 below 30 dBZ."""
+    if peak_dbz < 30.0:
+        return 0.0
+    depth_m = max(0.0, (float(echo_top_km) - float(z_min_km))) * 1000.0
+    z = 10.0 ** (float(peak_dbz) / 10.0)
+    return float(min(90.0, 3.44e-6 * (z ** 1.24) * depth_m))
+
+
+def _gate_to_gate_shear(vel_grid: np.ndarray, ys: np.ndarray, xs: np.ndarray, gate_km: float) -> float | None:
+    """Peak adjacent-gate velocity difference (kt) over the cell footprint."""
+    ny, nx = vel_grid.shape
+    best = 0.0
+    found = False
+    for y, x in zip(ys.tolist(), xs.tolist()):
+        if not (0 <= y < ny and 0 <= x < nx):
+            continue
+        v = vel_grid[y, x]
+        if not math.isfinite(float(v)):
+            continue
+        for dy, dx in ((0, 1), (1, 0)):
+            yy, xx = y + dy, x + dx
+            if 0 <= yy < ny and 0 <= xx < nx:
+                w = vel_grid[yy, xx]
+                if math.isfinite(float(w)):
+                    best = max(best, abs(float(v) - float(w)))
+                    found = True
+    return float(best) if found else None
+
+
 def detect_cores(
     volume: DerivedVolume | None,
     *,
@@ -140,6 +182,15 @@ def detect_cores(
     dbz_vol = np.asarray(volume.dbz, dtype=np.float32) if getattr(volume, "dbz", None) is not None else None
     z_min, z_max = float(volume.z_min_km), float(volume.z_max_km)
     nz = int(getattr(volume, "nz", 0) or 0)
+    dz_km = float(getattr(volume, "dz_km", 1.0) or 1.0)
+    vil_grid = None
+    if dbz_vol is not None and dbz_vol.ndim == 3 and nz > 0:
+        z_lin = np.power(10.0, np.clip(np.nan_to_num(dbz_vol, nan=-30.0), 0.0, 75.0) / 10.0)
+        vil_grid = np.nansum(3.44e-6 * np.power(np.clip(z_lin, 0.0, 1e12), 1.24) * (dz_km * 1000.0), axis=0)
+        vil_grid = np.where(np.any(np.isfinite(dbz_vol) & (dbz_vol >= 18.0), axis=0), vil_grid, np.nan)
+    cc_grid = _product_grid_2d(volume, "cc")
+    vel_grid = _product_grid_2d(volume, "velocity")
+    mesh_grid = _product_grid_2d(volume, "mesh")
 
     for sy in range(ny):
         for sx in range(nx):
@@ -187,6 +238,24 @@ def detect_cores(
                 if hits.size:
                     iz = int(hits[-1])
                     echo_top = z_min + (iz / max(1, nz - 1)) * (z_max - z_min)
+            vil = float(np.nanmax(vil_grid[ys, xs])) if vil_grid is not None else _vil_proxy(peak, echo_top, z_min)
+            mesh = None
+            if mesh_grid is not None:
+                try:
+                    mv = float(np.nanmax(mesh_grid[ys, xs]))
+                    mesh = mv if np.isfinite(mv) else None
+                except (ValueError, TypeError):
+                    mesh = None
+            min_cc = None
+            if cc_grid is not None:
+                try:
+                    cv = np.nanmin(cc_grid[ys, xs])
+                    min_cc = float(cv) if np.isfinite(cv) else None
+                except (ValueError, TypeError):
+                    min_cc = None
+            shear = None
+            if vel_grid is not None:
+                shear = _gate_to_gate_shear(vel_grid, ys, xs, dz_km)
             cells.append({
                 "lat": float(lat),
                 "lon": float(lon),
@@ -194,6 +263,11 @@ def detect_cores(
                 "echo_top_km": float(echo_top),
                 "size_px": len(comp),
                 "pixels": comp,
+                "vil": float(vil) if vil is not None and math.isfinite(vil) else 0.0,
+                "mesh_in": mesh,
+                "min_cc": min_cc,
+                "cc_drop": bool(min_cc is not None and min_cc < 0.85 and peak >= 40.0),
+                "gate_to_gate_shear_kt": shear,
             })
     cells.sort(key=lambda c: (-c["peak_dbz"], -c["size_px"], c["lat"], c["lon"]))
     return cells
@@ -290,6 +364,169 @@ def closest_approach(
         return None, float(closest_nm)
     eta = (along_nm / speed_nm_per_min) if along_nm <= horizon_nm + 1e-9 else None
     return (float(eta) if eta is not None else None), float(closest_nm)
+
+
+def build_fan_cones(
+    lat: float,
+    lon: float,
+    speed_mph: float,
+    heading_deg: float,
+    *,
+    leads: Sequence[int] = (15, 30, 45, 60),
+    start_half_width_nm: float = 2.5,
+    spread_deg: float = 22.0,
+) -> list[CellImpactCone]:
+    """Forecast motion fan polygons for 15/30/45/60-minute lead times."""
+    cones: list[CellImpactCone] = []
+    nm_per_min = max(0.0, float(speed_mph)) * MPH_TO_KNOTS / 60.0
+    spread = math.tan(math.radians(float(spread_deg)))
+    for lead in leads:
+        dist_nm = nm_per_min * float(lead)
+        clat, clon = destination_point(lat, lon, heading_deg, dist_nm)
+        half = start_half_width_nm + dist_nm * spread
+        left: list[tuple[float, float]] = []
+        right: list[tuple[float, float]] = []
+        steps = max(1, int(lead) // 5)
+        for i in range(steps + 1):
+            frac = i / steps
+            d = dist_nm * frac
+            plat, plon = destination_point(lat, lon, heading_deg, d)
+            hw = start_half_width_nm + d * spread
+            left.append(destination_point(plat, plon, heading_deg - 90.0, hw))
+            right.append(destination_point(plat, plon, heading_deg + 90.0, hw))
+        cones.append(CellImpactCone(
+            lead_minutes=int(lead),
+            polygon=left + list(reversed(right)),
+            centroid_lat=float(clat), centroid_lon=float(clon),
+            radius_km=float(half * 1.852),
+        ))
+    return cones
+
+
+def point_in_polygon(lat: float, lon: float, polygon: Sequence[tuple[float, float]]) -> bool:
+    """Ray-casting point-in-polygon on (lat, lon) vertices."""
+    inside = False
+    n = len(polygon)
+    if n < 3:
+        return False
+    j = n - 1
+    for i in range(n):
+        yi, xi = polygon[i]
+        yj, xj = polygon[j]
+        if ((yi > lat) != (yj > lat)) and (lon < (xj - xi) * (lat - yi) / ((yj - yi) or 1e-12) + xi):
+            inside = not inside
+        j = i
+    return inside
+
+
+def lightning_jump_rate(
+    strike_times: Sequence[float],
+    now_ts: float,
+    *,
+    window_minutes: float = 5.0,
+    baseline_minutes: float = 30.0,
+    jump_ratio: float = 2.0,
+    min_rate: float = 1.5,
+) -> tuple[float, bool]:
+    """Rolling lightning rate (strikes/min) and jump-spike flag for one cell."""
+    window_s = max(1.0, float(window_minutes) * 60.0)
+    base_s = max(window_s, float(baseline_minutes) * 60.0)
+    recent = [t for t in strike_times if now_ts - window_s < float(t) <= now_ts]
+    earlier = [t for t in strike_times if now_ts - base_s < float(t) <= now_ts - window_s]
+    rate = len(recent) / max(1e-9, window_minutes)
+    base_rate = len(earlier) / max(1e-9, baseline_minutes - window_minutes)
+    if len(recent) < 3:
+        return float(rate), False
+    jumped = rate >= min_rate and (base_rate <= 0.0 or rate >= jump_ratio * base_rate)
+    return float(rate), bool(jumped)
+
+
+def attach_lightning_jump(
+    tracks: Sequence[StormCellTrack],
+    strikes: Iterable[Any],
+    *,
+    now_ts: float | None = None,
+    radius_km: float = 12.0,
+) -> list[StormCellTrack]:
+    """Attach rolling lightning-jump rate to each cell from nearby strikes.
+
+    Strikes may be ``LightningStrike`` objects (lat/lon/timestamp_utc/age_seconds)
+    or ``(lat, lon, epoch_seconds)`` tuples. Returns the same list.
+    """
+    if now_ts is None:
+        now_ts = math.floor(datetime.now().timestamp())
+    parsed: list[tuple[float, float, float]] = []
+    for s in strikes or []:
+        try:
+            if isinstance(s, (tuple, list)) and len(s) >= 3:
+                parsed.append((float(s[0]), float(s[1]), float(s[2])))
+                continue
+            slat, slon = float(getattr(s, "lat", 0.0)), float(getattr(s, "lon", 0.0))
+            ts = getattr(s, "timestamp_utc", None)
+            if ts is not None:
+                parsed.append((slat, slon, float(ts.timestamp())))
+            else:
+                parsed.append((slat, slon, float(now_ts) - float(getattr(s, "age_seconds", 0.0) or 0.0)))
+        except (TypeError, ValueError, AttributeError):
+            continue
+    for tr in tracks:
+        times = [
+            ts for slat, slon, ts in parsed
+            if haversine_nm(tr.centroid_lat, tr.centroid_lon, slat, slon) * 1.852 <= radius_km
+        ]
+        rate, flag = lightning_jump_rate(times, float(now_ts))
+        tr.lightning_jump_rate = rate
+        tr.lightning_jump_flag = flag
+    return list(tracks)
+
+
+def compute_watch_impacts(
+    tracks: Sequence[StormCellTrack],
+    locations: Iterable[Any],
+    *,
+    horizon_minutes: float = 60.0,
+) -> list[WatchImpact]:
+    """ETA and closest approach from each cell to each watch-list location.
+
+    Locations may be objects with ``id``/``name``/``lat``/``lon`` or tuples
+    ``(id, name, lat, lon)``. Results are also appended to each track's
+    ``watch_impacts`` list.
+    """
+    parsed: list[tuple[str, str, float, float]] = []
+    for loc in locations or []:
+        try:
+            if isinstance(loc, (tuple, list)) and len(loc) >= 4:
+                parsed.append((str(loc[0]), str(loc[1]), float(loc[2]), float(loc[3])))
+                continue
+            parsed.append((
+                str(getattr(loc, "id", "")),
+                str(getattr(loc, "name", "") or getattr(loc, "label", "")),
+                float(getattr(loc, "lat")),
+                float(getattr(loc, "lon")),
+            ))
+        except (TypeError, ValueError, AttributeError):
+            continue
+    impacts: list[WatchImpact] = []
+    for tr in tracks:
+        for lid, lname, llat, llon in parsed:
+            eta, closest_nm = closest_approach(
+                tr.centroid_lat, tr.centroid_lon, tr.speed_mph, tr.heading_deg,
+                llat, llon, horizon_minutes=horizon_minutes,
+            )
+            bearing = initial_bearing_deg(tr.centroid_lat, tr.centroid_lon, llat, llon)
+            impact = WatchImpact(
+                cell_id=tr.cell_id, location_id=lid, location_name=lname,
+                eta_minutes=eta,
+                closest_approach_km=None if closest_nm is None else float(closest_nm) * 1.852,
+                bearing_deg=float(bearing),
+            )
+            impacts.append(impact)
+            if all(w.location_id != lid for w in tr.watch_impacts):
+                tr.watch_impacts.append(impact)
+            if eta is not None and (tr.eta_minutes is None or eta < tr.eta_minutes):
+                tr.eta_minutes = float(eta)
+                tr.closest_approach_nm = float(closest_nm) if closest_nm is not None else tr.closest_approach_nm
+    return impacts
 
 
 def format_cell_badge(track: StormCellTrack) -> str:
@@ -418,6 +655,7 @@ class StormCellTracker:
             loc = _location_latlon(location)
             if loc is not None:
                 eta, closest = closest_approach(lat, lon, speed_mph, heading, loc[0], loc[1])
+            u_nm, v_nm = motion_vector_nm_per_min(speed_mph, heading)
             track = StormCellTrack(
                 cell_id=cell_id,
                 centroid_lat=lat,
@@ -430,6 +668,18 @@ class StormCellTracker:
                 cone_polygon=cone,
                 eta_minutes=eta,
                 closest_approach_nm=closest,
+                motion_u_kt=float(u_nm * 60.0),
+                motion_v_kt=float(v_nm * 60.0),
+                vil=float(core.get("vil", 0.0) or 0.0),
+                mesh_in=core.get("mesh_in"),
+                gate_to_gate_shear_kt=core.get("gate_to_gate_shear_kt"),
+                cc_drop=bool(core.get("cc_drop", False)),
+                min_cc=core.get("min_cc"),
+                impact_cones=build_fan_cones(lat, lon, speed_mph, heading),
+                product_values={
+                    "peak_dbz": float(core["peak_dbz"]),
+                    "vil": float(core.get("vil", 0.0) or 0.0),
+                },
             )
             tracks.append(track)
             new_prev.append({
@@ -446,6 +696,15 @@ class StormCellTracker:
             self._last_time = scan_time
         tracks.sort(key=lambda t: t.cell_id)
         return tracks
+
+    def update_watch_impacts(self, tracks: Sequence[StormCellTrack], locations: Iterable[Any]) -> list[WatchImpact]:
+        """Attach watch-list ETA impacts to tracked cells."""
+        return compute_watch_impacts(tracks, locations)
+
+    def update_lightning(self, tracks: Sequence[StormCellTrack], strikes: Iterable[Any], *,
+                         now_ts: float | None = None) -> list[StormCellTrack]:
+        """Attach rolling lightning-jump rates to tracked cells."""
+        return attach_lightning_jump(tracks, strikes, now_ts=now_ts)
 
     def track_sequence(
         self,
@@ -482,15 +741,20 @@ __all__ = [
     "MAX_SPEED_MPH",
     "TRACK_MINUTES",
     "StormCellTracker",
+    "attach_lightning_jump",
     "build_cone_polygon",
+    "build_fan_cones",
     "build_track_points",
     "closest_approach",
+    "compute_watch_impacts",
     "detect_cores",
     "destination_point",
     "format_cell_badge",
     "haversine_nm",
     "heading_cardinal",
     "initial_bearing_deg",
+    "lightning_jump_rate",
     "motion_vector_nm_per_min",
+    "point_in_polygon",
     "track_volume_sequence",
 ]

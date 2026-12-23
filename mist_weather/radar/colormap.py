@@ -301,3 +301,296 @@ __all__ = [
     "velocity_to_rgba_image",
     "velocity_to_rgba_volume",
 ]
+
+
+# ---------------------------------------------------------------------------
+# Dual-pol and derived-product ramps (v0.3.0)
+# ---------------------------------------------------------------------------
+from ..contracts import RadarProduct, RADAR_PRODUCT_META  # noqa: E402
+
+PRODUCT_STOPS: dict[str, list[tuple[float, tuple[int, int, int]]]] = {
+    "CC": [
+        (0.20, (120, 20, 140)), (0.50, (40, 60, 160)), (0.70, (40, 140, 190)),
+        (0.80, (90, 190, 150)), (0.90, (190, 220, 90)), (0.95, (250, 170, 40)),
+        (1.00, (240, 60, 50)), (1.05, (255, 230, 230)),
+    ],
+    "ZDR": [
+        (-4.0, (60, 30, 130)), (-2.0, (20, 90, 190)), (-1.0, (30, 160, 200)),
+        (0.0, (90, 190, 190)), (0.5, (120, 210, 120)), (1.0, (240, 220, 70)),
+        (2.0, (250, 150, 40)), (4.0, (235, 60, 50)), (8.0, (255, 225, 240)),
+    ],
+    "KDP": [
+        (-2.0, (60, 40, 90)), (-1.0, (40, 70, 150)), (0.0, (90, 100, 110)),
+        (0.5, (40, 170, 170)), (1.0, (90, 200, 100)), (2.0, (245, 210, 60)),
+        (3.5, (250, 130, 30)), (5.0, (230, 40, 60)), (7.0, (255, 210, 250)),
+    ],
+    "ET": [
+        (0.0, (20, 40, 70)), (10.0, (20, 100, 150)), (20.0, (20, 170, 170)),
+        (30.0, (100, 200, 90)), (40.0, (240, 220, 60)), (50.0, (250, 140, 30)),
+        (60.0, (230, 50, 60)), (70.0, (255, 210, 250)),
+    ],
+    "VIL": [
+        (0.0, (20, 40, 70)), (5.0, (20, 110, 160)), (15.0, (20, 170, 160)),
+        (25.0, (80, 195, 100)), (35.0, (240, 220, 60)), (50.0, (250, 140, 30)),
+        (65.0, (230, 50, 60)), (80.0, (255, 210, 250)),
+    ],
+    "HC": [
+        (0.0, (70, 70, 80)), (1.0, (40, 130, 200)), (2.0, (30, 170, 180)),
+        (3.0, (60, 190, 110)), (4.0, (230, 220, 60)), (5.0, (245, 150, 40)),
+        (6.0, (220, 60, 60)), (7.0, (190, 60, 180)), (8.0, (245, 150, 240)),
+        (9.0, (180, 180, 190)), (10.0, (250, 250, 255)),
+    ],
+}
+PRODUCT_LEGEND_TICKS: dict[str, tuple[float, ...]] = {
+    "CC": (0.3, 0.5, 0.7, 0.8, 0.9, 0.95, 1.0),
+    "ZDR": (-2.0, -1.0, 0.0, 1.0, 2.0, 4.0),
+    "KDP": (-1.0, 0.0, 1.0, 2.0, 3.0, 5.0),
+    "ET": (10.0, 20.0, 30.0, 40.0, 50.0, 60.0),
+    "VIL": (5.0, 15.0, 25.0, 35.0, 50.0, 65.0),
+    "HC": (0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0),
+}
+RF_PURPLE = (150, 40, 200)
+TDS_COLOR = (255, 255, 255)
+TDS_CC_THRESHOLD = 0.85
+TDS_DBZ_THRESHOLD = 40.0
+
+
+def normalize_product(value: object = None) -> RadarProduct:
+    """Map names, enums, scans or volumes to a :class:`RadarProduct`."""
+    if isinstance(value, RadarProduct):
+        return value
+    if value is None:
+        return RadarProduct.REF
+    scan = getattr(value, "scan", value)
+    text = getattr(scan, "product", scan)
+    if isinstance(text, RadarProduct):
+        return text
+    t = str(text or "REF").strip().upper()
+    aliases = {
+        "REFLECTIVITY": "REF", "REFL": "REF", "BASE REFLECTIVITY": "REF",
+        "VELOCITY": "VEL", "BASE VELOCITY": "VEL", "BASE VELOCITY KT": "VEL",
+        "SRV": "SRV", "STORM RELATIVE VELOCITY": "SRV", "STORM-RELATIVE VELOCITY": "SRV",
+        "CC": "CC", "CORRELATION COEFFICIENT": "CC", "CORRELATION": "CC",
+        "ZDR": "ZDR", "DIFFERENTIAL REFLECTIVITY": "ZDR",
+        "KDP": "KDP", "SPECIFIC DIFFERENTIAL PHASE": "KDP",
+        "ET": "ET", "ECHO TOP": "ET", "ECHO TOPS": "ET",
+        "VIL": "VIL", "VERTICALLY INTEGRATED LIQUID": "VIL",
+        "HC": "HC", "HYDROMETEOR CLASSIFICATION": "HC",
+        "DUAL POL": "CC",
+    }
+    t = aliases.get(t, t)
+    try:
+        return RadarProduct(t)
+    except ValueError:
+        return RadarProduct.REF
+
+
+def product_stops(product: object = None) -> list[tuple[float, tuple[int, int, int]]]:
+    prod = normalize_product(product)
+    if prod == RadarProduct.REF:
+        return DBZ_STOPS
+    if prod in (RadarProduct.VEL, RadarProduct.SRV):
+        return VELOCITY_STOPS
+    return PRODUCT_STOPS.get(prod.value, DBZ_STOPS)
+
+
+def product_to_rgb(product: object, values: np.ndarray | float) -> np.ndarray:
+    """Map any supported product to uint8 RGB. NaN stays transparent black."""
+    prod = normalize_product(product)
+    arr = np.asarray(values, dtype=np.float32)
+    if prod == RadarProduct.REF:
+        return dbz_to_rgb(arr)
+    if prod in (RadarProduct.VEL, RadarProduct.SRV):
+        return velocity_to_rgb(arr)
+    stops = product_stops(prod)
+    xs = np.array([s[0] for s in stops], dtype=np.float32)
+    out = np.zeros(arr.shape + (3,), dtype=np.float32)
+    filled = np.nan_to_num(arr, nan=float(stops[0][0]))
+    for channel in range(3):
+        ys = np.array([s[1][channel] for s in stops], dtype=np.float32)
+        out[..., channel] = np.interp(filled, xs, ys)
+    out = np.clip(out, 0, 255).astype(np.uint8)
+    out[np.isnan(arr)] = 0
+    return out
+
+
+def product_to_rgba_image(
+    product: object,
+    values: np.ndarray,
+    quality: np.ndarray,
+    opacity: float = 1.0,
+    *,
+    dbz: np.ndarray | None = None,
+    rf_mask: np.ndarray | None = None,
+) -> np.ndarray:
+    """RGBA8 flat image for any product. Alpha 0 = missing/RF (never clear air)."""
+    prod = normalize_product(product)
+    if prod == RadarProduct.REF:
+        return dbz_to_rgba_image(values, quality, opacity)
+    if prod in (RadarProduct.VEL, RadarProduct.SRV):
+        rgba = velocity_to_rgba_image(values, quality, opacity)
+        if rf_mask is not None and np.shape(rf_mask) == np.shape(values):
+            rf = np.asarray(rf_mask, dtype=bool)
+            rgba[rf, 0:3] = RF_PURPLE
+            rgba[rf, 3] = int(0.85 * opacity * 255.0)
+        return rgba
+    rgb = product_to_rgb(prod, values)
+    rgba = np.zeros(rgb.shape[:-1] + (4,), dtype=np.uint8)
+    rgba[..., :3] = rgb
+    q = np.asarray(quality)
+    alpha = np.where(q == QUALITY_GATE, 0.94, np.where(q == QUALITY_GRIDDED, 0.66, 0.0))
+    arr = np.asarray(values, dtype=np.float32)
+    alpha = np.where(np.isfinite(arr), alpha, 0.0)
+    if prod == RadarProduct.CC and dbz is not None and np.shape(dbz) == np.shape(values):
+        tds = tds_mask(values, dbz)
+        rgba[tds, 0:3] = TDS_COLOR
+        alpha = np.where(tds, 1.0, alpha)
+    if rf_mask is not None and np.shape(rf_mask) == np.shape(values):
+        rf = np.asarray(rf_mask, dtype=bool)
+        rgba[rf, 0:3] = RF_PURPLE
+        alpha = np.where(rf, 0.85, alpha)
+    rgba[..., 3] = np.clip(alpha * opacity * 255.0, 0, 255).astype(np.uint8)
+    return rgba
+
+
+def tds_mask(cc: np.ndarray, dbz: np.ndarray, *, cc_threshold: float = TDS_CC_THRESHOLD,
+             dbz_threshold: float = TDS_DBZ_THRESHOLD) -> np.ndarray:
+    """Tornadic debris signature: low CC co-located with high reflectivity."""
+    c = np.asarray(cc, dtype=np.float32)
+    d = np.asarray(dbz, dtype=np.float32)
+    return np.isfinite(c) & np.isfinite(d) & (c < float(cc_threshold)) & (d >= float(dbz_threshold))
+
+
+def locate_tds(cc: np.ndarray, dbz: np.ndarray) -> list[tuple[int, int, float, float]]:
+    """Return ``(x, y, cc, dbz)`` at centres of low-CC/high-dBZ TDS clusters."""
+    mask = tds_mask(cc, dbz)
+    if not np.any(mask):
+        return []
+    ny, nx = mask.shape
+    visited = np.zeros_like(mask)
+    hits: list[tuple[int, int, float, float]] = []
+    for y in range(ny):
+        for x in range(nx):
+            if not mask[y, x] or visited[y, x]:
+                continue
+            stack = [(y, x)]
+            comp = []
+            visited[y, x] = True
+            while stack:
+                cy, cx = stack.pop()
+                comp.append((cy, cx))
+                for dy in (-1, 0, 1):
+                    for dx in (-1, 0, 1):
+                        yy, xx = cy + dy, cx + dx
+                        if 0 <= yy < ny and 0 <= xx < nx and mask[yy, xx] and not visited[yy, xx]:
+                            visited[yy, xx] = True
+                            stack.append((yy, xx))
+            ys = [p[0] for p in comp]
+            xs = [p[1] for p in comp]
+            ay, ax = int(round(sum(ys) / len(ys))), int(round(sum(xs) / len(xs)))
+            hits.append((ax, ay, float(cc[ay, ax]), float(dbz[ay, ax])))
+    return hits
+
+
+def dealias_velocity(vel: np.ndarray, nyquist: float | None = None) -> np.ndarray:
+    """Basic Nyquist dealiasing for radial velocity (fold when |v| > nyquist).
+
+    Missing values stay NaN. A value beyond Nyquist is folded back into the
+    ambiguous interval by the standard ±2*Vn adjustment.
+    """
+    arr = np.asarray(vel, dtype=np.float32).copy()
+    if nyquist is None or float(nyquist) <= 0:
+        return arr
+    vn = float(nyquist)
+    finite = np.isfinite(arr)
+    folded = finite & (np.abs(arr) > vn)
+    if not np.any(folded):
+        return arr
+    over = arr > vn
+    under = arr < -vn
+    arr[folded & over] = arr[folded & over] - 2.0 * vn
+    arr[folded & under] = arr[folded & under] + 2.0 * vn
+    return arr
+
+
+def derived_product_volume(volume: object, product: object) -> np.ndarray | None:
+    """Derive a 2D product grid from a volume when the source lacks that product.
+
+    * REF: composite reflectivity.
+    * ET: echo-top height in kft (18 dBZ threshold).
+    * VIL: column-integrated liquid water proxy from the dBZ column.
+    * CC/ZDR/KDP/VEL/SRV/HC: return the stored product array when available,
+      else None (caller shows an explicit product-unavailable state).
+    """
+    prod = normalize_product(product)
+    if prod == RadarProduct.REF:
+        comp = getattr(volume, "composite_dbz", None)
+        return None if comp is None else np.asarray(comp, dtype=np.float32)
+    stored = getattr(volume, f"product_{prod.value.lower()}", None)
+    if stored is None:
+        stored = getattr(volume, prod.value.lower(), None)
+    if stored is not None:
+        return np.asarray(stored, dtype=np.float32)
+    if prod not in (RadarProduct.ET, RadarProduct.VIL):
+        return None
+    dbz = getattr(volume, "dbz", None)
+    if dbz is None:
+        return None
+    arr = np.asarray(dbz, dtype=np.float32)
+    if arr.ndim != 3:
+        return None
+    z = getattr(volume, "dz_km", 1.0) or 1.0
+    if prod == RadarProduct.ET:
+        valid = np.isfinite(arr) & (arr >= 18.0)
+        has = np.any(valid, axis=0)
+        idx = np.where(valid, np.arange(arr.shape[0])[:, None, None], -1).max(axis=0)
+        et_km = float(getattr(volume, "z_min_km", 0.0)) + idx.astype(np.float32) * float(z)
+        et_kft = et_km * 3.28084
+        return np.where(has, et_kft, np.nan).astype(np.float32)
+    if prod == RadarProduct.VIL:
+        # Simple VIL proxy (kg/m^2) from reflectivity: sum of 3.44e-6 * Z^1.24 * dz
+        z_lin = np.power(10.0, np.clip(np.nan_to_num(arr, nan=-30.0), 0.0, 75.0) / 10.0)
+        vil = np.nansum(3.44e-6 * np.power(z_lin, 1.24) * (float(z) * 1000.0), axis=0)
+        return np.where(np.any(np.isfinite(arr) & (arr >= 18.0), axis=0), vil, np.nan).astype(np.float32)
+    return np.asarray(arr, dtype=np.float32)
+
+
+def product_legend_entries(product: object = None, accessible: bool = False) -> list[tuple[float, str]]:
+    prod = normalize_product(product)
+    if prod == RadarProduct.REF:
+        return [(float(s), c) for s, c in legend_entries(accessible)]
+    if prod in (RadarProduct.VEL, RadarProduct.SRV):
+        return [(float(s), c) for s, c in velocity_legend_entries()]
+    stops = product_stops(prod)
+    xs = np.array([s[0] for s in stops], dtype=np.float32)
+    entries: list[tuple[float, str]] = []
+    for tick in PRODUCT_LEGEND_TICKS.get(prod.value, ()):
+        rgb = tuple(int(np.interp(tick, xs, [s[1][c] for s in stops])) for c in range(3))
+        entries.append((float(tick), _hex(rgb)))
+    return entries
+
+
+def product_colorbar_stops(product: object = None) -> list[tuple[float, str]]:
+    prod = normalize_product(product)
+    if prod == RadarProduct.REF:
+        return colorbar_stops_hex()
+    if prod in (RadarProduct.VEL, RadarProduct.SRV):
+        return velocity_colorbar_stops_hex()
+    return [(float(v), _hex(rgb)) for v, rgb in product_stops(prod)]
+
+
+def product_legend_ticks(product: object = None) -> tuple[float, ...]:
+    prod = normalize_product(product)
+    if prod == RadarProduct.REF:
+        return tuple(float(t) for t in (10, 20, 30, 40, 50, 60, 75))
+    if prod in (RadarProduct.VEL, RadarProduct.SRV):
+        return tuple(float(t) for t in VELOCITY_LEGEND_TICKS)
+    return PRODUCT_LEGEND_TICKS.get(prod.value, ())
+
+
+__all__ += [
+    "PRODUCT_STOPS", "PRODUCT_LEGEND_TICKS", "RF_PURPLE", "TDS_COLOR",
+    "TDS_CC_THRESHOLD", "TDS_DBZ_THRESHOLD", "dealias_velocity", "derived_product_volume",
+    "locate_tds", "normalize_product", "product_colorbar_stops", "product_legend_entries",
+    "product_legend_ticks", "product_stops", "product_to_rgb", "product_to_rgba_image", "tds_mask",
+]

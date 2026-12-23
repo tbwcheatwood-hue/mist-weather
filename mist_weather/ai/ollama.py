@@ -197,6 +197,86 @@ class OllamaAdapter(AIAdapter):
         return self.stream_chat(messages, timeout=timeout, cancel_event=cancel_event)
 
 
+    def run_tool_loop(
+        self,
+        messages: list[dict],
+        tools: list[dict],
+        execute_tool: Callable[[str, dict], dict],
+        *,
+        max_rounds: int = 4,
+        timeout: float | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> str:
+        """Bounded, cancellable tool-call loop with one overall deadline."""
+        if not self.model:
+            raise AdapterError("No Ollama model selected.")
+        event = self._begin(cancel_event)
+        read_timeout = float(timeout if timeout is not None else self.timeout)
+        deadline = time.monotonic() + read_timeout
+        convo = [dict(m) for m in messages]
+        rounds = max(1, min(8, int(max_rounds)))
+        headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        for _round in range(rounds):
+            if event.is_set():
+                raise AdapterCancelled("Model request cancelled.")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AdapterError(f"Ollama tool loop timed out after {read_timeout:g} s.")
+            payload: dict = {
+                "model": self.model, "messages": convo, "stream": False,
+                "think": False, "options": {"temperature": 0.1}, "keep_alive": "5m",
+            }
+            if tools:
+                payload["tools"] = tools
+            try:
+                resp = self.session.post(
+                    f"{self.base_url}/api/chat", json=payload,
+                    timeout=(min(3.0, remaining), remaining), headers=headers or None,
+                )
+            except Exception as exc:  # noqa: BLE001
+                if event.is_set():
+                    raise AdapterCancelled("Model request cancelled.") from exc
+                raise AdapterError(f"Ollama request failed: {exc}") from exc
+            self._set_active_response(resp)
+            try:
+                if getattr(resp, "status_code", 200) >= 400:
+                    raise AdapterError(f"Ollama returned HTTP {resp.status_code}")
+                data = resp.json()
+                if not isinstance(data, dict):
+                    raise AdapterError("Ollama returned invalid JSON.")
+                if data.get("error"):
+                    raise AdapterError(f"Ollama error: {data['error']}")
+                message = data.get("message") if isinstance(data.get("message"), dict) else {}
+                tool_calls = message.get("tool_calls") if isinstance(message, dict) else None
+                if not tool_calls:
+                    return str((message or {}).get("content") or "").strip()
+                convo.append({"role": "assistant", "content": message.get("content") or "",
+                              "tool_calls": tool_calls})
+                for call in tool_calls:
+                    if event.is_set():
+                        raise AdapterCancelled("Model request cancelled.")
+                    if time.monotonic() > deadline:
+                        raise AdapterError(f"Ollama tool loop timed out after {read_timeout:g} s.")
+                    fn = call.get("function") if isinstance(call, dict) else {}
+                    name = str((fn or {}).get("name") or "")
+                    args = (fn or {}).get("arguments") or {}
+                    if isinstance(args, str):
+                        try:
+                            args = json.loads(args)
+                        except ValueError:
+                            args = {}
+                    try:
+                        result = execute_tool(name, args if isinstance(args, dict) else {})
+                        content = json.dumps(result, ensure_ascii=False, default=str)
+                    except Exception as exc:  # noqa: BLE001
+                        content = json.dumps({"error": str(exc)}, ensure_ascii=False)
+                    convo.append({"role": "tool", "content": content, "tool_name": name})
+            finally:
+                self._clear_active_response(resp)
+                _close(resp)
+        raise AdapterError(f"Ollama exceeded the {rounds}-round tool limit.")
+
+
 def _close(resp) -> None:
     close = getattr(resp, "close", None)
     if callable(close):

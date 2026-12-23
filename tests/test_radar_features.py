@@ -54,16 +54,14 @@ def test_live_frames_index_caches_and_falls_back_offline(tmp_path, monkeypatch):
     assert [f.frame_id for f in cached] == ["rv-1", "rv-2", "rv-3"]
     assert all("cached" in f.label.lower() for f in cached)
     assert all("cached" in f.attribution.lower() for f in cached)
-    # Fresh network success updates the cache.
-    payload = {
-        "host": "https://tilecache.rainviewer.com",
-        "radar": {"past": [{"time": int(now.timestamp()), "path": "/v2/radar/abc"}], "nowcast": []},
-    }
+    # Fresh network success returns IEM frames and updates the cache.
     live = live_tiles.fetch_live_radar_frames(
-        session=type("S", (), {"get": lambda self, *a, **k: _OkResponse(payload=payload)})(),
+        session=type("S", (), {"get": lambda self, *a, **k: _OkResponse(content=b"PNGDATA")})(),
         now=now, cache=None,
     )
-    assert live and live[0].frame_id == f"rainviewer-{int(now.timestamp())}"
+    assert live and live[0].source == "iem"
+    assert live[0].frame_id.startswith("iem-")
+    assert "ridge::" in live[0].url_template
     assert "cached" not in live[0].label.lower()
 
 

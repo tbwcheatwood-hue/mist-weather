@@ -16,7 +16,7 @@ import re
 from datetime import datetime
 from typing import Any, Iterable
 
-from ..contracts import AlertFeed, DataProvenance, OfficialAlert
+from ..contracts import AlertFeed, DataProvenance, OfficialAlert, WarningSeverityTag
 from ..util import format_age, format_utc, iso_utc, parse_time, stable_id, to_utc, utcnow
 
 NWS_ALERTS_URL = "https://api.weather.gov/alerts/active"
@@ -87,6 +87,197 @@ def classify_lifecycle(alert: OfficialAlert, now: datetime | None = None) -> str
     return "active"
 
 
+def _parameters_dict(props: dict[str, Any]) -> dict[str, str]:
+    raw = props.get("parameters")
+    out: dict[str, str] = {}
+    if isinstance(raw, dict):
+        for key, value in raw.items():
+            if isinstance(value, (list, tuple)):
+                text = " ".join(str(v) for v in value if v is not None)
+            else:
+                text = str(value or "")
+            out[str(key).strip().lower()] = text.strip()
+    return out
+
+
+def parse_warning_tags(source: OfficialAlert | dict[str, Any] | str | None) -> WarningSeverityTag:
+    """Parse NWS storm-based warning tags into one escalation record.
+
+    Accepts an ``OfficialAlert``, a GeoJSON feature/properties dict, or raw
+    warning text. Extracts TORNADO=OBSERVED/RADAR INDICATED/POSSIBLE,
+    HAIL thresholds, WIND speeds, PDS, TORNADO EMERGENCY, FLASH FLOOD
+    EMERGENCY and destructive damage-threat language. Missing tags stay empty
+    or None; nothing is invented.
+    """
+    tag = WarningSeverityTag()
+    params: dict[str, str] = {}
+    event = ""
+    text = ""
+    if isinstance(source, OfficialAlert):
+        event = source.event or ""
+        text = " ".join([source.event or "", source.headline or "", source.description or "", source.instruction or ""])
+        existing = getattr(source, "warning_tags", None)
+        if isinstance(existing, WarningSeverityTag):
+            return existing
+        params = _parameters_dict({"parameters": getattr(source, "parameters", None)})
+    elif isinstance(source, dict):
+        props = source.get("properties") if isinstance(source.get("properties"), dict) else source
+        event = str(props.get("event") or "")
+        text = " ".join(str(props.get(k) or "") for k in ("event", "headline", "description", "instruction"))
+        params = _parameters_dict(props)
+    elif isinstance(source, str):
+        text = source
+    blob = " ".join(text.split())
+    upper = blob.upper()
+    param_blob = " ".join(f"{k.upper()}={v.upper()}" for k, v in params.items())
+
+    # Tornado tag
+    tor_raw = params.get("tornado", "").strip().upper()
+    for token in ("OBSERVED", "RADAR INDICATED", "POSSIBLE"):
+        if token in tor_raw or token in upper:
+            if token == "OBSERVED" and "OBSERVED" in param_blob:
+                tag.tornado = "OBSERVED"
+                break
+            if token in tor_raw:
+                tag.tornado = token
+                break
+            if token == "RADAR INDICATED" and token in upper:
+                tag.tornado = token
+                break
+            if token == "POSSIBLE" and "POSSIBLE" in upper:
+                tag.tornado = token
+                break
+    if not tag.tornado and "TORNADO" in upper:
+        if "RADAR INDICATED" in upper:
+            tag.tornado = "RADAR INDICATED"
+        elif "OBSERVED" in upper:
+            tag.tornado = "OBSERVED"
+        elif "POSSIBLE" in upper:
+            tag.tornado = "POSSIBLE"
+
+    # Hail threshold (inches)
+    hail_raw = params.get("hail", "")
+    if not hail_raw:
+        m = re.search(r"HAIL[^\d]{0,20}(\d+(?:\.\d+)?)\s*(?:IN|INCH|\")", upper)
+        if not m:
+            m = re.search(r"(\d+(?:\.\d+)?)\s*(?:IN|INCHES?)\s+HAIL", upper)
+        hail_raw = m.group(1) if m else ""
+    if hail_raw:
+        m = re.search(r"(\d+(?:\.\d+)?)", hail_raw)
+        if m:
+            try:
+                tag.hail_inches = float(m.group(1))
+            except ValueError:
+                pass
+
+    # Wind threshold (mph)
+    wind_raw = params.get("wind", "")
+    if not wind_raw:
+        m = re.search(r"WIND[^\d]{0,20}(\d+)\s*(?:MPH|KT|KNOTS?)", upper)
+        if not m:
+            m = re.search(r"(\d+)\s*MPH\s+WIND", upper)
+        wind_raw = m.group(1) if m else ""
+    if wind_raw:
+        m = re.search(r"(\d+(?:\.\d+)?)", wind_raw)
+        if m:
+            try:
+                tag.wind_mph = float(m.group(1))
+            except ValueError:
+                pass
+
+    damage = " ".join(v.upper() for k, v in params.items() if "damage" in k or "threat" in k)
+    tag.pds = (
+        "PARTICULARLY DANGEROUS" in upper or "PARTICULAR DANGEROUS" in upper
+        or "PDS" in tor_raw or (params.get("pds", "").upper() in {"YES", "TRUE"})
+        or ("CONSIDERABLE" in damage and "TORNADO" in upper)
+    )
+    tag.tornado_emergency = "TORNADO EMERGENCY" in upper
+    tag.flash_flood_emergency = "FLASH FLOOD EMERGENCY" in upper
+    tag.destructive = (
+        "DESTRUCTIVE" in damage or "CATASTROPHIC" in damage
+        or "DESTRUCTIVE" in upper and ("TORNADO" in upper or "THUNDERSTORM" in upper)
+        or "CATASTROPHIC" in upper and "FLASH FLOOD" in upper
+    )
+
+    # Severity rank and compact label
+    ev = (event or upper).lower()
+    rank = 0
+    parts: list[str] = []
+    if "tornado warning" in ev or "tornado emergency" in ev:
+        rank = 100
+        if tag.tornado == "OBSERVED":
+            rank += 30
+            parts.append("TORNADO OBSERVED")
+        elif tag.tornado == "RADAR INDICATED":
+            rank += 20
+            parts.append("TORNADO RADAR INDICATED")
+        elif tag.tornado == "POSSIBLE":
+            rank += 10
+            parts.append("TORNADO POSSIBLE")
+        if tag.tornado_emergency:
+            rank += 50
+            parts.append("TORNADO EMERGENCY")
+    elif "flash flood warning" in ev or "flash flood emergency" in ev:
+        rank = 80
+        if tag.flash_flood_emergency:
+            rank += 40
+            parts.append("FLASH FLOOD EMERGENCY")
+    elif "severe thunderstorm warning" in ev:
+        rank = 60
+    elif "warning" in ev or "emergency" in ev:
+        rank = 55
+    elif "watch" in ev:
+        rank = 20
+    elif "advisory" in ev or "statement" in ev:
+        rank = 10
+    if tag.pds:
+        rank += 15
+        parts.append("PDS")
+    if tag.hail_inches is not None and tag.hail_inches > 0:
+        if "severe thunderstorm" in ev or "tornado" in ev:
+            rank += int(min(20, tag.hail_inches * 4))
+        parts.append(f"HAIL {tag.hail_inches:.2f} IN")
+    if tag.wind_mph is not None and tag.wind_mph > 0:
+        if "severe thunderstorm" in ev or "tornado" in ev:
+            rank += int(min(15, tag.wind_mph / 10))
+        parts.append(f"WIND {tag.wind_mph:.0f} MPH")
+    if tag.destructive:
+        rank += 10
+        parts.append("DESTRUCTIVE")
+    tag.severity_rank = int(max(0, rank))
+    tag.label = " · ".join(parts)
+    return tag
+
+
+def warning_tag_for(alert: OfficialAlert) -> WarningSeverityTag:
+    """Return (and cache) the parsed warning tag for an alert."""
+    existing = getattr(alert, "warning_tags", None)
+    if isinstance(existing, WarningSeverityTag):
+        return existing
+    tag = parse_warning_tags(alert)
+    try:
+        alert.warning_tags = tag
+    except Exception:
+        pass
+    return tag
+
+
+def warning_escalation_color(alert_or_tag: OfficialAlert | WarningSeverityTag | None) -> str:
+    """Map a warning escalation level to the Radar Room/UI colour."""
+    tag = alert_or_tag if isinstance(alert_or_tag, WarningSeverityTag) else (
+        warning_tag_for(alert_or_tag) if isinstance(alert_or_tag, OfficialAlert) else WarningSeverityTag()
+    )
+    if tag.tornado_emergency or tag.flash_flood_emergency:
+        return "#ff1744"
+    if tag.pds or "tornado warning" in (getattr(alert_or_tag, "event", "") or "").lower():
+        return "#ff3b5c"
+    if tag.hail_inches and tag.hail_inches >= 2.0 or (tag.wind_mph and tag.wind_mph >= 70):
+        return "#ff8a3d"
+    if tag.severity_rank >= 55:
+        return "#ff8a3d"
+    return "#ffd54a"
+
+
 def parse_alert_feature(
     feature: dict[str, Any],
     now: datetime | None = None,
@@ -123,6 +314,18 @@ def parse_alert_feature(
         alert.lifecycle = force_lifecycle
     else:
         alert.lifecycle = classify_lifecycle(alert, now=now)
+    try:
+        props_dict = _props(feature)
+        params = _parameters_dict(props_dict)
+        tag = parse_warning_tags({
+            "event": alert.event, "headline": alert.headline,
+            "description": alert.description, "instruction": alert.instruction,
+            "parameters": params,
+        })
+        alert.warning_tags = tag
+        alert.parameters = params
+    except Exception:
+        pass
     return alert
 
 
@@ -442,7 +645,19 @@ def diff_alert_lifecycles(
             or bool(alert.references)
             or old.id == alert.id
         )
-        if rank_new > rank_old or (rank_new == rank_old and sev_new > sev_old):
+        tag_old = warning_tag_for(old)
+        tag_new = warning_tag_for(alert)
+        tag_upgrade = (
+            tag_new.severity_rank > tag_old.severity_rank
+            and tag_new.severity_rank > 0
+            and (tag_new.tornado_emergency != tag_old.tornado_emergency
+                 or tag_new.pds != tag_old.pds
+                 or (tag_new.hail_inches or 0) > (tag_old.hail_inches or 0)
+                 or (tag_new.wind_mph or 0) > (tag_old.wind_mph or 0)
+                 or tag_new.destructive != tag_old.destructive
+                 or (tag_new.tornado or "") != (tag_old.tornado or ""))
+        )
+        if rank_new > rank_old or (rank_new == rank_old and sev_new > sev_old) or tag_upgrade:
             changes.append((alert, "upgraded"))
         elif is_update and _changed(old, alert):
             changes.append((alert, "updated"))
@@ -496,7 +711,10 @@ __all__ = [
     "diff_alert_lifecycles",
     "parse_alert_feature",
     "parse_alert_features",
+    "parse_warning_tags",
     "severity_rank",
     "should_notify",
     "unavailable_alert_feed",
+    "warning_escalation_color",
+    "warning_tag_for",
 ]

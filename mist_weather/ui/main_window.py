@@ -1815,6 +1815,8 @@ class MainWindow(QMainWindow):
         }
         self._notified_alerts: set[tuple] = set()
         self._notified_forecast: set[str] = set()
+        self._dispatch_deduper = None
+        self.last_dispatch_results: list[dict] = []
         self._location_dialog: LocationDialog | None = None
         self._settings_dialog: SettingsDialog | None = None
         self._watch_dialog = None
@@ -1954,6 +1956,12 @@ class MainWindow(QMainWindow):
         tb.addWidget(self.updated_label)
         tb.addStretch(1)
 
+        self.severe_status_label = QLabel("SPC — · CELL — · RADAR —")
+        self.severe_status_label.setObjectName("severeStatusBadge")
+        self.severe_status_label.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 10px; font-weight: 600;")
+        self.severe_status_label.setToolTip("Severe status: SPC Day 1 risk · nearest tracked cell ETA · live radar feed age")
+        tb.addWidget(self.severe_status_label)
+
         self.network_label = QLabel("● ONLINE")
         self.network_label.setObjectName("networkStatus")
         self.network_label.setToolTip("Network and live feed status")
@@ -2074,6 +2082,10 @@ class MainWindow(QMainWindow):
         self.radar = RadarRoomWorkspace(self.state)
         self.storm = StormLabWorkspace(self.state)
         self._wire_tactical_streams()
+        try:
+            self.radar.openCellInStormLab.connect(self._open_cell_in_storm_lab)
+        except Exception:
+            pass
         # Allow the center pane to shrink inside the 3-pane splitter on 1280x720.
         self.today.setMinimumWidth(360)
         for ws in (self.radar, self.storm):
@@ -2238,6 +2250,10 @@ class MainWindow(QMainWindow):
             ("pollingStatus", lambda msg: self._show_poll_status(str(msg))),
             ("liveRadarChanged", self._update_telemetry_footer),
             ("liveVolumeChanged", self._update_telemetry_footer),
+            ("spcChanged", self._update_severe_badges),
+            ("lightningChanged", self._update_severe_badges),
+            ("cellsChanged", self._update_severe_badges),
+            ("alertsChanged", self._update_severe_badges),
         ):
             sig = getattr(s, sig_name, None)
             if sig is not None and hasattr(sig, "connect"):
@@ -2475,6 +2491,20 @@ class MainWindow(QMainWindow):
             split.setSizes([target_l, center, target_r])
 
     # ---- severe-tactical stream wiring ---------------------------------
+    def _open_cell_in_storm_lab(self, cell) -> None:
+        """Jump from Radar Room cell detail to Storm Lab with the cell in view."""
+        try:
+            cells = list(getattr(self.state, "storm_cells", []) or [])
+            setter = getattr(self.storm, "set_storm_cells", None)
+            if callable(setter):
+                setter(cells)
+            focus = getattr(self.storm, "focus_cell", None)
+            if callable(focus):
+                focus(cell)
+            self.state.set_workspace("storm")
+        except Exception:
+            pass
+
     def _wire_tactical_streams(self) -> None:
         """Connect shared lightning/cell/SPC state to every workspace and the rail."""
         for sig_name in ("stormCellsChanged", "lightningChanged", "spcChanged"):
@@ -2602,8 +2632,21 @@ class MainWindow(QMainWindow):
         elif key == "settings":
             self.open_settings()
 
+    def _update_severe_badges(self) -> None:
+        """Refresh compact severe-status badge text in the top bar."""
+        try:
+            from .severe_status import severe_status_text
+            text = severe_status_text(self.state)
+        except Exception:
+            text = "SPC — · CELL — · RADAR —"
+        label = getattr(self, "severe_status_label", None)
+        if label is not None:
+            label.setText(text)
+            label.setToolTip("Severe status: " + text)
+
     def _update_telemetry_footer(self) -> None:
         """Refresh the 24px monospace telemetry strip (stream, radar, cells, lightning, renderer)."""
+        self._update_severe_badges()
         try:
             label = self.state.mode_label()
         except Exception:
@@ -3075,6 +3118,15 @@ class MainWindow(QMainWindow):
             body += f" · Expires {format_utc(expires, '%a %H:%M UTC')}"
         if kind == "upgraded":
             title += " (upgraded)"
+        try:
+            from ..analysis.alerts import warning_tag_for
+            tag = warning_tag_for(alert)
+            if getattr(tag, "label", ""):
+                body += f" · {tag.label}"
+                if tag.tornado_emergency or tag.severity_rank >= 150:
+                    title += " — EMERGENCY"
+        except Exception:
+            pass
         self.last_notification = (title, body[:420])
         shown = False
         if self.tray_icon is not None and self.tray_icon.isVisible():
@@ -3094,6 +3146,39 @@ class MainWindow(QMainWindow):
                 except Exception:
                     pass
         self.statusBar().showMessage(f"{title}: {body[:140]}", 9000)
+        self._dispatch_alert_outbound(alert, kind)
+
+    def _dispatch_alert_outbound(self, alert, kind: str) -> None:
+        """Non-blocking outbound dispatch to configured webhook / ntfy / Hermes."""
+        cfg = getattr(self.state, "config", None)
+        if cfg is None or not bool(getattr(cfg, "dispatch_enabled", False)):
+            return
+        try:
+            from ..analysis.alert_history import DispatchDeduper, dispatch_outbound_async
+            if self._dispatch_deduper is None:
+                cache = getattr(self.state, "cache", None)
+                root = None
+                if cache is not None and callable(getattr(cache, "cache_dir", None)):
+                    try:
+                        root = cache.cache_dir() / "alert_dispatch_state.json"
+                    except Exception:
+                        root = None
+                self._dispatch_deduper = DispatchDeduper(
+                    root, cooldown_seconds=float(getattr(cfg, "dispatch_cooldown_seconds", 900) or 900),
+                )
+            dispatch_outbound_async(
+                alert, kind, cfg.dispatch_config(), self._dispatch_deduper,
+                place=getattr(self.state, "place", None),
+                callback=self._on_dispatch_done,
+            )
+        except Exception:
+            pass
+
+    def _on_dispatch_done(self, results) -> None:
+        try:
+            self.last_dispatch_results = list(results or [])
+        except Exception:
+            pass
 
     # ---- forecast-based notices (not official warnings) -----------------
     def _on_forecast_notification(self, notice, place_id: str = "") -> None:

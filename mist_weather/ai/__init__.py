@@ -10,6 +10,7 @@ from .base import (
 )
 from .desk import WeatherDesk, classify_intent
 from .lmstudio import DEFAULT_LMSTUDIO_URL, LMStudioAdapter
+from .mcp_server import MCP_TOOL_NAMES, McpServer, call_mcp_tool
 from .ollama import DEFAULT_OLLAMA_URL, OllamaAdapter
 from .tools import ToolError, WeatherTools
 
@@ -23,8 +24,11 @@ __all__ = [
     "DEFAULT_LMSTUDIO_URL",
     "DEFAULT_OLLAMA_URL",
     "LMStudioAdapter",
+    "MCP_TOOL_NAMES",
+    "McpServer",
     "OllamaAdapter",
     "ToolError",
+    "call_mcp_tool",
     "WeatherDesk",
     "WeatherTools",
     "classify_intent",

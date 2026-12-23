@@ -13,11 +13,14 @@ import shutil
 import sqlite3
 import tempfile
 import threading
+import time
+from concurrent.futures import CancelledError as _CancelledError
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from ..contracts import Place
 from ..util import parse_time, to_utc, utcnow
@@ -72,6 +75,272 @@ class CacheResult:
 
     def json(self) -> Any:
         return json.loads(self.text)
+
+
+
+# ---------------------------------------------------------------------------
+# v0.3.0: per-source TTLs, retry/backoff policy and cancellable worker pool
+# ---------------------------------------------------------------------------
+DEFAULT_SOURCE_TTLS: dict[str, float] = {
+    "weather": 600.0,
+    "forecast": 600.0,
+    "observation": 300.0,
+    "alerts": 120.0,
+    "radar": 300.0,
+    "radar_tiles": 600.0,
+    "basemap": 7 * 24 * 3600.0,
+    "spc": 300.0,
+    "afd": 900.0,
+    "satellite": 300.0,
+    "mrms": 120.0,
+    "geocoding": 24 * 3600.0,
+}
+
+
+def ttl_for_source(source: str, default: float = 900.0) -> float:
+    """Return the cache TTL for a named source (seconds)."""
+    return float(DEFAULT_SOURCE_TTLS.get(str(source or "").strip().lower(), default))
+
+
+@dataclass
+class SourcePolicy:
+    """Retry/backoff policy for one HTTP source."""
+
+    ttl: float = 900.0
+    max_retries: int = 2
+    backoff_base: float = 0.25
+    backoff_cap: float = 4.0
+    timeout: float = 10.0
+    retry_statuses: tuple[int, ...] = (429, 500, 502, 503, 504)
+
+
+# Source policies used by providers. Tests can pass a custom policy.
+SOURCE_POLICIES: dict[str, SourcePolicy] = {
+    "nws": SourcePolicy(ttl=ttl_for_source("weather"), max_retries=2),
+    "radar": SourcePolicy(ttl=ttl_for_source("radar"), max_retries=1),
+    "satellite": SourcePolicy(ttl=ttl_for_source("satellite"), max_retries=1),
+    "mrms": SourcePolicy(ttl=ttl_for_source("mrms"), max_retries=1),
+    "spc": SourcePolicy(ttl=ttl_for_source("spc"), max_retries=1),
+}
+
+
+def backoff_delay(attempt: int, *, base: float = 0.25, cap: float = 4.0,
+                  retry_after: str | None = None) -> float:
+    """Bounded exponential backoff, honouring a numeric Retry-After header."""
+    delay = min(float(cap), float(base) * (2 ** max(0, int(attempt))))
+    if retry_after:
+        try:
+            ra = float(str(retry_after).strip())
+            if ra >= 0:
+                delay = min(float(cap), ra)
+        except (TypeError, ValueError):
+            pass
+    return max(0.0, delay)
+
+
+class CancelledTask(RuntimeError):
+    """Raised when a background task is cancelled before it starts/results."""
+
+
+class CancelToken:
+    """Cooperative cancellation token shared by background workers."""
+
+    def __init__(self) -> None:
+        self._event = threading.Event()
+
+    def cancel(self) -> None:
+        self._event.set()
+
+    @property
+    def cancelled(self) -> bool:
+        return self._event.is_set()
+
+    def is_cancelled(self) -> bool:
+        return self._event.is_set()
+
+    def raise_if_cancelled(self) -> None:
+        if self._event.is_set():
+            raise CancelledTask("Task cancelled")
+
+    def wait(self, timeout: float | None = None) -> bool:
+        """Wait up to ``timeout`` seconds; returns True when cancelled."""
+        return self._event.wait(timeout)
+
+    def sleep(self, seconds: float) -> bool:
+        """Cancellable sleep. Returns True when cancelled during the wait."""
+        return self._event.wait(max(0.0, float(seconds)))
+
+
+class TaskHandle:
+    """Handle for one submitted background job (cancellable + timed result)."""
+
+    def __init__(self, future: Future, token: CancelToken, key: str = ""):
+        self.future = future
+        self.token = token
+        self.key = key
+
+    def cancel(self) -> bool:
+        self.token.cancel()
+        return self.future.cancel()
+
+    def done(self) -> bool:
+        return self.future.done()
+
+    def result(self, timeout: float | None = None) -> Any:
+        try:
+            value = self.future.result(timeout=timeout)
+        except _CancelledError as exc:
+            raise CancelledTask("Task cancelled") from exc
+        self.token.raise_if_cancelled()
+        return value
+
+    def exception(self, timeout: float | None = None) -> BaseException | None:
+        return self.future.exception(timeout=timeout)
+
+
+class BackgroundWorkerPool:
+    """Small cancellable thread pool for cache/network jobs.
+
+    No Qt dependency. Jobs receive no UI objects; callers bridge results back
+    to the UI thread. Jobs are deduplicated by an optional ``key`` while one
+    with the same key is still running. Bounded to ``max_workers`` threads.
+    """
+
+    def __init__(self, max_workers: int = 4, *, name: str = "mist-worker"):
+        self.max_workers = max(1, int(max_workers))
+        self._name = name
+        self._executor = ThreadPoolExecutor(max_workers=self.max_workers, thread_name_prefix=name)
+        self._lock = threading.RLock()
+        self._handles: dict[str, TaskHandle] = {}
+        self._closed = False
+
+    def submit(
+        self,
+        fn: Callable[..., Any],
+        *args: Any,
+        key: str = "",
+        timeout: float | None = None,
+        token: CancelToken | None = None,
+        **kwargs: Any,
+    ) -> TaskHandle:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("BackgroundWorkerPool is shut down")
+            if key:
+                existing = self._handles.get(key)
+                if existing is not None and not existing.done():
+                    return existing
+            cancel_token = token or CancelToken()
+
+            def _run() -> Any:
+                cancel_token.raise_if_cancelled()
+                return fn(*args, **kwargs)
+
+            future = self._executor.submit(_run)
+            handle = TaskHandle(future, cancel_token, key=key)
+            if key:
+                self._handles[key] = handle
+                future.add_done_callback(lambda _f, k=key, h=handle: self._forget(k, h))
+            return handle
+
+    def _forget(self, key: str, handle: TaskHandle) -> None:
+        with self._lock:
+            if self._handles.get(key) is handle:
+                self._handles.pop(key, None)
+
+    def run(self, fn: Callable[..., Any], *args: Any, timeout: float | None = None,
+            key: str = "", token: CancelToken | None = None, **kwargs: Any) -> Any:
+        """Submit and wait for a result (with optional timeout)."""
+        handle = self.submit(fn, *args, key=key, timeout=timeout, token=token, **kwargs)
+        try:
+            return handle.result(timeout=timeout)
+        except TimeoutError:
+            handle.cancel()
+            raise TimeoutError(f"Background task timed out after {timeout}s") from None
+
+    def cancel(self, key: str) -> bool:
+        with self._lock:
+            handle = self._handles.get(key)
+        if handle is None:
+            return False
+        return handle.cancel()
+
+    def cancel_all(self) -> int:
+        with self._lock:
+            handles = list(self._handles.values())
+        n = 0
+        for h in handles:
+            if h.cancel():
+                n += 1
+            else:
+                h.token.cancel()
+                n += 1
+        return n
+
+    def active_count(self) -> int:
+        with self._lock:
+            return sum(1 for h in self._handles.values() if not h.done())
+
+    def shutdown(self, wait: bool = False) -> None:
+        with self._lock:
+            self._closed = True
+            for h in self._handles.values():
+                h.token.cancel()
+            self._handles.clear()
+        self._executor.shutdown(wait=wait, cancel_futures=True)
+
+
+_DEFAULT_POOL: BackgroundWorkerPool | None = None
+_DEFAULT_POOL_LOCK = threading.Lock()
+
+
+def get_worker_pool() -> BackgroundWorkerPool:
+    """Return the process-wide cache/network worker pool (lazily created)."""
+    global _DEFAULT_POOL
+    with _DEFAULT_POOL_LOCK:
+        if _DEFAULT_POOL is None:
+            _DEFAULT_POOL = BackgroundWorkerPool(max_workers=4, name="mist-cache-worker")
+        return _DEFAULT_POOL
+
+
+def prune_cache_dir(
+    root: str | Path,
+    *,
+    max_files: int = 256,
+    max_bytes: int = 64 * 1024 * 1024,
+    pattern: str = "*",
+) -> int:
+    """LRU-evict files under ``root`` to stay inside count/byte bounds."""
+    base = Path(root)
+    if not base.is_dir():
+        return 0
+    entries: list[tuple[float, float, Path, int]] = []
+    total = 0
+    try:
+        candidates = [p for p in base.rglob(pattern) if p.is_file()]
+    except OSError:
+        return 0
+    for path in candidates:
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        entries.append((st.st_mtime, st.st_atime, path, int(st.st_size)))
+        total += int(st.st_size)
+    if len(entries) <= max_files and total <= max_bytes:
+        return 0
+    entries.sort(key=lambda item: (item[0], item[1]))
+    removed = 0
+    for _m, _a, path, size in entries:
+        if len(entries) - removed <= max_files and total <= max_bytes:
+            break
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            continue
+        removed += 1
+        total -= size
+    return removed
 
 
 class MistCache:
@@ -254,6 +523,11 @@ class MistCache:
         now: datetime | None = None,
         timeout: float = 10.0,
         params: dict[str, Any] | None = None,
+        source: str = "",
+        policy: SourcePolicy | None = None,
+        max_retries: int | None = None,
+        sleeper: Callable[[float], None] | None = None,
+        cancel_token: CancelToken | None = None,
     ) -> CacheResult:
         """Conditional HTTP GET with disk body cache, TTL metadata and stale fallback.
 
@@ -262,6 +536,15 @@ class MistCache:
         cached body with ``stale=True`` and the original fetch timestamp.
         """
         stamp = to_utc(now or utcnow())
+        if policy is None and source:
+            policy = SOURCE_POLICIES.get(source.lower())
+        retries = policy.max_retries if policy is not None and max_retries is None else int(max_retries or 0)
+        backoff_base = policy.backoff_base if policy is not None else 0.25
+        backoff_cap = policy.backoff_cap if policy is not None else 4.0
+        retry_statuses = policy.retry_statuses if policy is not None else (429, 500, 502, 503, 504)
+        pause = sleeper or time.sleep
+        if policy is not None and ttl == 900.0 and not source:
+            ttl = policy.ttl
         row = self._http_row(key)
         body: bytes | None = None
         if row is not None:
@@ -305,8 +588,29 @@ class MistCache:
 
         error = ""
         try:
-            response = sess.get(url, headers=req_headers, timeout=timeout, params=params)
-            status = int(getattr(response, "status_code", 200))
+            response = None
+            status = 0
+            for attempt in range(retries + 1):
+                if cancel_token is not None:
+                    cancel_token.raise_if_cancelled()
+                response = sess.get(url, headers=req_headers, timeout=timeout, params=params)
+                status = int(getattr(response, "status_code", 200))
+                if status in retry_statuses and attempt < retries:
+                    resp_headers = getattr(response, "headers", None) or {}
+                    retry_after = None
+                    try:
+                        retry_after = resp_headers.get("Retry-After") or resp_headers.get("retry-after")
+                    except Exception:
+                        retry_after = None
+                    delay = backoff_delay(attempt, base=backoff_base, cap=backoff_cap, retry_after=retry_after)
+                    if delay > 0:
+                        if cancel_token is not None:
+                            if cancel_token.sleep(delay):
+                                raise CancelledTask("Task cancelled")
+                        else:
+                            pause(delay)
+                    continue
+                break
             if status == 304 and body is not None and row is not None:
                 with self._lock, self._connection() as conn:
                     conn.execute("UPDATE http_cache SET fetched_at = ? WHERE key = ?", (stamp.isoformat(), key))
@@ -358,6 +662,14 @@ class MistCache:
                 self._prune_http_cache()
                 return _cached_result(stale=False, from_cache=False, status=status)
             error = f"HTTP {status} from {url}"
+        except CancelledTask:
+            try:
+                if owns_session and sess is not None:
+                    sess.close()
+            except Exception:
+                pass
+            return CacheResult(key=key, url=url, body=body, fetched_at=fetched_at, stale=True,
+                               from_cache=body is not None, status=0, error="Cancelled")
         except Exception as exc:  # noqa: BLE001 - network and fake-session errors
             error = f"{type(exc).__name__}: {exc}"
         finally:

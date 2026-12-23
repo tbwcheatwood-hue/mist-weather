@@ -76,6 +76,16 @@ _WEEKLY_RE = re.compile(
     r"|\bweekly severe weather\b",
     re.I,
 )
+_WARNING_CLAIM_RE = re.compile(
+    r"\b(tornado|severe thunderstorm|flash flood) warning(s)?\b"
+    r"|\b(tornado|flash flood) emergency\b|\bparticularly dangerous situation\b"
+    r"|\bwarning (is |has been )?(now )?(issued|in effect|active)\b",
+    re.I,
+)
+_RADAR_TERM_RE = re.compile(
+    r"\b(?:dbz|vil|mesh|gate[- ]to[- ]gate shear|lightning jump|echo top|correlation coefficient|cc drop)\b",
+    re.I,
+)
 _OPENAI_COMPATIBLE_PROVIDERS = {"lm_studio", "llama_server", "vllm", "openai_compatible"}
 _PROVIDER_ALIASES = {
     "lmstudio": "lm_studio",
@@ -319,6 +329,7 @@ def validate_model_answer(
     current_label: str = "",
     required_numbers: set[str] | None = None,
     required_facts: list[tuple[int, str, str]] | None = None,
+    radar_grounded: bool | None = None,
 ) -> tuple[str, str, list[Citation]]:
     """Validate a model's rephrasing against the deterministic draft.
 
@@ -356,6 +367,21 @@ def validate_model_answer(
             citations.append(by_id[cid])
 
     combined = f"{headline}\n{explanation}"
+    draft_lower = f"{draft.headline}\n{draft.text}".lower()
+    combined_lower = combined.lower()
+    # Never let a model invent a warning or escalation that the validated data does not contain.
+    for match in _WARNING_CLAIM_RE.finditer(combined_lower):
+        claim = match.group(0)
+        if claim not in draft_lower:
+            raise ValueError(
+                "Model stated a warning or hazard claim that is not in the validated data."
+            )
+    # Radar metric claims are only allowed when live radar data is fresh and grounded.
+    if radar_grounded is False and _RADAR_TERM_RE.search(combined_lower):
+        if not _RADAR_TERM_RE.search(draft_lower):
+            raise ValueError(
+                "Model stated radar metric values while the radar feed is stale or offline."
+            )
     allowed = extract_numbers(draft.headline) | extract_numbers(draft.text)
     invented = sorted(extract_numbers(combined) - allowed)
     if invented:
@@ -438,6 +464,14 @@ class WeatherDesk:
             lightning_count=int(getattr(request, "lightning_count", 0) or 0),
             preset=request.preset,
             app_mode=request.app_mode,
+            watch_impacts=list(getattr(request, "watch_impacts", None) or []),
+            spc_outlooks=list(getattr(request, "spc_outlooks", None) or []),
+            spc_mds=list(getattr(request, "spc_mds", None) or []),
+            spc_watches=list(getattr(request, "spc_watches", None) or []),
+            spc_lsrs=list(getattr(request, "spc_lsrs", None) or []),
+            afd=getattr(request, "afd", None),
+            radar_status=getattr(request, "radar_status", None),
+            feed_status=getattr(request, "feed_status", None),
         )
 
     @staticmethod
@@ -556,6 +590,7 @@ class WeatherDesk:
             headline, explanation, citations = validate_model_answer(
                 raw, draft, known_places=request.known_places, current_label=current_label,
                 required_numbers=required_numbers, required_facts=required_facts,
+                radar_grounded=self._radar_grounded(request, tools),
             )
         except AdapterCancelled as exc:
             return replace(
@@ -592,6 +627,13 @@ class WeatherDesk:
             raw_model_text=raw,
             elapsed_ms=_ms(start),
         )
+
+    @staticmethod
+    def _radar_grounded(request: DeskRequest, tools: WeatherTools) -> bool:
+        """Whether radar feed claims are grounded in fresh live data."""
+        if str(getattr(request, "app_mode", "live")).lower() in {"replay", "demo"}:
+            return False
+        return tools._radar_grounded()
 
     def _validation_extras(self, request: DeskRequest, draft: DeskAnswer):
         current_label = request.snapshot.location.label if request.snapshot is not None else ""
@@ -711,6 +753,7 @@ class WeatherDesk:
             headline, explanation, citations = validate_model_answer(
                 raw, draft, known_places=request.known_places, current_label=current_label,
                 required_numbers=required_numbers, required_facts=required_facts,
+                radar_grounded=self._radar_grounded(request, tools),
             )
         except AdapterCancelled as exc:
             return failed(f"Model response cancelled; showing the deterministic answer. ({exc})")

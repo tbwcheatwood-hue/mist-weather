@@ -69,6 +69,8 @@ TTL = {
     "obs": 10 * 60,
     "stations": 24 * 3600,
     "alerts": 2 * 60,
+    "afd_list": 15 * 60,
+    "afd": 30 * 60,
 }
 MAX_CACHE_PER_KIND = 96
 MAX_RETRY_AFTER_SECONDS = 2.0
@@ -356,6 +358,27 @@ def _validate_periods(data: Any) -> None:
         raise FeedError("forecast response has no periods list")
     if len(props["periods"]) == 0:
         raise FeedError("forecast response returned no periods")
+
+
+def parse_afd_payload(payload: Any, *, office: str = "") -> dict[str, Any]:
+    """Normalize an NWS product payload for one Area Forecast Discussion."""
+    if not isinstance(payload, dict):
+        return {"office": office, "state": "unavailable", "detail": "Invalid AFD payload", "text": ""}
+    text = str(payload.get("productText") or "").strip()
+    if not text:
+        return {"office": office, "state": "unavailable", "detail": "AFD has no product text", "text": ""}
+    return {
+        "office": str(payload.get("issuingOffice") or office or "").strip().upper(),
+        "product_id": str(payload.get("id") or ""),
+        "title": str(payload.get("productName") or "Area Forecast Discussion"),
+        "issued": str(payload.get("issuanceTime") or payload.get("issueTime") or ""),
+        "text": text,
+        "url": f"{NWS_API}/products/{payload.get('id')}" if payload.get("id") else "",
+        "state": "fresh",
+        "detail": "",
+        "fetched_at": None,
+        "stale": False,
+    }
 
 
 def _validate_alerts(data: Any) -> None:
@@ -650,6 +673,91 @@ class NWSProvider:
             return feed
         except FeedError as exc:
             return unavailable_alert_feed(str(exc), fetched_at=now, url=url, coverage=coverage)
+
+    # ---- nearest-WFO Area Forecast Discussion --------------------------
+    def _forecast_office(self, place: Place, now: datetime, offline: bool) -> str:
+        """Resolve the NWS Weather Forecast Office (CWA) for a place."""
+        points = self._resolve_points(place, now, offline).payload
+        if isinstance(points, dict):
+            for key in ("forecastOffice", "cwa", "gridId"):
+                value = str(points.get(key) or "").strip().upper()
+                if value:
+                    return value
+            grid_url = str(points.get("forecastGridData") or points.get("forecastHourly") or "")
+            parts = [p for p in grid_url.split("/") if p]
+            if "gridpoints" in parts:
+                idx = parts.index("gridpoints")
+                if idx + 1 < len(parts):
+                    return parts[idx + 1].upper()
+        raise FeedError("NWS points response has no forecast office")
+
+    def fetch_afd(
+        self,
+        place: Place,
+        *,
+        office: str | None = None,
+        offline: bool | None = None,
+    ) -> dict[str, Any]:
+        """Fetch and cache the latest Area Forecast Discussion for the nearest WFO.
+
+        Returns a plain dict with keys office, product_id, title, issued, text,
+        url, state (fresh|stale|unavailable), detail, fetched_at. Failures are
+        explicit and never fabricate discussion text.
+        """
+        now = to_utc(self.now_fn())
+        off = self.offline if offline is None else bool(offline)
+        if place.sample:
+            return {"office": "", "product_id": "", "title": "Area Forecast Discussion", "issued": "",
+                    "text": "", "url": "", "state": "unavailable", "stale": False,
+                    "detail": "Sample place has no NWS forecast office", "fetched_at": None}
+        try:
+            cwa = (office or self._forecast_office(place, now, off)).strip().upper()
+        except FeedError as exc:
+            return {"office": "", "product_id": "", "title": "Area Forecast Discussion", "issued": "",
+                    "text": "", "url": "", "state": "unavailable", "stale": False,
+                    "detail": str(exc), "fetched_at": None}
+        list_url = f"{NWS_API}/products/types/AFD/locations/{cwa}"
+        list_key = f"nws:afd-list:{cwa}"
+        try:
+            listed = self._cached_json(list_url, list_key, "afd_list", TTL["afd_list"], now, off,
+                                       validate=None)
+        except FeedError as exc:
+            return {"office": cwa, "product_id": "", "title": "Area Forecast Discussion", "issued": "",
+                    "text": "", "url": "", "state": "unavailable", "stale": False,
+                    "detail": str(exc), "fetched_at": None}
+        graph = []
+        if isinstance(listed.payload, dict):
+            graph = listed.payload.get("@graph") or listed.payload.get("products") or listed.payload.get("graph") or []
+        latest: dict[str, Any] | None = None
+        if isinstance(graph, list):
+            candidates = [g for g in graph if isinstance(g, dict) and g.get("id")]
+            candidates.sort(key=lambda g: str(g.get("issuanceTime") or g.get("issued") or ""), reverse=True)
+            latest = candidates[0] if candidates else None
+        if latest is None:
+            return {"office": cwa, "product_id": "", "title": "Area Forecast Discussion", "issued": "",
+                    "text": "", "url": "", "state": "unavailable", "stale": bool(listed.stale),
+                    "detail": "No AFD products listed for this office",
+                    "fetched_at": listed.entry.fetched_at if listed.entry else None}
+        product_id = str(latest.get("id") or "")
+        detail_url = f"{NWS_API}/products/{product_id}"
+        try:
+            detail = self._cached_json(detail_url, f"nws:afd:{product_id}", "afd", TTL["afd"], now, off)
+        except FeedError as exc:
+            return {"office": cwa, "product_id": product_id, "title": "Area Forecast Discussion",
+                    "issued": str(latest.get("issuanceTime") or latest.get("issued") or ""),
+                    "text": "", "url": detail_url, "state": "unavailable", "stale": False,
+                    "detail": str(exc), "fetched_at": None}
+        result = parse_afd_payload(detail.payload, office=cwa)
+        if not result.get("issued"):
+            result["issued"] = str(latest.get("issuanceTime") or latest.get("issued") or "")
+        if detail.stale or listed.stale:
+            result["state"] = "stale"
+            result["stale"] = True
+            result["detail"] = detail.error or listed.error or "cached AFD"
+        result["fetched_at"] = detail.entry.fetched_at if detail.entry else None
+        if not result.get("url"):
+            result["url"] = detail_url
+        return result
 
     # ---- public API ----------------------------------------------------
     def fetch_alerts(self, place: Place, offline: bool | None = None) -> AlertFeed:

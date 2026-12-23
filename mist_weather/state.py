@@ -22,16 +22,27 @@ from .contracts import (
     AppConfig,
     AppMode,
     DerivedVolume,
+    AmbientLayerState,
+    ChunkAssemblyState,
     LightningStrike,
     OfficialAlert,
     Place,
+    RadarProduct,
     RadarSite,
+    RhiSlice,
+    RhiTransect,
     SavedLocation,
     SpcLocationRisk,
+    SpcLsr,
+    SpcMesoDiscussion,
+    SpcOutlookDay,
     SpcOutlookPolygon,
+    SpcWatch,
+    SplitPaneState,
     StormCellTrack,
     SupplementalMetrics,
     TimelineCursor,
+    WatchImpact,
     WeatherSnapshot,
     default_ai_base_url,
     normalize_ai_provider,
@@ -124,6 +135,12 @@ class AppState(QObject):
     stormCellsChanged = Signal()
     lightningChanged = Signal()
     spcChanged = Signal()
+    rhiTransectChanged = Signal(object)
+    rhiSliceChanged = Signal(object)
+    splitPaneChanged = Signal()
+    chunkStateChanged = Signal()
+    ambientChanged = Signal()
+    watchImpactsChanged = Signal()
     alertHistoryChanged = Signal()
     autoLocationChanged = Signal()
     # Internal: worker completions are emitted from pool threads and delivered
@@ -236,6 +253,26 @@ class AppState(QObject):
         self.spc_day = 1
         self.spc_product = "cat"
         self.spc_status = "Not fetched"
+        self.spc_outlooks: list[SpcOutlookDay] = []
+        self.spc_mds: list[SpcMesoDiscussion] = []
+        self.spc_watches: list[SpcWatch] = []
+        self.spc_lsrs: list[SpcLsr] = []
+        self.afd: dict | None = None
+        self.watch_impacts: list[WatchImpact] = []
+        # Radar Room / Storm Lab shared state.
+        self.radar_product: RadarProduct = RadarProduct.from_value(getattr(self.config, "radar_product", "REF"))
+        self.split_pane = SplitPaneState(
+            enabled=bool(getattr(self.config, "split_pane_enabled", False)),
+            left_product=str(getattr(self.config, "split_left_product", "REF") or "REF"),
+            right_product=str(getattr(self.config, "split_right_product", "SRV") or "SRV"),
+        )
+        self.rhi_transect: RhiTransect | None = None
+        self.rhi_slice: RhiSlice | None = None
+        self.chunk_state = ChunkAssemblyState()
+        self.ambient = AmbientLayerState()
+        self.ambient.satellite.layer = str(getattr(self.config, "satellite_layer", "none") or "none")
+        self.ambient.satellite.bucket = "noaa-goes19"
+        self.ambient.mrms.enabled = bool(getattr(self.config, "mrms_enabled", True))
         self._spc_token = 0
         self._spc_place_id = ""
         self._cell_tracker: Any | None = None
@@ -522,7 +559,22 @@ class AppState(QObject):
             day1 = provider.fetch_layer(1, "cat")
             probs = {prod: provider.fetch_layer(1, prod) for prod in ("torn", "hail", "wind")}
             day2 = provider.fetch_layer(2, "cat")
-            return day1, probs, day2
+            extras: dict[str, Any] = {}
+            try:
+                extras = {
+                    "outlooks": provider.fetch_all_outlooks(offline=offline),
+                    "mds": provider.fetch_mesoscale_discussions(offline=offline),
+                    "watches": provider.fetch_watches(offline=offline),
+                    "lsrs": provider.fetch_local_storm_reports(offline=offline),
+                }
+            except Exception:
+                extras = {}
+            afd = None
+            try:
+                afd = NWSProvider(cache=cache, offline=offline).fetch_afd(place, offline=offline)
+            except Exception:
+                afd = None
+            return day1, probs, day2, extras, afd
 
         def done(result):
             if token != self._spc_token or self._tactical_shutdown:
@@ -530,7 +582,7 @@ class AppState(QObject):
             if place is not self.place or place.id != self.place.id:
                 return
             from .providers.spc import location_risk
-            day1, probs, day2 = result
+            day1, probs, day2, extras, afd = result
             self.spc_polygons = list(day1 or [])
             self.spc_day = 1
             self.spc_product = "cat"
@@ -544,7 +596,14 @@ class AppState(QObject):
                 risk = SpcLocationRisk()
             self.spc_location_risk = risk if (risk.day1_label or risk.day2_label or risk.active_prob_tags) else None
             self.spc_risk = self.spc_location_risk
-            self.spc_status = "ok" if (self.spc_polygons or self.spc_location_risk) else "unavailable"
+            if extras:
+                self.spc_outlooks = list(extras.get("outlooks") or [])
+                self.spc_mds = list(extras.get("mds") or [])
+                self.spc_watches = list(extras.get("watches") or [])
+                self.spc_lsrs = list(extras.get("lsrs") or [])
+            if isinstance(afd, dict):
+                self.afd = afd
+            self.spc_status = "ok" if (self.spc_polygons or self.spc_location_risk or self.spc_mds or self.spc_watches) else "unavailable"
             self.spcChanged.emit()
 
         def failed(message):
@@ -643,7 +702,15 @@ class AppState(QObject):
                      round(float(c.centroid_lon or 0), 3)) for c in cells)
         old = tuple((c.cell_id, round(float(c.peak_dbz or 0), 1), round(float(c.centroid_lat or 0), 3),
                      round(float(c.centroid_lon or 0), 3)) for c in self.storm_cells)
+        old = tuple((c.cell_id, round(float(c.peak_dbz or 0), 1), round(float(c.centroid_lat or 0), 3),
+                     round(float(c.centroid_lon or 0), 3)) for c in self.storm_cells)
         self.storm_cells = cells
+        try:
+            from .radar.storm_cells import compute_watch_impacts
+            self.watch_impacts = list(compute_watch_impacts(cells, self.saved_locations) or [])
+            self.watchImpactsChanged.emit()
+        except Exception:
+            pass
         if sig != old:
             self.stormCellsChanged.emit()
 
@@ -1393,6 +1460,13 @@ class AppState(QObject):
             lightning_count=lightning_count,
             alert_history=list(self.alert_history),
             spc_polygons=list(self.spc_polygons),
+            watch_impacts=list(getattr(self, "watch_impacts", []) or []),
+            spc_outlooks=list(getattr(self, "spc_outlooks", []) or []),
+            spc_mds=list(getattr(self, "spc_mds", []) or []),
+            spc_watches=list(getattr(self, "spc_watches", []) or []),
+            spc_lsrs=list(getattr(self, "spc_lsrs", []) or []),
+            afd=getattr(self, "afd", None),
+            radar_status=self.radar_feed_status(),
             app_mode=self.app_mode.value,
             preset=preset,
             ai_base_url=self._ai_base_url(provider),
@@ -1666,6 +1740,86 @@ class AppState(QObject):
             return
         self.presentation = enabled
         self.presentationChanged.emit(enabled)
+
+    # ---- Radar Room / Storm Lab shared state -----------------------------
+    def set_radar_product(self, product) -> None:
+        prod = RadarProduct.from_value(product)
+        self.radar_product = prod
+        self.config.radar_product = prod.value
+        try:
+            self._persist_config(emit=False)
+        except Exception:
+            pass
+        self.settingsChanged.emit()
+
+    def set_rhi_transect(self, transect: RhiTransect | None) -> None:
+        if transect is not None and not isinstance(transect, RhiTransect):
+            try:
+                transect = RhiTransect(**transect)
+            except Exception:
+                return
+        self.rhi_transect = transect
+        if transect is None:
+            self.rhi_slice = None
+            self.rhiSliceChanged.emit(None)
+        self.rhiTransectChanged.emit(transect)
+
+    def set_rhi_slice(self, slice_data: RhiSlice | None) -> None:
+        self.rhi_slice = slice_data
+        self.rhiSliceChanged.emit(slice_data)
+
+    def set_split_pane(self, enabled: bool = False, left: str = "REF", right: str = "SRV", preset: str = "") -> None:
+        self.split_pane.enabled = bool(enabled)
+        self.split_pane.left_product = str(left or "REF")
+        self.split_pane.right_product = str(right or "SRV")
+        self.split_pane.preset = str(preset or "")
+        self.config.split_pane_enabled = self.split_pane.enabled
+        self.config.split_left_product = self.split_pane.left_product
+        self.config.split_right_product = self.split_pane.right_product
+        try:
+            self._persist_config(emit=False)
+        except Exception:
+            pass
+        self.splitPaneChanged.emit()
+
+    def set_chunk_state(self, state: ChunkAssemblyState) -> None:
+        self.chunk_state = state
+        self.chunkStateChanged.emit()
+
+    def set_ambient(self, ambient: AmbientLayerState) -> None:
+        self.ambient = ambient
+        self.ambientChanged.emit()
+
+    def radar_feed_status(self) -> dict:
+        """Feed health for AI tools; never claims live data when offline/replay."""
+        volume = getattr(self, "live_volume", None)
+        state = "fresh"
+        scan_time = None
+        station = ""
+        if self.app_mode != AppMode.LIVE or self.offline:
+            state = "offline"
+        elif volume is None:
+            state = "unavailable"
+        else:
+            vol = getattr(volume, "volume", volume)
+            scan_time = getattr(volume, "scan_time", None) or getattr(getattr(vol, "scan", None), "scan_time", None)
+            station = getattr(volume, "station_id", "") or getattr(getattr(vol, "scan", None), "station", "")
+            if scan_time is not None:
+                age_s = max(0.0, (utcnow() - scan_time).total_seconds())
+                if age_s > 900:
+                    state = "stale"
+            else:
+                state = "stale"
+        return {
+            "state": state,
+            "available": state in {"fresh", "stale"},
+            "stale": state == "stale",
+            "offline": self.offline or self.app_mode != AppMode.LIVE,
+            "station": station,
+            "scan_time": scan_time.isoformat() if scan_time else None,
+            "detail": self.live_volume_status or "Live radar has not been fetched.",
+            "source": "NOAA NEXRAD Level II",
+        }
 
     def set_setting(self, key: str, value) -> None:
         if key == "reduce_motion":

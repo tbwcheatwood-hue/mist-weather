@@ -464,6 +464,12 @@ class TodayWorkspace(QWidget):
         self.refresh_btn.setAccessibleName("Refresh weather")
         h.addWidget(self.refresh_btn)
 
+        self.severe_badge = QLabel("SPC — · CELL — · RADAR —")
+        self.severe_badge.setObjectName("todaySevereBadge")
+        self.severe_badge.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 10px; font-weight: 600;")
+        self.severe_badge.setToolTip("Severe status: SPC Day 1 risk · nearest tracked cell ETA · live radar feed age")
+        h.addWidget(self.severe_badge)
+
         self.mode_pill = Pill("LOADING", "muted")
         self.mode_pill.setObjectName("modePill")
         h.addWidget(self.mode_pill)
@@ -779,6 +785,15 @@ class TodayWorkspace(QWidget):
             self.spc_pill.set_risk(self._spc_risk)
         if self.cell_pill is not None:
             self.cell_pill.set_cell(self._approaching_cell)
+        badge = getattr(self, "severe_badge", None)
+        if badge is not None:
+            try:
+                from .severe_status import severe_status_text
+                text = severe_status_text(self.state)
+            except Exception:
+                text = "SPC — · CELL — · RADAR —"
+            badge.setText(text)
+            badge.setToolTip("Severe status: " + text)
 
     # ---- compact telemetry rail mode ----------------------------------
     def _build_compact(self, snapshot: WeatherSnapshot, sample: bool, replay_mode: bool) -> None:

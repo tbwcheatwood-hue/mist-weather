@@ -190,6 +190,56 @@ _SPECS: list[dict] = [
             "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_watchlist_impacts",
+            "description": (
+                "Read storm-cell ETA and closest-approach impacts for saved watch-list places. "
+                "Read-only; reports unavailable when no tracker data exists."
+            ),
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_spc_severe_overlays",
+            "description": (
+                "Read SPC Day 1-3 outlook polygons, Mesoscale Discussions, watches and Local Storm "
+                "Reports when loaded. Read-only; never invents polygons or reports."
+            ),
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_afd_excerpt",
+            "description": "Read a bounded excerpt of the nearest WFO Area Forecast Discussion when cached. Read-only.",
+            "parameters": {
+                "type": "object",
+                "properties": {"max_chars": {"type": "integer", "minimum": 100, "maximum": 4000, "default": 1200}},
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_radar_feed_status",
+            "description": "Read radar feed freshness, station, scan time and offline/stale status. Never invents feed health.",
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_spc_and_afd_summary",
+            "description": "Read a combined summary of SPC outlooks, discussions, storm reports and the latest AFD excerpt. Read-only.",
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+    },
 ]
 
 
@@ -231,6 +281,11 @@ class WeatherTools:
         "get_tracked_storm_cells",
         "get_spc_outlook",
         "get_weekly_severe_summary",
+        "get_watchlist_impacts",
+        "get_spc_severe_overlays",
+        "get_afd_excerpt",
+        "get_radar_feed_status",
+        "get_spc_and_afd_summary",
     }
 
     def __init__(
@@ -253,6 +308,14 @@ class WeatherTools:
         lightning_count: int = 0,
         preset: DryWindowPreset | None = None,
         app_mode: str = "live",
+        watch_impacts: list[Any] | None = None,
+        spc_outlooks: list[Any] | None = None,
+        spc_mds: list[Any] | None = None,
+        spc_watches: list[Any] | None = None,
+        spc_lsrs: list[Any] | None = None,
+        afd: Any = None,
+        radar_status: dict | None = None,
+        feed_status: dict | None = None,
     ):
         self.snapshot = snapshot
         self.alerts = alerts
@@ -273,6 +336,14 @@ class WeatherTools:
         self.lightning_count = int(lightning_count or 0)
         self.preset = preset
         self.app_mode = str(app_mode or "live")
+        self.watch_impacts = list(watch_impacts or [])
+        self.spc_outlooks = list(spc_outlooks or [])
+        self.spc_mds = list(spc_mds or [])
+        self.spc_watches = list(spc_watches or [])
+        self.spc_lsrs = list(spc_lsrs or [])
+        self.afd = afd
+        self.radar_status = dict(radar_status) if isinstance(radar_status, dict) else None
+        self.feed_status = dict(feed_status) if isinstance(feed_status, dict) else None
         self.extra_specs: list[dict] = []
 
     def specs(self) -> list[dict]:
@@ -370,6 +441,16 @@ class WeatherTools:
                 return self.get_spc_outlook()
             if name == "get_weekly_severe_summary":
                 return self.get_weekly_severe_summary()
+            if name == "get_watchlist_impacts":
+                return self.get_watchlist_impacts()
+            if name == "get_spc_severe_overlays":
+                return self.get_spc_severe_overlays()
+            if name == "get_afd_excerpt":
+                return self.get_afd_excerpt(**args)
+            if name == "get_radar_feed_status":
+                return self.get_radar_feed_status()
+            if name == "get_spc_and_afd_summary":
+                return self.get_spc_and_afd_summary()
         except TypeError as exc:
             raise ToolError(f"Invalid arguments for {name}: {exc}") from exc
         raise ToolError(f"Unknown tool: {name!r}")
@@ -568,7 +649,7 @@ class WeatherTools:
             "cell_count": summary.get("cell_count"),
             "cells": summary.get("cells") or [],
             "nearest_cell": summary.get("nearest_cell"),
-            "source": summary.get("source", "NOAA NEXRAD / RainViewer"),
+            "source": summary.get("source", "NOAA NEXRAD / IEM"),
             "note": summary.get("note", ""),
         }
         tracked = self.get_tracked_storm_cells()
@@ -576,8 +657,41 @@ class WeatherTools:
             out["tracked_cells"] = tracked["cells"]
         return out
 
+    @staticmethod
+    def _obj_to_dict(obj: Any) -> dict:
+        if isinstance(obj, dict):
+            return dict(obj)
+        if hasattr(obj, "__dataclass_fields__"):
+            try:
+                return asdict(obj)
+            except Exception:  # noqa: BLE001 - defensive conversion
+                pass
+        out: dict[str, Any] = {}
+        for key in dir(obj):
+            if key.startswith("_"):
+                continue
+            try:
+                value = getattr(obj, key)
+            except Exception:  # noqa: BLE001
+                continue
+            if not callable(value):
+                out[key] = value
+        return out
+
+    def _radar_grounded(self) -> bool:
+        """True only when live radar data is present, fresh and not replay/offline."""
+        if str(self.app_mode).lower() in {"replay", "demo"}:
+            return False
+        summary = self.radar_summary
+        if isinstance(summary, dict) and summary:
+            return bool(summary.get("available", True)) and not bool(summary.get("stale", False))
+        if isinstance(self.radar_status, dict):
+            state = str(self.radar_status.get("state") or "").lower()
+            return state in {"fresh", "active", "ok"}
+        return False
+
     def get_tracked_storm_cells(self) -> dict:
-        """Tracked convective cells with motion vectors, cones and ETA (read-only)."""
+        """Tracked convective cells with motion, dual-pol metrics, cones and ETA."""
         out: list[dict] = []
         for cell in self.storm_cells:
             def pick(attr, default=None):
@@ -589,6 +703,27 @@ class WeatherTools:
                 continue
             eta = pick("eta_minutes")
             approach = pick("closest_approach_nm")
+            cones = []
+            for cone in (pick("impact_cones", None) or []):
+                if isinstance(cone, dict):
+                    cones.append({
+                        "lead_minutes": cone.get("lead_minutes"),
+                        "centroid_lat": cone.get("centroid_lat"),
+                        "centroid_lon": cone.get("centroid_lon"),
+                        "radius_km": cone.get("radius_km"),
+                        "polygon": [list(p) for p in (cone.get("polygon") or [])],
+                    })
+                elif hasattr(cone, "lead_minutes"):
+                    cones.append({
+                        "lead_minutes": getattr(cone, "lead_minutes", None),
+                        "centroid_lat": getattr(cone, "centroid_lat", None),
+                        "centroid_lon": getattr(cone, "centroid_lon", None),
+                        "radius_km": getattr(cone, "radius_km", None),
+                        "polygon": [list(p) for p in (getattr(cone, "polygon", None) or [])],
+                    })
+            impacts = []
+            for imp in (pick("watch_impacts", None) or []):
+                impacts.append(self._obj_to_dict(imp))
             out.append({
                 "cell_id": cid,
                 "centroid_lat": pick("centroid_lat"),
@@ -599,16 +734,217 @@ class WeatherTools:
                 "heading_deg": pick("heading_deg"),
                 "eta_minutes": float(eta) if isinstance(eta, (int, float)) else None,
                 "closest_approach_nm": float(approach) if isinstance(approach, (int, float)) else None,
+                "motion_u_kt": pick("motion_u_kt", 0.0),
+                "motion_v_kt": pick("motion_v_kt", 0.0),
+                "vil": pick("vil", 0.0),
+                "mesh_in": pick("mesh_in"),
+                "gate_to_gate_shear_kt": pick("gate_to_gate_shear_kt"),
+                "cc_drop": bool(pick("cc_drop", False)),
+                "min_cc": pick("min_cc"),
+                "lightning_jump_rate": pick("lightning_jump_rate", 0.0),
+                "lightning_jump_flag": bool(pick("lightning_jump_flag", False)),
+                "impact_cones": cones,
+                "watch_impacts": impacts,
+                "product_values": dict(pick("product_values", None) or {}),
             })
         disclosure = _mode_note(self.snapshot, self.app_mode)
+        grounded = self._radar_grounded()
         return {
             "available": bool(out),
             "count": len(out),
             "cells": out,
             "lightning_count": self.lightning_count,
+            "grounded": grounded,
+            "stale": not grounded,
             "reason": "" if out else "No tracked storm cells are available for the active radar volume.",
             "source": "MIST storm-cell tracker (NEXRAD reflectivity)",
             "disclosure": disclosure,
+        }
+
+    def get_watchlist_impacts(self) -> dict:
+        """ETA and closest-approach impacts for saved watch-list places."""
+        disclosure = _mode_note(self.snapshot, self.app_mode)
+        impacts: list[dict] = []
+        seen: set[tuple[str, str]] = set()
+
+        def add(item: Any) -> None:
+            data = self._obj_to_dict(item)
+            cid = str(data.get("cell_id") or "")
+            loc = str(data.get("location_id") or data.get("location_name") or "")
+            if not cid and not loc:
+                return
+            key = (cid, loc)
+            if key in seen:
+                return
+            seen.add(key)
+            eta = data.get("eta_minutes")
+            approach = data.get("closest_approach_km")
+            impacts.append({
+                "cell_id": cid,
+                "location_id": str(data.get("location_id") or ""),
+                "location_name": str(data.get("location_name") or loc),
+                "eta_minutes": float(eta) if isinstance(eta, (int, float)) else None,
+                "closest_approach_km": float(approach) if isinstance(approach, (int, float)) else None,
+                "bearing_deg": data.get("bearing_deg", 0.0),
+            })
+
+        for item in self.watch_impacts:
+            add(item)
+        for cell in self.storm_cells:
+            for imp in (getattr(cell, "watch_impacts", None) or []):
+                add(imp)
+        impacts.sort(key=lambda i: (i["eta_minutes"] is None, i["eta_minutes"] if i["eta_minutes"] is not None else 1e9))
+        grounded = self._radar_grounded()
+        return {
+            "available": bool(impacts),
+            "count": len(impacts),
+            "impacts": impacts,
+            "grounded": grounded,
+            "stale": not grounded,
+            "reason": "" if impacts else "No storm-cell watch-list impacts are computed for the active radar volume.",
+            "source": "MIST storm-cell tracker (ETA to saved places)",
+            "disclosure": disclosure,
+        }
+
+    def get_spc_severe_overlays(self) -> dict:
+        """SPC outlooks, MDs, watches and local storm reports currently loaded."""
+        disclosure = _mode_note(self.snapshot, self.app_mode)
+        days: list[dict] = []
+        for day in self.spc_outlooks:
+            data = self._obj_to_dict(day)
+            cats = []
+            for poly in (data.get("categories") or []):
+                pd = self._obj_to_dict(poly)
+                cats.append({
+                    "day": pd.get("day"), "product": pd.get("product"),
+                    "label": pd.get("label"), "risk_rank": pd.get("risk_rank"),
+                    "valid_utc": pd.get("valid_utc"), "expire_utc": pd.get("expire_utc"),
+                    "ring_count": len(pd.get("rings") or []),
+                })
+            probs = []
+            for poly in (data.get("probabilistic") or []):
+                pd = self._obj_to_dict(poly)
+                probs.append({
+                    "day": pd.get("day"), "product": pd.get("product"),
+                    "label": pd.get("label"), "risk_rank": pd.get("risk_rank"),
+                })
+            days.append({
+                "day": data.get("day"), "state": data.get("state"),
+                "valid_utc": data.get("valid_utc"),
+                "categories": cats, "probabilistic": probs,
+            })
+        mds = [self._obj_to_dict(m) for m in self.spc_mds]
+        watches = [self._obj_to_dict(w) for w in self.spc_watches]
+        lsrs = [self._obj_to_dict(r) for r in self.spc_lsrs]
+        # Do not leak large coordinate rings in the AI summary; keep counts and IDs.
+        for item in mds + watches:
+            item["ring_count"] = len(item.pop("rings", None) or [])
+        outlook = self.get_spc_outlook()
+        available = bool(days or mds or watches or lsrs or outlook.get("available"))
+        return {
+            "available": available,
+            "location_risk": outlook,
+            "outlook_days": days,
+            "mesoscale_discussions": mds,
+            "watches": watches,
+            "local_storm_reports": lsrs,
+            "counts": {
+                "outlook_days": len(days), "mesoscale_discussions": len(mds),
+                "watches": len(watches), "local_storm_reports": len(lsrs),
+            },
+            "reason": "" if available else "No SPC outlook, discussion, watch or storm report data is loaded.",
+            "source": "NOAA SPC / NWS (spc.noaa.gov)",
+            "disclosure": disclosure,
+        }
+
+    def get_afd_excerpt(self, max_chars: int = 1200) -> dict:
+        """Bounded excerpt of the nearest WFO Area Forecast Discussion when cached."""
+        disclosure = _mode_note(self.snapshot, self.app_mode)
+        limit = max(100, min(4000, int(max_chars)))
+        afd = self.afd
+        if isinstance(afd, str):
+            text = afd
+            meta: dict[str, Any] = {}
+        elif isinstance(afd, dict):
+            meta = dict(afd)
+            text = str(meta.get("text") or meta.get("excerpt") or "")
+        elif afd is not None:
+            meta = self._obj_to_dict(afd)
+            text = str(meta.get("text") or meta.get("excerpt") or "")
+        else:
+            meta, text = {}, ""
+        if not text.strip():
+            return {
+                "available": False,
+                "reason": "No Area Forecast Discussion is loaded for the nearest WFO.",
+                "source": "NWS Area Forecast Discussion",
+                "disclosure": disclosure,
+            }
+        excerpt = text.strip()[:limit]
+        return {
+            "available": True,
+            "wfo": meta.get("wfo") or meta.get("office") or "",
+            "office_name": meta.get("office_name") or meta.get("office") or "",
+            "issued": meta.get("issued") or meta.get("issued_utc") or "",
+            "product": meta.get("product") or "AFD",
+            "url": meta.get("url") or "",
+            "fetched_at": meta.get("fetched_at") or "",
+            "excerpt": excerpt,
+            "truncated": len(text.strip()) > len(excerpt),
+            "full_length": len(text.strip()),
+            "source": "NWS Area Forecast Discussion",
+            "disclosure": disclosure,
+        }
+
+    def get_radar_feed_status(self) -> dict:
+        """Radar feed health and staleness (never invents feed health)."""
+        disclosure = _mode_note(self.snapshot, self.app_mode)
+        summary = self.radar_summary if isinstance(self.radar_summary, dict) else {}
+        status = self.radar_status if isinstance(self.radar_status, dict) else {}
+        merged: dict[str, Any] = {**status, **summary}
+        available = bool(merged.get("available", False)) and str(merged.get("state", "fresh")).lower() not in {
+            "unavailable", "error", "offline",
+        }
+        stale = bool(merged.get("stale", False)) or str(merged.get("state", "")).lower() in {
+            "stale", "offline", "unavailable",
+        }
+        state_l = str(merged.get("state") or "").lower()
+        offline = (str(self.app_mode).lower() in {"replay", "demo"}
+                   or bool(merged.get("offline", False)) or state_l in {"offline", "unavailable"})
+        return {
+            "available": bool(merged) and available,
+            "state": merged.get("state") or ("fresh" if available and not stale else "unavailable"),
+            "stale": stale,
+            "offline": offline,
+            "station": merged.get("station") or merged.get("station_id") or "",
+            "scan_time": merged.get("scan_time") or "",
+            "age_seconds": merged.get("age_seconds"),
+            "source": merged.get("source") or "NOAA NEXRAD / IEM",
+            "detail": merged.get("detail") or merged.get("reason") or "",
+            "grounded": self._radar_grounded(),
+            "disclosure": disclosure,
+        }
+
+    def get_spc_and_afd_summary(self) -> dict:
+        """Combined SPC overlays, location risk and latest AFD excerpt."""
+        overlays = self.get_spc_severe_overlays()
+        afd = self.get_afd_excerpt()
+        outlook = self.get_spc_outlook()
+        return {
+            "available": bool(overlays.get("available") or afd.get("available") or outlook.get("available")),
+            "outlook": outlook,
+            "overlays": {
+                "counts": overlays.get("counts"),
+                "outlook_days": overlays.get("outlook_days"),
+                "mesoscale_discussions": overlays.get("mesoscale_discussions"),
+                "watches": overlays.get("watches"),
+                "local_storm_reports": overlays.get("local_storm_reports"),
+            },
+            "afd": afd,
+            "reason": "" if (overlays.get("available") or afd.get("available") or outlook.get("available"))
+            else "No SPC or AFD data is loaded.",
+            "source": "NOAA SPC / NWS",
+            "disclosure": _mode_note(self.snapshot, self.app_mode),
         }
 
     def get_spc_outlook(self) -> dict:

@@ -25,10 +25,14 @@ _STR_FIELDS = {
     "home_location_id", "active_location_id", "units", "temperature_unit", "wind_unit",
     "pressure_unit", "distance_unit", "precip_unit", "ai_provider", "ai_base_url", "ai_model",
     "active_dry_window_preset", "window_geometry", "last_place_id", "theme",
+    "radar_product", "split_left_product", "split_right_product", "satellite_layer",
+    "dispatch_webhook_url", "dispatch_ntfy_topic", "dispatch_ntfy_server",
+    "dispatch_hermes_url", "mcp_transport", "mcp_host",
 }
 _INT_FIELDS = {
     "version", "poll_alerts_seconds", "poll_radar_seconds", "poll_forecast_seconds",
     "window_width", "window_height", "window_x", "window_y",
+    "dispatch_cooldown_seconds", "mcp_port",
 }
 _FLOAT_FIELDS = {"ai_timeout", "notify_radius_miles", "radar_loop_speed"}
 _BOOL_FIELDS = {
@@ -36,6 +40,9 @@ _BOOL_FIELDS = {
     "notify_watch", "notify_warning", "notify_advisories", "window_maximized",
     "auto_locate", "notify_forecast", "notify_forecast_rain", "notify_forecast_wind",
     "notify_forecast_temp", "notify_forecast_storm",
+    "split_pane_enabled", "mrms_enabled", "overlay_spc_outlook", "overlay_spc_md",
+    "overlay_spc_watch", "overlay_spc_lsr", "notify_lightning", "dispatch_enabled",
+    "dispatch_desktop", "mcp_enabled",
 }
 
 
@@ -281,6 +288,15 @@ def config_from_dict(data: Any) -> AppConfig:
     cfg.poll_alerts_seconds = max(30, int(cfg.poll_alerts_seconds))
     cfg.poll_radar_seconds = max(60, int(cfg.poll_radar_seconds))
     cfg.poll_forecast_seconds = max(60, int(cfg.poll_forecast_seconds))
+    cfg.dispatch_cooldown_seconds = max(0, int(cfg.dispatch_cooldown_seconds))
+    try:
+        port = int(cfg.mcp_port)
+    except (TypeError, ValueError):
+        port = 8765
+    cfg.mcp_port = port if 1 <= port <= 65535 else 8765
+    cfg.mcp_host = (cfg.mcp_host or "127.0.0.1").strip() or "127.0.0.1"
+    if cfg.mcp_transport not in {"stdio", "http"}:
+        cfg.mcp_transport = "stdio"
     cfg.version = CONFIG_VERSION
     return cfg
 

@@ -258,3 +258,31 @@ class WatchListDialog(QDialog):
 
 
 __all__ = ["WatchListDialog"]
+
+
+def watch_points(state: Any) -> list[dict[str, Any]]:
+    """Return saved, non-sample watch-list locations as plain point dicts.
+
+    Used by alert polygon intersection, storm-cell ETA and lightning-jump rules.
+    """
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for loc in list(getattr(state, "saved_locations", None) or []):
+        lid = str(getattr(loc, "id", "") or "")
+        if not lid or lid in seen or getattr(loc, "is_sample", False) or getattr(loc, "sample", False):
+            continue
+        seen.add(lid)
+        try:
+            lat = float(getattr(loc, "lat", 0.0) or 0.0)
+            lon = float(getattr(loc, "lon", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            continue
+        out.append({
+            "id": lid,
+            "name": getattr(loc, "label", None) or getattr(loc, "name", None) or lid,
+            "lat": lat,
+            "lon": lon,
+        })
+    return out

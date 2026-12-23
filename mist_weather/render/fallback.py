@@ -169,6 +169,15 @@ class FallbackSliceWidget(QWidget):
         self._show_cells = True
         self._show_lightning = True
         self._rhi_clip = False
+        # Clipping box, dual-field, RHI transect and adaptive state (v0.3).
+        self._clip_min = np.array([0.0, 0.0, 0.0], dtype=np.float32)
+        self._clip_max = np.array([1.0, 1.0, 1.0], dtype=np.float32)
+        self._dual_field = "off"
+        self._dual_volume: DerivedVolume | None = None
+        self._dual_mix = 0.65
+        self._rhi_transect = None
+        self._rhi_slice = None
+        self._interactive = False
         self.gl_info = {
             "adapter": "QPainter 2D fallback",
             "renderer": "QPainter 2D fallback",
@@ -309,6 +318,98 @@ class FallbackSliceWidget(QWidget):
     def rhi_clip(self) -> bool:
         return self._rhi_clip
 
+    # ---- clipping planes, dual field, RHI sync, adaptive budget ------
+    def _normalize_clip(self, value, current: np.ndarray) -> np.ndarray:
+        if value is None:
+            return current
+        try:
+            if isinstance(value, (tuple, list)) and len(value) == 2:
+                lo, hi = float(value[0]), float(value[1])
+            else:
+                lo, hi = 0.0, float(value)
+        except (TypeError, ValueError):
+            return current
+        if lo > hi:
+            lo, hi = hi, lo
+        lo = max(0.0, min(1.0, lo))
+        hi = max(0.0, min(1.0, hi))
+        if hi - lo < 0.01:
+            hi = min(1.0, lo + 0.01)
+        return np.array([lo, hi], dtype=np.float32)
+
+    def set_clip_planes(self, x=None, y=None, z=None, *, reset: bool = False) -> None:
+        if reset:
+            self._clip_min = np.array([0.0, 0.0, 0.0], dtype=np.float32)
+            self._clip_max = np.array([1.0, 1.0, 1.0], dtype=np.float32)
+        else:
+            for axis, val in ((0, x), (1, y), (2, z)):
+                cur = np.array([self._clip_min[axis], self._clip_max[axis]], dtype=np.float32)
+                if val is not None:
+                    new = self._normalize_clip(val, cur)
+                    self._clip_min[axis], self._clip_max[axis] = float(new[0]), float(new[1])
+        self._rgba_key = None
+        self._rebuild_slice()
+        self.update()
+
+    def clip_planes(self) -> dict[str, tuple[float, float]]:
+        return {
+            "x": (float(self._clip_min[0]), float(self._clip_max[0])),
+            "y": (float(self._clip_min[1]), float(self._clip_max[1])),
+            "z": (float(self._clip_min[2]), float(self._clip_max[2])),
+        }
+
+    def set_dual_field(self, field: str = "off", volume: DerivedVolume | None = None, *,
+                       mix: float | None = None) -> None:
+        key = str(field or "off").strip().lower()
+        if key in {"srv", "vel", "velocity"}:
+            key = "velocity"
+        elif key in {"correlation", "correlation_coefficient"}:
+            key = "cc"
+        elif key not in {"off", "shear", "cc"}:
+            key = "off"
+        self._dual_field = key
+        self._dual_volume = volume
+        if mix is not None:
+            try:
+                self._dual_mix = max(0.0, min(1.0, float(mix)))
+            except (TypeError, ValueError):
+                pass
+        self._rgba_key = None
+        self._rebuild_slice()
+        self.update()
+
+    def dual_field(self) -> str:
+        return self._dual_field
+
+    def dual_volume(self) -> DerivedVolume | None:
+        return self._dual_volume
+
+    def set_rhi_transect(self, transect, slice_data=None) -> None:
+        self._rhi_transect = transect
+        self._rhi_slice = slice_data
+        self._rgba_key = None
+        if transect is not None and bool(getattr(transect, "active", True)):
+            self._rhi_clip = True
+        self._rebuild_slice()
+        self.update()
+
+    def rhi_transect(self):
+        return self._rhi_transect
+
+    def rhi_slice(self):
+        return self._rhi_slice
+
+    def set_interactive(self, active: bool) -> None:
+        self._interactive = bool(active)
+        self.update()
+
+    def adaptive_step_budget(self, *, interactive: bool | None = None) -> float:
+        inter = self._interactive if interactive is None else bool(interactive)
+        return 96.0 if inter else 128.0
+
+    def render_scale(self) -> float:
+        return 1.0
+
     def preset_view(self, name: str) -> None:
         presets = {
             "orbit": CameraState(-38.0, 24.0, 1.0),
@@ -349,25 +450,146 @@ class FallbackSliceWidget(QWidget):
             bottom = top + max(100.0, h - top - 24)
         return QRectF(left, top, max(120.0, right - left), max(100.0, bottom - top))
 
+    def _rhi_slice_rgba(self) -> np.ndarray | None:
+        sl = self._rhi_slice
+        if sl is None:
+            return None
+        vals = getattr(sl, "values", None)
+        if not vals:
+            return None
+        try:
+            arr = np.array([[np.nan if v is None else float(v) for v in row] for row in vals], dtype=np.float32)
+        except (TypeError, ValueError):
+            return None
+        if arr.ndim != 2 or arr.size == 0:
+            return None
+        product = str(getattr(sl, "product", "REF") or "REF").upper()
+        from ..radar.colormap import dbz_to_rgb
+
+        mask = np.isfinite(arr)
+        rgb = velocity_to_rgb(np.nan_to_num(arr, nan=0.0)) if product in {"VEL", "SRV"} else dbz_to_rgb(np.nan_to_num(arr, nan=-30.0), accessible=False)
+        rgba = np.zeros(arr.shape + (4,), dtype=np.uint8)
+        rgba[..., :3] = np.clip(rgb, 0, 255).astype(np.uint8)
+        rgba[..., 3] = np.where(mask, 235, 0).astype(np.uint8)
+        return rgba
+
+    def _tint_slice(self, vol: DerivedVolume, shape: tuple[int, int]) -> np.ndarray | None:
+        if self._dual_field == "off":
+            return None
+        src = None
+        if self._dual_volume is not None:
+            full = np.asarray(self._dual_volume.dbz, dtype=np.float32)
+        elif self._dual_field == "velocity":
+            raw = getattr(vol, "velocity", None)
+            if raw is None and radar_product(vol) == PRODUCT_VELOCITY:
+                raw = vol.dbz
+            full = None if raw is None else np.asarray(raw, dtype=np.float32)
+        elif self._dual_field == "cc":
+            raw = getattr(vol, "cc", None)
+            full = None if raw is None else np.asarray(raw, dtype=np.float32)
+        else:
+            raw = getattr(vol, "velocity", None)
+            if raw is None and radar_product(vol) == PRODUCT_VELOCITY:
+                raw = vol.dbz
+            if raw is None:
+                full = None
+            else:
+                arr = np.asarray(raw, dtype=np.float32)
+                clean = np.nan_to_num(arr, nan=0.0)
+                full = np.hypot(np.gradient(clean, axis=2), np.gradient(clean, axis=1)).astype(np.float32) * 6.0
+        if full is None or full.shape != (vol.nz, vol.ny, vol.nx):
+            return None
+        if self._slice_axis == "lon":
+            ix = int(round(clamp_slice_fraction(self._slice_fraction) * (vol.nx - 1)))
+            src = full[:, :, ix]
+        else:
+            iy = int(round(clamp_slice_fraction(self._slice_fraction) * (vol.ny - 1)))
+            src = full[:, iy, :]
+        if src.shape != shape:
+            return None
+        mask = np.isfinite(src)
+        if self._dual_field == "cc":
+            cc = np.clip(src, 0.4, 1.05)
+            t = (cc - 0.4) / 0.65
+            rgb = np.stack([np.clip(1.6 - 1.6 * t, 0, 1), np.clip(0.35 + 1.3 * t, 0, 1),
+                            np.clip(1.6 * t - 0.2, 0, 1)], axis=-1) * 255.0
+        elif self._dual_field == "velocity":
+            rgb = velocity_to_rgb(np.nan_to_num(src, nan=0.0))
+        else:
+            from ..radar.colormap import dbz_to_rgb
+
+            rgb = dbz_to_rgb(np.nan_to_num(src, nan=0.0), accessible=False)
+        rgb = np.clip(np.asarray(rgb, dtype=np.float32), 0, 255)
+        rgb[~mask] = 0.0
+        return rgb
+
+    def _apply_clip_and_tint(self, rgba: np.ndarray, vol: DerivedVolume) -> np.ndarray:
+        rgba = np.array(rgba, copy=True)
+        nz, nx = rgba.shape[:2]
+        # Axis-aligned clipping box in box-fraction coordinates.
+        cols = np.linspace(0.0, 1.0, max(1, nx), dtype=np.float32)
+        rows = np.linspace(0.0, 1.0, max(1, nz), dtype=np.float32)
+        if self._slice_axis == "lon":
+            # Horizontal axis is north (z); vertical is height (y); east (x) fixed.
+            x_frac = clamp_slice_fraction(self._slice_fraction)
+            if not (self._clip_min[0] <= x_frac <= self._clip_max[0]):
+                rgba[..., 3] = 0
+            col_lo, col_hi = float(self._clip_min[2]), float(self._clip_max[2])
+            fixed_ok = self._clip_min[0] <= x_frac <= self._clip_max[0]
+            if not fixed_ok:
+                rgba[..., 3] = 0
+        else:
+            col_lo, col_hi = float(self._clip_min[0]), float(self._clip_max[0])
+            z_frac = clamp_slice_fraction(self._slice_fraction)
+            if not (self._clip_min[2] <= z_frac <= self._clip_max[2]):
+                rgba[..., 3] = 0
+        row_lo, row_hi = float(self._clip_min[1]), float(self._clip_max[1])
+        keep_cols = (cols >= col_lo - 1e-6) & (cols <= col_hi + 1e-6)
+        keep_rows = (rows >= row_lo - 1e-6) & (rows <= row_hi + 1e-6)
+        keep = keep_rows[:, None] & keep_cols[None, :]
+        rgba[~keep, 3] = 0
+        tint = self._tint_slice(vol, (nz, nx))
+        if tint is not None:
+            m = self._dual_mix
+            base = rgba[..., :3].astype(np.float32)
+            lum = (base[..., 0] * 0.2126 + base[..., 1] * 0.7152 + base[..., 2] * 0.0722) / 255.0
+            weight = (0.55 + 0.85 * np.clip((lum - 0.05) / 0.70, 0.0, 1.0))[..., None]
+            tinted = np.clip(tint * weight, 0, 255)
+            where = (rgba[..., 3] > 0) & (tint.sum(axis=-1) > 0)
+            blended = base * (1.0 - m) + tinted * m
+            rgba[..., :3] = np.where(where[..., None], blended, base).astype(np.uint8)
+        return np.ascontiguousarray(rgba)
+
     def _rebuild_slice(self) -> None:
         vol = self._volume
         if vol is None:
             self._rgba = None
             self._rgba_key = None
             return
+        rhi_active = (self._rhi_transect is not None and bool(getattr(self._rhi_transect, "active", True))
+                      and self._rhi_slice is not None)
+        if rhi_active:
+            key = (vol.frame_id, "rhi", id(self._rhi_slice), self._dual_field, float(self._dual_mix),
+                   tuple(float(v) for v in self._clip_min), tuple(float(v) for v in self._clip_max))
+            if key == self._rgba_key and self._rgba is not None:
+                return
+            rhi = self._rhi_slice_rgba()
+            if rhi is not None:
+                self._rgba = self._apply_clip_and_tint(rhi, vol)
+                self._rgba_key = key
+                return
+        base_key = (vol.frame_id, self._slice_axis, round(self._slice_fraction, 6), self._cinematic,
+                    round(self._threshold_dbz, 3), self._dual_field, float(self._dual_mix),
+                    tuple(float(v) for v in self._clip_min), tuple(float(v) for v in self._clip_max))
+        if base_key == self._rgba_key and self._rgba is not None:
+            return
         if self._slice_axis == "lat" and self._threshold_dbz <= -900.0:
-            key = (vol.frame_id, slice_index(vol, self._slice_fraction), self._cinematic, self._slice_axis)
-            if key == self._rgba_key and self._rgba is not None:
-                return
-            self._rgba = slice_rgba(vol, self._slice_fraction, cinematic=self._cinematic)
+            rgba = slice_rgba(vol, self._slice_fraction, cinematic=self._cinematic)
         else:
-            key = (vol.frame_id, self._slice_axis, round(self._slice_fraction, 6), self._cinematic,
-                   round(self._threshold_dbz, 3))
-            if key == self._rgba_key and self._rgba is not None:
-                return
-            self._rgba = slice_rgba_axis(vol, self._slice_fraction, axis=self._slice_axis,
-                                       cinematic=self._cinematic, threshold_dbz=self._threshold_dbz)
-        self._rgba_key = key
+            rgba = slice_rgba_axis(vol, self._slice_fraction, axis=self._slice_axis,
+                                   cinematic=self._cinematic, threshold_dbz=self._threshold_dbz)
+        self._rgba = self._apply_clip_and_tint(rgba, vol)
+        self._rgba_key = base_key
 
     def pick_at(self, x: float, y: float) -> tuple[float, float, float] | None:
         vol = self._volume

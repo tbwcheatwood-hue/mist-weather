@@ -205,7 +205,11 @@ from mist_weather.radar.live_nexrad import (  # noqa: E402
     make_test_volume,
 )
 from mist_weather.radar.live_tiles import (  # noqa: E402
-    RAINVIEWER_INDEX_URL,
+    IEM_TMS_CONUS_TEMPLATE,
+    IEM_TMS_SITE_TEMPLATE,
+    build_iem_frames,
+    iem_timestamp,
+    iem_wms_url,
     alert_category,
     alert_severity_color,
     bearing_deg,
@@ -263,42 +267,36 @@ class _CacheStub:
         return self.path
 
 
-def test_live_tile_index_rainviewer_nowcast_filter_and_iem_fallback(tmp_path):
-    now = datetime(2026, 6, 19, 12, 0, tzinfo=timezone.utc)
-    ts_now = int(now.timestamp())
-    payload = {
-        "host": "https://tilecache.rainviewer.com",
-        "radar": {
-            "past": [
-                {"time": ts_now - 5 * 3600, "path": "/v2/radar/old"},   # older than 2h window
-                {"time": ts_now - 20 * 60, "path": "/v2/radar/recent"},
-                {"time": ts_now, "path": "/v2/radar/current"},
-            ],
-            "nowcast": [
-                {"time": ts_now + 10 * 60, "path": "/v2/radar/fc1"},
-            ],
-        },
-    }
-    session = _MapSession([(RAINVIEWER_INDEX_URL, _Resp(200, payload=payload))])
-    frames = fetch_live_radar_frames(session=session, now=now, cache=_CacheStub(tmp_path), limit=10)
-    assert [f.frame_id for f in frames] == [
-        f"rainviewer-{ts_now - 20 * 60}", f"rainviewer-{ts_now}", f"rainviewer-{ts_now + 10 * 60}-fc",
-    ]
-    assert frames[-1].is_forecast is True and frames[0].is_forecast is False
-    assert frames[0].source == "rainviewer"
-    assert frames[0].url_template.startswith("https://tilecache.rainviewer.com/v2/radar/recent/256/{z}/{x}/{y}")
+def test_live_tile_index_iem_frames_and_fallback(tmp_path):
+    now = datetime(2026, 6, 19, 12, 7, tzinfo=timezone.utc)
+    session = _MapSession([("mesonet.agron.iastate.edu", _Resp(200, b"png"))])
+    frames = fetch_live_radar_frames(session=session, now=now, cache=_CacheStub(tmp_path), limit=4)
+    assert len(frames) == 4
+    assert all(f.source == "iem" for f in frames)
+    assert all(not f.is_forecast for f in frames)
+    assert all("{z}/{x}/{y}" in f.url_template for f in frames)
+    assert "ridge::USCOMP-N0Q-" in frames[-1].url_template
+    assert frames[-1].timestamp == datetime(2026, 6, 19, 12, 5, tzinfo=timezone.utc)
+    assert frames[0].timestamp < frames[-1].timestamp
     # limit keeps the newest frames
     limited = fetch_live_radar_frames(session=session, now=now, cache=_CacheStub(tmp_path), limit=2)
-    assert len(limited) == 2 and limited[-1].is_forecast
+    assert len(limited) == 2 and limited[-1].frame_id == frames[-1].frame_id
 
-    # RainViewer failure -> single IEM composite fallback frame.
-    iem_session = _MapSession([(RAINVIEWER_INDEX_URL, _Resp(503)), ("mesonet.agron.iastate.edu", _Resp(200, b"png"))])
-    fallback = fetch_live_radar_frames(session=iem_session, now=now, cache=_CacheStub(tmp_path))
-    assert len(fallback) == 1 and fallback[0].source == "iem"
-    assert fallback[0].is_forecast is False and "{z}" in fallback[0].url_template
-    # Both feeds dead -> explicit empty list, never a fake frame.
-    dead = _MapSession([(RAINVIEWER_INDEX_URL, _Resp(503)), ("iastate.edu", _Resp(503))])
+    # Single-site frames use ridge::{SITE}-N0B-{ts}.
+    site_frames = build_iem_frames(now=now, limit=1, site="ktlx")
+    assert "ridge::KTLX-N0B-" in site_frames[0].url_template
+    assert site_frames[0].frame_id.startswith("iem-ktlx-")
+    # WMS-T helper builds a GetMap URL.
+    wms = iem_wms_url("n0q", ts=now)
+    assert "n0q-t.cgi" in wms and "time=2026-06-19T12%3A07%3A00Z" in wms
+
+    # Dead feed with an empty cache -> explicit empty list, never a fake frame.
+    dead = _MapSession([("iastate.edu", _Resp(503))])
     assert fetch_live_radar_frames(session=dead, now=now, cache=_CacheStub(tmp_path / "empty-cache")) == []
+    # Dead feed with a warm cache -> the last saved index, labelled cached.
+    cached = fetch_live_radar_frames(session=dead, now=now, cache=_CacheStub(tmp_path), limit=4)
+    assert len(cached) == 2 and all("cached" in f.label.lower() for f in cached)
+    assert "rainviewer" not in " ".join(f.url_template.lower() for f in cached)
 
 
 def test_live_tile_fetch_cache_and_basemap_fallback(tmp_path):

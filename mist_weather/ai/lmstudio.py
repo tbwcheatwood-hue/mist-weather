@@ -21,6 +21,8 @@ from .base import (
 )
 
 DEFAULT_LMSTUDIO_URL = "http://127.0.0.1:1234/v1"
+MAX_TOOL_CALLS_PER_ROUND = 16
+MAX_TOOL_RESULT_CHARS = 32000
 
 
 class LMStudioAdapter(AIAdapter):
@@ -367,7 +369,12 @@ class LMStudioAdapter(AIAdapter):
             try:
                 if getattr(resp, "status_code", 200) >= 400:
                     raise AdapterError(f"{self.display_name} returned HTTP {resp.status_code}")
-                data = resp.json()
+                try:
+                    data = resp.json()
+                except (HTTPException, OSError, ValueError) as exc:
+                    if event.is_set():
+                        raise AdapterCancelled("Model request cancelled.") from exc
+                    raise AdapterError(f"{self.display_name} returned invalid JSON.") from exc
                 choices = data.get("choices") if isinstance(data, dict) else None
                 if not isinstance(choices, list) or not choices:
                     raise AdapterError(f"{self.display_name} returned no choices.")
@@ -375,6 +382,9 @@ class LMStudioAdapter(AIAdapter):
                 tool_calls = message.get("tool_calls") if isinstance(message, dict) else None
                 if not tool_calls:
                     return str((message or {}).get("content") or "").strip()
+                if not isinstance(tool_calls, list):
+                    raise AdapterError(f"{self.display_name} returned malformed tool calls.")
+                tool_calls = tool_calls[:MAX_TOOL_CALLS_PER_ROUND]
                 convo.append({"role": "assistant", "content": message.get("content") or "",
                               "tool_calls": tool_calls})
                 for call in tool_calls:
@@ -384,16 +394,30 @@ class LMStudioAdapter(AIAdapter):
                         raise AdapterError(f"{self.display_name} tool loop timed out after {read_timeout:g} s.")
                     fn = call.get("function") if isinstance(call, dict) else {}
                     name = str((fn or {}).get("name") or "")
-                    raw_args = (fn or {}).get("arguments") or "{}"
-                    try:
-                        args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
-                    except (TypeError, ValueError):
-                        args = {}
-                    try:
-                        result = execute_tool(name, args if isinstance(args, dict) else {})
-                        content = json.dumps(result, ensure_ascii=False, default=str)
-                    except Exception as exc:  # noqa: BLE001 - report the tool error to the model
-                        content = json.dumps({"error": str(exc)}, ensure_ascii=False)
+                    raw_args = (fn or {}).get("arguments")
+                    if raw_args is None:
+                        raw_args = "{}"
+                    args_ok = False
+                    args: object = {}
+                    if isinstance(raw_args, dict):
+                        args = raw_args
+                        args_ok = True
+                    elif isinstance(raw_args, str):
+                        try:
+                            args = json.loads(raw_args)
+                            args_ok = isinstance(args, dict)
+                        except ValueError:
+                            args_ok = False
+                    if not args_ok:
+                        content = json.dumps({"error": "Tool arguments must be a valid JSON object."})
+                    else:
+                        try:
+                            result = execute_tool(name, args)
+                            content = json.dumps(result, ensure_ascii=False, default=str)
+                        except Exception as exc:  # noqa: BLE001 - report the tool error to the model
+                            content = json.dumps({"error": str(exc)}, ensure_ascii=False)
+                    if len(content) > MAX_TOOL_RESULT_CHARS:
+                        content = content[:MAX_TOOL_RESULT_CHARS] + "…[truncated]"
                     convo.append({"role": "tool", "tool_call_id": call.get("id") or name, "content": content})
             finally:
                 self._clear_active_response(resp)

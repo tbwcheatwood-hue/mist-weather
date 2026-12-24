@@ -77,14 +77,27 @@ def heading_cardinal(deg: float) -> str:
     """16-point compass label for a heading."""
     names = ("N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
              "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW")
-    idx = int(round(((float(deg) % 360.0) / 22.5))) % 16
+    try:
+        value = float(deg)
+    except (TypeError, ValueError):
+        return "—"
+    if not math.isfinite(value):
+        return "—"
+    idx = int(round(((value % 360.0) / 22.5))) % 16
     return names[idx]
 
 
 def motion_vector_nm_per_min(speed_mph: float, heading_deg: float) -> tuple[float, float]:
     """East/north motion components in NM per minute."""
-    speed = max(0.0, float(speed_mph)) * MPH_TO_KNOTS / 60.0
-    h = math.radians(float(heading_deg))
+    try:
+        spd = float(speed_mph)
+        hdg = float(heading_deg)
+    except (TypeError, ValueError):
+        return 0.0, 0.0
+    if not (math.isfinite(spd) and math.isfinite(hdg)):
+        return 0.0, 0.0
+    speed = max(0.0, spd) * MPH_TO_KNOTS / 60.0
+    h = math.radians(hdg)
     return speed * math.sin(h), speed * math.cos(h)
 
 
@@ -103,7 +116,9 @@ def _composite_grid(volume: DerivedVolume) -> np.ndarray | None:
     arr = np.asarray(dbz, dtype=np.float32)
     if arr.ndim != 3 or arr.size == 0:
         return None
-    return np.nanmax(arr, axis=0)
+    finite = np.isfinite(arr)
+    mx = np.max(np.where(finite, arr, -np.inf), axis=0)
+    return np.where(finite.any(axis=0), mx, np.nan).astype(np.float32)
 
 
 def _product_grid_2d(volume: DerivedVolume, *names: str) -> np.ndarray | None:
@@ -120,11 +135,22 @@ def _product_grid_2d(volume: DerivedVolume, *names: str) -> np.ndarray | None:
 
 def _vil_proxy(peak_dbz: float, echo_top_km: float, z_min_km: float) -> float:
     """Coarse VIL estimate (kg/m^2) from peak dBZ and echo depth; 0 below 30 dBZ."""
-    if peak_dbz < 30.0:
+    try:
+        peak = float(peak_dbz)
+        top = float(echo_top_km)
+        base = float(z_min_km)
+    except (TypeError, ValueError):
         return 0.0
-    depth_m = max(0.0, (float(echo_top_km) - float(z_min_km))) * 1000.0
-    z = 10.0 ** (float(peak_dbz) / 10.0)
-    return float(min(90.0, 3.44e-6 * (z ** 1.24) * depth_m))
+    if not (math.isfinite(peak) and math.isfinite(top) and math.isfinite(base)):
+        return 0.0
+    if peak < 30.0:
+        return 0.0
+    depth_m = max(0.0, top - base) * 1000.0
+    z = 10.0 ** (min(75.0, peak) / 10.0)
+    val = 3.44e-6 * (z ** 1.24) * depth_m
+    if not math.isfinite(val):
+        return 0.0
+    return float(min(90.0, val))
 
 
 def _gate_to_gate_shear(vel_grid: np.ndarray, ys: np.ndarray, xs: np.ndarray, gate_km: float) -> float | None:
@@ -238,21 +264,24 @@ def detect_cores(
                 if hits.size:
                     iz = int(hits[-1])
                     echo_top = z_min + (iz / max(1, nz - 1)) * (z_max - z_min)
-            vil = float(np.nanmax(vil_grid[ys, xs])) if vil_grid is not None else _vil_proxy(peak, echo_top, z_min)
+            vil = None
+            if vil_grid is not None:
+                vv = np.asarray(vil_grid[ys, xs], dtype=np.float32)
+                vv = vv[np.isfinite(vv)]
+                if vv.size:
+                    vil = float(vv.max())
+            if vil is None or not math.isfinite(vil):
+                vil = _vil_proxy(peak, echo_top, z_min)
             mesh = None
             if mesh_grid is not None:
-                try:
-                    mv = float(np.nanmax(mesh_grid[ys, xs]))
-                    mesh = mv if np.isfinite(mv) else None
-                except (ValueError, TypeError):
-                    mesh = None
+                mv_arr = np.asarray(mesh_grid[ys, xs], dtype=np.float32)
+                mv_arr = mv_arr[np.isfinite(mv_arr)]
+                mesh = float(mv_arr.max()) if mv_arr.size else None
             min_cc = None
             if cc_grid is not None:
-                try:
-                    cv = np.nanmin(cc_grid[ys, xs])
-                    min_cc = float(cv) if np.isfinite(cv) else None
-                except (ValueError, TypeError):
-                    min_cc = None
+                cv_arr = np.asarray(cc_grid[ys, xs], dtype=np.float32)
+                cv_arr = cv_arr[np.isfinite(cv_arr)]
+                min_cc = float(cv_arr.min()) if cv_arr.size else None
             shear = None
             if vel_grid is not None:
                 shear = _gate_to_gate_shear(vel_grid, ys, xs, dz_km)
@@ -340,6 +369,14 @@ def closest_approach(
     when the cell is stationary, already past the location, or never gets
     closer.
     """
+    values = (lat, lon, speed_mph, heading_deg, target_lat, target_lon)
+    try:
+        vals = [float(v) for v in values]
+    except (TypeError, ValueError):
+        return None, None
+    if not all(math.isfinite(v) for v in vals):
+        return None, None
+    lat, lon, speed_mph, heading_deg, target_lat, target_lon = vals
     cur_nm = haversine_nm(lat, lon, target_lat, target_lon)
     speed = max(0.0, float(speed_mph))
     if speed < 0.5:
@@ -429,12 +466,24 @@ def lightning_jump_rate(
     min_rate: float = 1.5,
 ) -> tuple[float, bool]:
     """Rolling lightning rate (strikes/min) and jump-spike flag for one cell."""
-    window_s = max(1.0, float(window_minutes) * 60.0)
-    base_s = max(window_s, float(baseline_minutes) * 60.0)
-    recent = [t for t in strike_times if now_ts - window_s < float(t) <= now_ts]
-    earlier = [t for t in strike_times if now_ts - base_s < float(t) <= now_ts - window_s]
-    rate = len(recent) / max(1e-9, window_minutes)
-    base_rate = len(earlier) / max(1e-9, baseline_minutes - window_minutes)
+    window_min = max(1e-6, float(window_minutes))
+    window_s = max(1.0, window_min * 60.0)
+    baseline_min = max(window_min, float(baseline_minutes))
+    base_s = baseline_min * 60.0
+    now_f = float(now_ts)
+    times: list[float] = []
+    for t in strike_times or []:
+        try:
+            tf = float(t)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(tf):
+            times.append(tf)
+    recent = [t for t in times if now_f - window_s < t <= now_f]
+    earlier = [t for t in times if now_f - base_s < t <= now_f - window_s]
+    rate = len(recent) / window_min
+    base_minutes = max(1e-6, baseline_min - window_min)
+    base_rate = len(earlier) / base_minutes
     if len(recent) < 3:
         return float(rate), False
     jumped = rate >= min_rate and (base_rate <= 0.0 or rate >= jump_ratio * base_rate)
@@ -508,12 +557,15 @@ def compute_watch_impacts(
             continue
     impacts: list[WatchImpact] = []
     for tr in tracks:
+        fresh: list[WatchImpact] = []
         for lid, lname, llat, llon in parsed:
             eta, closest_nm = closest_approach(
                 tr.centroid_lat, tr.centroid_lon, tr.speed_mph, tr.heading_deg,
                 llat, llon, horizon_minutes=horizon_minutes,
             )
             bearing = initial_bearing_deg(tr.centroid_lat, tr.centroid_lon, llat, llon)
+            if not math.isfinite(bearing):
+                bearing = 0.0
             impact = WatchImpact(
                 cell_id=tr.cell_id, location_id=lid, location_name=lname,
                 eta_minutes=eta,
@@ -521,11 +573,15 @@ def compute_watch_impacts(
                 bearing_deg=float(bearing),
             )
             impacts.append(impact)
-            if all(w.location_id != lid for w in tr.watch_impacts):
-                tr.watch_impacts.append(impact)
-            if eta is not None and (tr.eta_minutes is None or eta < tr.eta_minutes):
-                tr.eta_minutes = float(eta)
-                tr.closest_approach_nm = float(closest_nm) if closest_nm is not None else tr.closest_approach_nm
+            fresh.append(impact)
+        # Replace stale watch impacts for this cell with the freshest set.
+        tr.watch_impacts = fresh
+        eta_impacts = [w for w in fresh if w.eta_minutes is not None]
+        if eta_impacts:
+            best = min(eta_impacts, key=lambda w: w.eta_minutes)
+            tr.eta_minutes = float(best.eta_minutes)
+            if best.closest_approach_km is not None:
+                tr.closest_approach_nm = float(best.closest_approach_km) / 1.852
     return impacts
 
 

@@ -439,6 +439,10 @@ def parse_feed_payload(payload: Any) -> list[dict[str, Any]]:
             lat_f, lon_f = float(lat), float(lon)
         except (TypeError, ValueError):
             return []
+        if not (math.isfinite(lat_f) and math.isfinite(lon_f)):
+            return []
+        if not (-90.0 <= lat_f <= 90.0 and -180.0 <= lon_f <= 180.0):
+            return []
         ts = payload.get("time", payload.get("t", payload.get("timestamp")))
         sid = payload.get("id", payload.get("strike_id", ""))
         return [{"lat": lat_f, "lon": lon_f, "time": ts, "id": sid}]
@@ -479,31 +483,42 @@ class StdlibWebSocket:
         if parsed.query:
             path += "?" + parsed.query
         raw = socket.create_connection((host, port), timeout=self.timeout)
-        if parsed.scheme == "wss":
-            ctx = ssl.create_default_context()
-            raw = ctx.wrap_socket(raw, server_hostname=host)
-        raw.settimeout(self.timeout)
-        self._sock = raw
-        key = base64.b64encode(os.urandom(16)).decode("ascii")
-        req = (
-            f"GET {path} HTTP/1.1\r\n"
-            f"Host: {host}:{port}\r\n"
-            "Upgrade: websocket\r\n"
-            "Connection: Upgrade\r\n"
-            f"Sec-WebSocket-Key: {key}\r\n"
-            "Sec-WebSocket-Version: 13\r\n"
-            f"User-Agent: {USER_AGENT}\r\n"
-            "\r\n"
-        )
-        raw.sendall(req.encode("ascii"))
-        header = b""
-        while b"\r\n\r\n" not in header:
-            chunk = raw.recv(4096)
-            if not chunk:
-                raise _WebSocketError("Lightning feed closed during handshake")
-            header += chunk
-            if len(header) > 16384:
-                raise _WebSocketError("Lightning feed handshake too large")
+        try:
+            if parsed.scheme == "wss":
+                ctx = ssl.create_default_context()
+                raw = ctx.wrap_socket(raw, server_hostname=host)
+            raw.settimeout(self.timeout)
+            self._sock = raw
+            key = base64.b64encode(os.urandom(16)).decode("ascii")
+            req = (
+                f"GET {path} HTTP/1.1\r\n"
+                f"Host: {host}:{port}\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\n"
+                "Sec-WebSocket-Version: 13\r\n"
+                f"User-Agent: {USER_AGENT}\r\n"
+                "\r\n"
+            )
+            raw.sendall(req.encode("ascii"))
+            header = b""
+            while b"\r\n\r\n" not in header:
+                chunk = raw.recv(4096)
+                if not chunk:
+                    raise _WebSocketError("Lightning feed closed during handshake")
+                header += chunk
+                if len(header) > 16384:
+                    raise _WebSocketError("Lightning feed handshake too large")
+        except Exception as exc:
+            # Never leak a socket when the TLS/WebSocket handshake fails.
+            try:
+                raw.close()
+            except Exception:
+                pass
+            self._sock = None
+            if isinstance(exc, _WebSocketError):
+                raise
+            raise _WebSocketError(str(exc)) from exc
         head, _, rest = header.partition(b"\r\n\r\n")
         first = head.split(b"\r\n", 1)[0].decode("latin-1", "ignore")
         if " 101 " not in first:
@@ -951,6 +966,10 @@ def detect_lightning_jumps(
             continue
         watches.append((str(getattr(w, "id", "")), float(wlat), float(wlon)))
     out: dict[str, dict[str, Any]] = {}
+    # Watch-radius counts depend only on the watch points, not the cell: compute once.
+    watch_counts: dict[str, int] = {}
+    for wid, wlat, wlon in watches:
+        watch_counts[wid] = len(strikes_within_radius(all_strikes, wlat, wlon, watch_radius_nm))
     for cell in cells:
         cid = str(getattr(cell, "cell_id", "") or "")
         if not cid:
@@ -959,17 +978,20 @@ def detect_lightning_jumps(
         clon = getattr(cell, "centroid_lon", getattr(cell, "lon", None))
         if clat is None or clon is None:
             continue
-        local = strikes_within_radius(all_strikes, float(clat), float(clon), cell_radius_nm)
+        try:
+            clat_f, clon_f = float(clat), float(clon)
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(clat_f) and math.isfinite(clon_f)):
+            continue
+        local = strikes_within_radius(all_strikes, clat_f, clon_f, cell_radius_nm)
         times = [_strike_time(s, now_f) for s in local]
         det = LightningJumpDetector(
             window_minutes=window_minutes, baseline_minutes=baseline_minutes,
             ratio=ratio, min_rate=min_rate,
         )
         metrics = det.evaluate(times, now_f)
-        watch_counts: dict[str, int] = {}
-        for wid, wlat, wlon in watches:
-            watch_counts[wid] = len(strikes_within_radius(all_strikes, wlat, wlon, watch_radius_nm))
-        metrics["watch_radius_counts"] = watch_counts
+        metrics["watch_radius_counts"] = dict(watch_counts)
         metrics["cell_strikes"] = int(len(local))
         out[cid] = metrics
     return out

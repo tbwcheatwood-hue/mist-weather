@@ -269,20 +269,24 @@ def _default_abi_decoder(data: bytes) -> tuple[np.ndarray, dict[str, Any]]:
 
 def _ir_colormap(values: np.ndarray, vmin: float, vmax: float) -> np.ndarray:
     """Map Clean IR brightness temperature (K) to an RGBA image (cold = bright)."""
-    norm = np.clip((values - vmin) / max(1e-6, vmax - vmin), 0.0, 1.0)
+    finite = np.isfinite(values)
+    safe = np.where(finite, values, vmin)
+    norm = np.clip((safe - vmin) / max(1e-6, vmax - vmin), 0.0, 1.0)
     # Simple meteorological IR ramp: warm -> dark gray, cold -> white/blue.
     r = np.clip(255.0 * (norm ** 0.55), 0, 255)
     g = np.clip(255.0 * (norm ** 0.7), 0, 255)
     b = np.clip(255.0 * (norm ** 0.9), 0, 255)
-    alpha = np.where(np.isfinite(values), np.clip(255.0 * (0.25 + 0.75 * norm), 0, 255), 0)
+    alpha = np.where(finite, np.clip(255.0 * (0.25 + 0.75 * norm), 0, 255), 0)
     rgba = np.stack([r, g, b, alpha], axis=-1).astype(np.uint8)
     return rgba
 
 
 def _vis_colormap(values: np.ndarray, vmin: float, vmax: float) -> np.ndarray:
-    norm = np.clip((values - vmin) / max(1e-6, vmax - vmin), 0.0, 1.0)
+    finite = np.isfinite(values)
+    safe = np.where(finite, values, vmin)
+    norm = np.clip((safe - vmin) / max(1e-6, vmax - vmin), 0.0, 1.0)
     gray = (255.0 * norm).astype(np.uint8)
-    alpha = np.where(np.isfinite(values), np.clip(255.0 * (0.2 + 0.8 * norm), 0, 255), 0).astype(np.uint8)
+    alpha = np.where(finite, np.clip(255.0 * (0.2 + 0.8 * norm), 0, 255), 0).astype(np.uint8)
     return np.stack([gray, gray, gray, alpha], axis=-1).astype(np.uint8)
 
 
@@ -331,13 +335,19 @@ def decode_abi_overlay(
         units = "K"
     lat_bounds = meta.get("lat_bounds")
     lon_bounds = meta.get("lon_bounds")
-    if isinstance(lat_bounds, (tuple, list)) and len(lat_bounds) == 2:
-        lat_min, lat_max = float(lat_bounds[0]), float(lat_bounds[1])
-    else:
+    lat_min, lat_max = 20.0, 55.0
+    lon_min, lon_max = -130.0, -60.0
+    try:
+        if isinstance(lat_bounds, (tuple, list)) and len(lat_bounds) == 2:
+            a, b = float(lat_bounds[0]), float(lat_bounds[1])
+            if np.isfinite(a) and np.isfinite(b) and a < b and -90.0 <= a and b <= 90.0:
+                lat_min, lat_max = a, b
+        if isinstance(lon_bounds, (tuple, list)) and len(lon_bounds) == 2:
+            a, b = float(lon_bounds[0]), float(lon_bounds[1])
+            if np.isfinite(a) and np.isfinite(b) and a < b and -180.0 <= a and b <= 180.0:
+                lon_min, lon_max = a, b
+    except (TypeError, ValueError):
         lat_min, lat_max = 20.0, 55.0
-    if isinstance(lon_bounds, (tuple, list)) and len(lon_bounds) == 2:
-        lon_min, lon_max = float(lon_bounds[0]), float(lon_bounds[1])
-    else:
         lon_min, lon_max = -130.0, -60.0
     return SatelliteOverlay(
         layer="vis" if is_vis else "ir",

@@ -53,7 +53,12 @@ def _check() -> int:
         try:
             import requests
             r = requests.get(url, timeout=1.5)
-            print(f"local AI {name}: {'reachable' if r.ok else 'not ready (HTTP %s)' % r.status_code}")
+            try:
+                print(f"local AI {name}: {'reachable' if r.ok else 'not ready (HTTP %s)' % r.status_code}")
+            finally:
+                close = getattr(r, "close", None)
+                if callable(close):
+                    close()
         except Exception:
             print(f"local AI {name}: not running (optional)")
     print("display: " + ("available" if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY") or os.environ.get("QT_QPA_PLATFORM") else "not set (GUI needs a display)"))

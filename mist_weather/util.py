@@ -24,7 +24,7 @@ def to_utc(dt: datetime | None) -> datetime | None:
 
 def parse_time(value: str | None) -> datetime | None:
     """Parse an ISO-8601 timestamp from a feed and normalise it to UTC."""
-    if not value:
+    if not value or not isinstance(value, str):
         return None
     text = value.strip()
     if text.endswith("Z"):
@@ -45,7 +45,7 @@ def iso_utc(dt: datetime | None) -> str | None:
 def get_zone(name: str | None) -> ZoneInfo:
     try:
         return ZoneInfo(name or "UTC")
-    except (ZoneInfoNotFoundError, ValueError):
+    except (ZoneInfoNotFoundError, ValueError, TypeError):
         return ZoneInfo("UTC")
 
 
@@ -128,7 +128,7 @@ def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     dp = math.radians(lat2 - lat1)
     dl = math.radians(lon2 - lon1)
     a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
-    return 2 * r * math.asin(min(1.0, math.sqrt(a)))
+    return 2 * r * math.asin(min(1.0, math.sqrt(max(0.0, a))))
 
 
 def wind_chill_f(temp_f: float, wind_mph: float) -> float | None:

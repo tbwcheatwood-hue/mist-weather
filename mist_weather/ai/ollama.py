@@ -21,6 +21,8 @@ from .base import (
 )
 
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
+MAX_TOOL_CALLS_PER_ROUND = 16
+MAX_TOOL_RESULT_CHARS = 32000
 
 
 class OllamaAdapter(AIAdapter):
@@ -241,7 +243,12 @@ class OllamaAdapter(AIAdapter):
             try:
                 if getattr(resp, "status_code", 200) >= 400:
                     raise AdapterError(f"Ollama returned HTTP {resp.status_code}")
-                data = resp.json()
+                try:
+                    data = resp.json()
+                except (HTTPException, OSError, ValueError) as exc:
+                    if event.is_set():
+                        raise AdapterCancelled("Model request cancelled.") from exc
+                    raise AdapterError("Ollama returned invalid JSON.") from exc
                 if not isinstance(data, dict):
                     raise AdapterError("Ollama returned invalid JSON.")
                 if data.get("error"):
@@ -250,6 +257,9 @@ class OllamaAdapter(AIAdapter):
                 tool_calls = message.get("tool_calls") if isinstance(message, dict) else None
                 if not tool_calls:
                     return str((message or {}).get("content") or "").strip()
+                if not isinstance(tool_calls, list):
+                    raise AdapterError("Ollama returned malformed tool calls.")
+                tool_calls = tool_calls[:MAX_TOOL_CALLS_PER_ROUND]
                 convo.append({"role": "assistant", "content": message.get("content") or "",
                               "tool_calls": tool_calls})
                 for call in tool_calls:
@@ -259,17 +269,30 @@ class OllamaAdapter(AIAdapter):
                         raise AdapterError(f"Ollama tool loop timed out after {read_timeout:g} s.")
                     fn = call.get("function") if isinstance(call, dict) else {}
                     name = str((fn or {}).get("name") or "")
-                    args = (fn or {}).get("arguments") or {}
-                    if isinstance(args, str):
+                    raw_args = (fn or {}).get("arguments")
+                    if raw_args is None:
+                        raw_args = {}
+                    args_ok = False
+                    args: object = {}
+                    if isinstance(raw_args, dict):
+                        args = raw_args
+                        args_ok = True
+                    elif isinstance(raw_args, str):
                         try:
-                            args = json.loads(args)
+                            args = json.loads(raw_args)
+                            args_ok = isinstance(args, dict)
                         except ValueError:
-                            args = {}
-                    try:
-                        result = execute_tool(name, args if isinstance(args, dict) else {})
-                        content = json.dumps(result, ensure_ascii=False, default=str)
-                    except Exception as exc:  # noqa: BLE001
-                        content = json.dumps({"error": str(exc)}, ensure_ascii=False)
+                            args_ok = False
+                    if not args_ok:
+                        content = json.dumps({"error": "Tool arguments must be a valid JSON object."})
+                    else:
+                        try:
+                            result = execute_tool(name, args)
+                            content = json.dumps(result, ensure_ascii=False, default=str)
+                        except Exception as exc:  # noqa: BLE001
+                            content = json.dumps({"error": str(exc)}, ensure_ascii=False)
+                    if len(content) > MAX_TOOL_RESULT_CHARS:
+                        content = content[:MAX_TOOL_RESULT_CHARS] + "…[truncated]"
                     convo.append({"role": "tool", "content": content, "tool_name": name})
             finally:
                 self._clear_active_response(resp)

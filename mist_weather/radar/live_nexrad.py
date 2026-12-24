@@ -1107,6 +1107,8 @@ class LiveChunkAssembler:
         self.radials: list[dict] = []
         self.chunks_seen = 0
         self.sweeps: set[float] = set()
+        self._chunk_keys: set[str] = set()
+        self._seen_radials: set[tuple[float, float, str]] = set()
         self._lowest_elevation: float | None = None
         self._lowest_radials: set[tuple[float, float]] = set()
         self.state = ChunkAssemblyState(
@@ -1135,13 +1137,42 @@ class LiveChunkAssembler:
         self.state.sweeps_received = len(self.sweeps)
         self.state.lowest_tilt_ready = len(self._lowest_radials) >= 180
 
+    MAX_RADIALS = 40000
+
+    def _reset_volume(self) -> None:
+        """Drop accumulated radials for a newer real-time scan (rollover)."""
+        self.radials.clear()
+        self.sweeps.clear()
+        self._seen_radials.clear()
+        self._lowest_elevation = None
+        self._lowest_radials = set()
+        self.chunks_seen = 0
+        self.state.status = "waiting"
+        self.state.complete = False
+        self.state.sweeps_received = 0
+        self.state.lowest_tilt_ready = False
+        self.state.chunks_seen = 0
+        self.state.scan_time = None
+        self.state.volume_id = ""
+        self.state.detail = ""
+
     def ingest(self, key: str, data: bytes) -> bool:
         """Ingest one S/I/E chunk. Returns False when it was skipped."""
         kind = chunk_kind_from_key(key)
         if not kind or not data:
             return False
-        self.chunks_seen += 1
+        if key in self._chunk_keys:
+            return False
         stamp = _chunk_scan_time(key)
+        if kind == "S" and stamp is not None and self.state.scan_time is not None:
+            if stamp > self.state.scan_time:
+                # A newer scan started: reset so radials from two volumes never mix.
+                self._reset_volume()
+            elif stamp < self.state.scan_time and self.radials:
+                # Late chunk from an older scan: ignore it.
+                return False
+        self._chunk_keys.add(key)
+        self.chunks_seen += 1
         if kind == "S":
             if self.state.started_utc is None:
                 self.state.started_utc = datetime.now(timezone.utc)
@@ -1157,10 +1188,30 @@ class LiveChunkAssembler:
         except LiveNexradDecodeError:
             radials = []
         if radials:
-            self.radials.extend(radials)
-            self._note_radials(radials)
+            fresh: list[dict] = []
+            for radial in radials:
+                try:
+                    elev = round(float(radial.get("elevation", 0.0)), 2)
+                    az = round(float(radial.get("azimuth", 0.0)) % 360.0, 1)
+                except (TypeError, ValueError, AttributeError):
+                    continue
+                marker = str(radial.get("message_time"))
+                dedupe_key = (elev, az, marker)
+                if dedupe_key in self._seen_radials:
+                    continue
+                if len(self.radials) + len(fresh) >= self.MAX_RADIALS:
+                    break
+                self._seen_radials.add(dedupe_key)
+                fresh.append(radial)
+            if fresh:
+                self.radials.extend(fresh)
+                self._note_radials(fresh)
         if not self.radials and kind != "E":
             self.state.status = "waiting"
+        elif not self.state.complete:
+            self.state.status = "assembling"
+        elif self.state.complete:
+            self.state.status = "complete"
         self.state.chunks_seen = self.chunks_seen
         self.state.updated_utc = datetime.now(timezone.utc)
         if self.radials:
@@ -1225,8 +1276,16 @@ def assemble_chunk_bytes(
         site=site, product=product,
     )
     order = {"S": 0, "I": 1, "E": 2}
+    seen_keys: set[str] = set()
+    unique_chunks: list[tuple[str, bytes]] = []
+    for item in chunks:
+        key = str(item[0])
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        unique_chunks.append((key, item[1]))
     items = sorted(
-        list(chunks),
+        unique_chunks,
         key=lambda item: (
             order.get(chunk_kind_from_key(item[0]), 9),
             int(_CHUNK_KEY_RE.search(item[0].upper()).group("index") or 0)  # type: ignore[union-attr]
@@ -1289,7 +1348,6 @@ def fetch_chunk_volume(
         for key in final_keys:
             if key in seen:
                 continue
-            seen.add(key)
             cache_path = root / key.rsplit("/", 1)[-1]
             data = b""
             if cache_path.exists():
@@ -1313,12 +1371,18 @@ def fetch_chunk_volume(
                     try:
                         with os.fdopen(fd, "wb") as fh:
                             fh.write(data)
+                            fh.flush()
+                            os.fsync(fh.fileno())
                         os.replace(tmp, cache_path)
                     except OSError:
                         try:
                             os.unlink(tmp)
                         except OSError:
                             pass
+            if not data:
+                # Leave the key unseen so the next poll retries a failed download.
+                continue
+            seen.add(key)
             if assembler.ingest(key, data) and on_chunk is not None:
                 on_chunk(assembler.state, assembler.snapshot(**decode_kwargs) if assembler.radials else None)
         if assembler.state.complete or not follow_end or session is not None:

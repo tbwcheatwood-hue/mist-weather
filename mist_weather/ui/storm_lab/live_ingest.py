@@ -71,11 +71,11 @@ def _normalize_radials(radials: Iterable[dict], product: str) -> list[dict]:
         if not (-5.0 <= elev <= 90.0) or gw <= 0.0:
             continue
         vals = radial.get(key)
+        if vals is None and key == "velocity":
+            vals = radial.get("vel")
         if vals is None:
-            vals = radial.get("reflectivity") if key == "velocity" and product == "velocity_rel" else radial.get("reflectivity")
-            if key == "velocity" and vals is None:
-                vals = radial.get("reflectivity")
-        if vals is None:
+            # Never substitute reflectivity for velocity: that would fabricate
+            # a wind field from dBZ. Skip radials that lack the requested product.
             continue
         arr = np.asarray(vals, dtype=np.float32).ravel()
         if arr.size == 0:
@@ -299,10 +299,14 @@ def _copy_volume_slice(volume: DerivedVolume, *, y0: int, y1: int, x0: int, x1: 
     nx = int(x1 - x0)
     lat_span = volume.lat_max - volume.lat_min
     lon_span = volume.lon_max - volume.lon_min
-    lat_min = volume.lat_min + (y0 / max(1, volume.ny)) * lat_span
-    lat_max = volume.lat_min + (y1 / max(1, volume.ny)) * lat_span
-    lon_min = volume.lon_min + (x0 / max(1, volume.nx)) * lon_span
-    lon_max = volume.lon_min + (x1 / max(1, volume.nx)) * lon_span
+    # Match grid_latlon(): index i maps to min + i/(n-1) * span. The cropped
+    # grid's first/last indices are y0 and y1-1 from the original volume.
+    yden = max(1, volume.ny - 1)
+    xden = max(1, volume.nx - 1)
+    lat_min = volume.lat_min + (y0 / yden) * lat_span
+    lat_max = volume.lat_min + ((y1 - 1) / yden) * lat_span
+    lon_min = volume.lon_min + (x0 / xden) * lon_span
+    lon_max = volume.lon_min + ((x1 - 1) / xden) * lon_span
     def _crop(arr: np.ndarray, extra_axes: bool = True) -> np.ndarray:
         if extra_axes and arr.ndim == 3:
             return np.ascontiguousarray(arr[:, y0:y1, x0:x1])
@@ -360,10 +364,12 @@ def crop_volume_to_cells(volume: DerivedVolume, cells: Iterable[Any], *,
     lon1 = min(volume.lon_max, max(lons) + lon_pad)
     if lat1 <= lat0 or lon1 <= lon0:
         return volume, False
-    y0 = max(0, int(math.floor((lat0 - volume.lat_min) / max(1e-9, volume.lat_max - volume.lat_min) * max(1, volume.ny))) - 1)
-    y1 = min(volume.ny, int(math.ceil((lat1 - volume.lat_min) / max(1e-9, volume.lat_max - volume.lat_min) * max(1, volume.ny))) + 1)
-    x0 = max(0, int(math.floor((lon0 - volume.lon_min) / max(1e-9, volume.lon_max - volume.lon_min) * max(1, volume.nx))) - 1)
-    x1 = min(volume.nx, int(math.ceil((lon1 - volume.lon_min) / max(1e-9, volume.lon_max - volume.lon_min) * max(1, volume.nx))) + 1)
+    yden = max(1, volume.ny - 1)
+    xden = max(1, volume.nx - 1)
+    y0 = max(0, int(math.floor((lat0 - volume.lat_min) / max(1e-9, volume.lat_max - volume.lat_min) * yden)) - 1)
+    y1 = min(volume.ny, int(math.ceil((lat1 - volume.lat_min) / max(1e-9, volume.lat_max - volume.lat_min) * yden)) + 2)
+    x0 = max(0, int(math.floor((lon0 - volume.lon_min) / max(1e-9, volume.lon_max - volume.lon_min) * xden)) - 1)
+    x1 = min(volume.nx, int(math.ceil((lon1 - volume.lon_min) / max(1e-9, volume.lon_max - volume.lon_min) * xden)) + 2)
     if y1 - y0 < 2 or x1 - x0 < 2:
         return volume, False
     if y0 == 0 and y1 == volume.ny and x0 == 0 and x1 == volume.nx:
@@ -409,11 +415,17 @@ def voxelize_scan(
         lat = float(meta.get("lat", getattr(site, "lat", 35.333) if site is not None else 35.333))
         lon = float(meta.get("lon", getattr(site, "lon", -97.278) if site is not None else -97.278))
         elev = float(meta.get("elevation_m", getattr(site, "elevation_m", 369.0) if site is not None else 369.0))
+        scan_time = meta.get("scan_time", getattr(scan, "scan_time", None))
+        if isinstance(scan_time, str):
+            try:
+                scan_time = datetime.fromisoformat(scan_time.replace("Z", "+00:00"))
+            except ValueError:
+                scan_time = None
         res = voxelize_radials(
             radials,
             station_id=str(meta.get("station_id", getattr(scan, "station_id", "KTLX"))),
             lat=lat, lon=lon, elevation_m=elev,
-            scan_time=meta.get("scan_time", getattr(scan, "scan_time", None)),
+            scan_time=scan_time,
             product=str(meta.get("product", getattr(scan, "product", "reflectivity"))),
             max_range_km=float(max_range_km or 230.0),
             nx=int(nx or 96), ny=int(ny or 96), nz=int(nz or 28),

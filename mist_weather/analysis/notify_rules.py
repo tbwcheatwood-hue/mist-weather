@@ -205,7 +205,64 @@ def point_in_rings(lat: float, lon: float, rings: list[list[tuple[float, float]]
     return any(point_in_ring(lat, lon, ring) for ring in rings or [])
 
 
+def _ring_list(raw: Any) -> list[list[tuple[float, float]]]:
+    rings: list[list[tuple[float, float]]] = []
+    if not isinstance(raw, list):
+        return rings
+    for ring in raw:
+        if not isinstance(ring, list) or len(ring) < 3:
+            continue
+        pts: list[tuple[float, float]] = []
+        for pos in ring:
+            try:
+                pts.append((float(pos[1]), float(pos[0])))
+            except (TypeError, ValueError, IndexError):
+                continue
+        if len(pts) >= 3:
+            rings.append(pts)
+    return rings
+
+
+def alert_polygon_groups(alert: Any) -> list[list[list[tuple[float, float]]]]:
+    """Return polygons as ``[outer_ring, hole_ring, ...]`` groups.
+
+    Holes stay attached to their outer ring so containment tests do not treat
+    a point inside a hole as inside the alert.
+    """
+    geometry = _raw_geometry(alert)
+    if not isinstance(geometry, dict):
+        return []
+    gtype = str(geometry.get("type") or "")
+    coords = geometry.get("coordinates")
+    groups: list[list[list[tuple[float, float]]]] = []
+    if gtype == "Polygon":
+        rings = _ring_list(coords)
+        if rings:
+            groups.append(rings)
+    elif gtype == "MultiPolygon" and isinstance(coords, list):
+        for poly in coords:
+            rings = _ring_list(poly)
+            if rings:
+                groups.append(rings)
+    elif gtype == "GeometryCollection":
+        for geom in geometry.get("geometries") or []:
+            groups.extend(alert_polygon_groups({"geometry": geom}))
+    return groups
+
+
+def _point_in_groups(lat: float, lon: float, groups: list[list[list[tuple[float, float]]]]) -> bool:
+    for rings in groups:
+        if not rings:
+            continue
+        if point_in_ring(lat, lon, rings[0]) and not any(point_in_ring(lat, lon, hole) for hole in rings[1:]):
+            return True
+    return False
+
+
 def alert_contains_point(alert: Any, lat: float, lon: float) -> bool:
+    groups = alert_polygon_groups(alert)
+    if groups:
+        return _point_in_groups(lat, lon, groups)
     return point_in_rings(lat, lon, alert_polygon_rings(alert))
 
 
@@ -305,10 +362,12 @@ def normalize_points(points: Any) -> list[dict[str, Any]]:
 
 
 def points_inside_alert(alert: Any, points: Any) -> list[dict[str, Any]]:
+    groups = alert_polygon_groups(alert)
     rings = alert_polygon_rings(alert)
     hits: list[dict[str, Any]] = []
     for pt in normalize_points(points):
-        if rings and point_in_rings(pt["lat"], pt["lon"], rings):
+        inside = _point_in_groups(pt["lat"], pt["lon"], groups) if groups else (bool(rings) and point_in_rings(pt["lat"], pt["lon"], rings))
+        if inside:
             hits.append(pt)
     return hits
 
@@ -316,12 +375,14 @@ def points_inside_alert(alert: Any, points: Any) -> list[dict[str, Any]]:
 def alert_intersects_points(alert: Any, points: Any) -> list[dict[str, Any]]:
     """Points contained by the alert polygon, or whose watch radius touches it."""
     rings = alert_polygon_rings(alert)
+    groups = alert_polygon_groups(alert)
     normalized = normalize_points(points)
     if not rings:
         return []
     hits: list[dict[str, Any]] = []
     for pt in normalized:
-        if point_in_rings(pt["lat"], pt["lon"], rings):
+        inside = _point_in_groups(pt["lat"], pt["lon"], groups) if groups else point_in_rings(pt["lat"], pt["lon"], rings)
+        if inside:
             hits.append(pt)
             continue
         # Also check a small ring around the pin so nearby polygons count.
@@ -383,11 +444,17 @@ def lightning_jump_assessment(
     a rate ratio at or above ``jump_factor``. Returns explicit counts only; no
     data means count 0 and ``has_data`` False.
     """
-    near = lightning_strikes_near(strikes, lat, lon, radius_miles)
+    seq = list(strikes or [])
+    near = lightning_strikes_near(seq, lat, lon, radius_miles)
     recent = 0
     baseline = 0
     for strike in near:
-        age = float(getattr(strike, "age_seconds", 0.0) if not isinstance(strike, dict) else strike.get("age_seconds", 0.0) or 0.0)
+        try:
+            age = float(getattr(strike, "age_seconds", 0.0) if not isinstance(strike, dict) else strike.get("age_seconds", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(age):
+            continue
         if age <= recent_window_seconds:
             recent += 1
         elif age <= baseline_window_seconds:
@@ -408,7 +475,7 @@ def lightning_jump_assessment(
         "baseline_rate_per_min": round(baseline_rate, 3),
         "jump": bool(jump),
         "radius_miles": float(radius_miles),
-        "has_data": bool(near) or len(list(strikes or [])) >= 0,
+        "has_data": bool(seq),
     }
 
 
@@ -550,7 +617,7 @@ def cell_eta_to_point(cell: StormCellTrack, lat: float, lon: float) -> dict[str,
             if cone_hit:
                 break
     return {"eta_minutes": round(eta, 1), "closest_approach_nm": round(closest_nm, 2),
-            "bearing_deg": round(heading, 1), "intersects_cone": bool(cone_hit or lead is not None),
+            "bearing_deg": round(heading, 1), "intersects_cone": bool(cone_hit),
             "lead_minutes": lead}
 
 
@@ -613,6 +680,7 @@ __all__ = [
     "alert_intersects_alert",
     "alert_intersects_points",
     "alert_intersects_polygons",
+    "alert_polygon_groups",
     "alert_polygon_rings",
     "cell_cone_intersects_point",
     "cell_cone_intersects_points",

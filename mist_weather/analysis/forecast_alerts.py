@@ -157,7 +157,8 @@ def _notice(
     location = snapshot.location
     place_id = str(getattr(location, "id", "") or "")
     place_name = str(getattr(location, "label", None) or getattr(location, "name", "") or "")
-    hour_tag = valid_time.astimezone(timezone.utc).strftime("%Y%m%dT%H") if valid_time else "now"
+    valid_utc = _as_utc(valid_time)
+    hour_tag = valid_utc.astimezone(timezone.utc).strftime("%Y%m%dT%H") if valid_utc else "now"
     key = f"{place_id}:{kind}:{key_suffix}:{hour_tag}"
     if NOT_OFFICIAL not in detail:
         detail = f"{detail.rstrip()} {NOT_OFFICIAL}"
@@ -169,7 +170,7 @@ def _notice(
         severity=severity,
         place_id=place_id,
         place_name=place_name,
-        valid_time=valid_time,
+        valid_time=valid_utc,
         fetched_at=_as_utc(getattr(snapshot, "fetched_at", None)),
         source=source,
         mode=str(getattr(snapshot, "mode", "") or "live"),

@@ -8,6 +8,7 @@ accepted, there is no cloud fallback and no automatic model download.
 from __future__ import annotations
 
 import ipaddress
+import math
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -208,7 +209,13 @@ class AIAdapter:
         self.allow_lan = bool(allow_lan)
         self.base_url = validate_endpoint_url(base_url) if self.allow_lan else validate_loopback_url(base_url)
         self.model = (model or "").strip()
-        self.timeout = float(timeout)
+        try:
+            t = float(timeout)
+        except (TypeError, ValueError):
+            t = 20.0
+        if not math.isfinite(t):
+            t = 20.0
+        self.timeout = min(300.0, max(1.0, t))
         self._session = session
         self.api_key = (api_key or "").strip()
         self._cancel_event = threading.Event()
@@ -328,7 +335,10 @@ def make_adapter(
         provider = str(endpoint.get("provider", provider))
         base_url = str(endpoint.get("base_url", base_url))
         model = str(endpoint.get("model", model))
-        timeout = float(endpoint.get("timeout", timeout))
+        try:
+            timeout = float(endpoint.get("timeout", timeout))
+        except (TypeError, ValueError):
+            timeout = 20.0
     raw_provider = str(provider or "ollama").strip().lower()
     normalized = normalize_ai_provider(raw_provider)
     if normalized not in _ALLOWED_AI_PROVIDERS:

@@ -11,6 +11,7 @@ stale data explicitly instead of inventing values.
 """
 from __future__ import annotations
 
+import copy
 import ipaddress
 import json
 import sys
@@ -190,10 +191,10 @@ class McpServer:
         if method == "notifications/initialized" or method.startswith("notifications/"):
             return None
         if method == "initialize":
-            requested = params.get("protocolVersion")
-            version = requested if isinstance(requested, str) and requested else PROTOCOL_VERSION
+            # Only one protocol version is implemented; reply with what we support
+            # instead of echoing an arbitrary client string.
             result = {
-                "protocolVersion": version,
+                "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
                 "instructions": (
@@ -209,7 +210,7 @@ class McpServer:
         if method == "prompts/list":
             return None if is_notification else _result(msg_id, {"prompts": []})
         if method == "tools/list":
-            return None if is_notification else _result(msg_id, {"tools": _MCP_TOOLS})
+            return None if is_notification else _result(msg_id, {"tools": copy.deepcopy(_MCP_TOOLS)})
         if method == "tools/call":
             name = params.get("name")
             arguments = params.get("arguments")
@@ -257,12 +258,18 @@ class McpServer:
         """Serve newline-delimited JSON-RPC on stdin/stdout until EOF."""
         inp = stdin or sys.stdin
         out = stdout or sys.stdout
-        for raw in inp:
-            reply = self.handle_json_line(raw)
-            if reply is None:
-                continue
-            out.write(reply + "\n")
-            out.flush()
+        try:
+            for raw in inp:
+                if len(raw) > 1_000_000:
+                    reply: str | None = json.dumps(_error(None, -32600, "Request too large"), ensure_ascii=False)
+                else:
+                    reply = self.handle_json_line(raw)
+                if reply is None:
+                    continue
+                out.write(reply + "\n")
+                out.flush()
+        except (BrokenPipeError, OSError, KeyboardInterrupt):
+            pass
         return 0
 
 
@@ -319,6 +326,7 @@ def make_http_server(server: McpServer, host: str = "127.0.0.1", port: int = 876
     if not is_loopback_host(host):
         raise ValueError("The MIST MCP server binds to a loopback address only.")
     httpd = ThreadingHTTPServer((host, int(port)), _McpHttpHandler)
+    httpd.daemon_threads = True
     httpd.mcp_server = server  # type: ignore[attr-defined]
     return httpd
 
@@ -332,10 +340,15 @@ class LiveContextProvider:
     """
 
     def __init__(self, *, refresh_seconds: float = 60.0, offline: bool = False) -> None:
-        self.refresh_seconds = float(refresh_seconds)
+        try:
+            refresh = float(refresh_seconds)
+        except (TypeError, ValueError):
+            refresh = 60.0
+        self.refresh_seconds = refresh if refresh > 0 else 60.0
         self.offline = bool(offline)
         self._cached: dict[str, Any] = {}
         self._fetched_at = 0.0
+        self._lock = threading.Lock()
 
     def _fetch(self) -> dict[str, Any]:
         from ..config import load_config
@@ -372,13 +385,14 @@ class LiveContextProvider:
             }
 
     def __call__(self) -> dict[str, Any]:
-        now = time.monotonic()
-        if self._cached and (now - self._fetched_at) < self.refresh_seconds:
-            return self._cached
-        ctx = self._fetch()
-        self._cached = ctx
-        self._fetched_at = now
-        return ctx
+        with self._lock:
+            now = time.monotonic()
+            if self._cached and (now - self._fetched_at) < self.refresh_seconds:
+                return self._cached
+            ctx = self._fetch()
+            self._cached = ctx
+            self._fetched_at = time.monotonic()
+            return ctx
 
 
 def run_stdio_from_config(*, offline: bool | None = None) -> int:

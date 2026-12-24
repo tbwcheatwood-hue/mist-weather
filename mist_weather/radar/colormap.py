@@ -67,18 +67,20 @@ def dbz_to_rgb(dbz: np.ndarray | float, accessible: bool = False) -> np.ndarray:
     arr = np.asarray(dbz, dtype=np.float32)
     stops = _stops(accessible)
     xs = np.array([s[0] for s in stops], dtype=np.float32)
+    finite = np.isfinite(arr)
+    filled = np.where(finite, arr, -30.0)
     out = np.zeros(arr.shape + (3,), dtype=np.float32)
     for channel in range(3):
         ys = np.array([s[1][channel] for s in stops], dtype=np.float32)
-        out[..., channel] = np.interp(np.nan_to_num(arr, nan=-30.0), xs, ys)
+        out[..., channel] = np.interp(filled, xs, ys)
     out = np.clip(out, 0, 255).astype(np.uint8)
-    out[np.isnan(arr)] = 0
-    return out
+    return np.where(finite[..., None], out, 0).astype(np.uint8)
 
 
 def dbz_alpha_strength(dbz: np.ndarray | float) -> np.ndarray:
     """Smooth 0..1 opacity ramp for a reflectivity value (dark-mode grading)."""
-    arr = np.nan_to_num(np.asarray(dbz, dtype=np.float32), nan=-30.0)
+    raw = np.asarray(dbz, dtype=np.float32)
+    arr = np.where(np.isfinite(raw), raw, -30.0)
     lo, hi = ALPHA_RAMP_DBZ
     t = np.clip((arr - lo) / max(1e-6, hi - lo), 0.0, 1.0)
     # Smoothstep so the outer mist skirts fade in without a hard edge.
@@ -87,7 +89,8 @@ def dbz_alpha_strength(dbz: np.ndarray | float) -> np.ndarray:
 
 def volume_alpha_strength(dbz: np.ndarray | float) -> np.ndarray:
     """Density profile for the 3D raymarcher (soft skirts, dense cores)."""
-    arr = np.nan_to_num(np.asarray(dbz, dtype=np.float32), nan=-30.0)
+    raw = np.asarray(dbz, dtype=np.float32)
+    arr = np.where(np.isfinite(raw), raw, -30.0)
     t = np.clip((arr - 5.0) / 55.0, 0.0, 1.0)
     return np.power(t, 1.55).astype(np.float32)
 
@@ -100,9 +103,11 @@ def dbz_to_rgba_volume(dbz: np.ndarray, quality: np.ndarray, accessible: bool = 
     q = np.asarray(quality)
     # Volume alpha profile: translucent misty skirts (15-30 dBZ) and dense
     # glowing cores (55-75 dBZ) so the raymarcher builds a soft cloud.
-    t = np.clip((np.nan_to_num(dbz, nan=-30.0) - 5.0) / 55.0, 0.0, 1.0)
-    strength = np.power(t, 1.55).astype(np.float32)
-    alpha = np.zeros(dbz.shape, dtype=np.float32)
+    arr = np.asarray(dbz, dtype=np.float32)
+    finite = np.isfinite(arr)
+    t = np.clip((np.where(finite, arr, -30.0) - 5.0) / 55.0, 0.0, 1.0)
+    strength = np.where(finite, np.power(t, 1.55), 0.0).astype(np.float32)
+    alpha = np.zeros(arr.shape, dtype=np.float32)
     gate = q == QUALITY_GATE
     gridded = q == QUALITY_GRIDDED
     alpha[gate] = (0.94 * strength)[gate]
@@ -117,8 +122,11 @@ def dbz_to_rgba_image(dbz: np.ndarray, quality: np.ndarray, opacity: float = 1.0
     rgba = np.zeros(rgb.shape[:-1] + (4,), dtype=np.uint8)
     rgba[..., :3] = rgb
     q = np.asarray(quality)
-    strength = np.clip((np.nan_to_num(dbz, nan=-30.0) + 5.0) / 18.0, 0.30, 1.0)
+    arr = np.asarray(dbz, dtype=np.float32)
+    finite = np.isfinite(arr)
+    strength = np.clip((np.where(finite, arr, -30.0) + 5.0) / 18.0, 0.30, 1.0)
     alpha = np.where(q == QUALITY_GATE, 0.94, np.where(q == QUALITY_GRIDDED, 0.66, 0.0)) * strength
+    alpha = np.where(finite, alpha, 0.0)
     rgba[..., 3] = np.clip(alpha * opacity * 255.0, 0, 255).astype(np.uint8)
     return rgba
 
@@ -197,14 +205,14 @@ def velocity_to_rgb(vel: np.ndarray | float) -> np.ndarray:
     """Map velocity (m/s) to uint8 RGB. NaN maps to transparent black."""
     arr = np.asarray(vel, dtype=np.float32)
     xs = np.array([s[0] for s in VELOCITY_STOPS], dtype=np.float32)
+    finite = np.isfinite(arr)
+    filled = np.where(finite, arr, 0.0)
     out = np.zeros(arr.shape + (3,), dtype=np.float32)
-    filled = np.nan_to_num(arr, nan=0.0)
     for channel in range(3):
         ys = np.array([s[1][channel] for s in VELOCITY_STOPS], dtype=np.float32)
         out[..., channel] = np.interp(filled, xs, ys)
     out = np.clip(out, 0, 255).astype(np.uint8)
-    out[np.isnan(arr)] = 0
-    return out
+    return np.where(finite[..., None], out, 0).astype(np.uint8)
 
 
 def velocity_to_rgba_volume(vel: np.ndarray, quality: np.ndarray) -> np.ndarray:
@@ -230,12 +238,14 @@ def velocity_to_rgba_volume(vel: np.ndarray, quality: np.ndarray) -> np.ndarray:
 
 def velocity_to_rgba_image(vel: np.ndarray, quality: np.ndarray, opacity: float = 1.0) -> np.ndarray:
     """RGBA8 flat image for 2D maps. Alpha 0 = missing."""
-    rgb = velocity_to_rgb(vel)
+    arr = np.asarray(vel, dtype=np.float32)
+    rgb = velocity_to_rgb(arr)
     rgba = np.zeros(rgb.shape[:-1] + (4,), dtype=np.uint8)
     rgba[..., :3] = rgb
     q = np.asarray(quality)
     lo, hi = VELOCITY_ALPHA_SCALE
     alpha = np.where(q == QUALITY_GATE, hi, np.where(q == QUALITY_GRIDDED, lo, 0.0))
+    alpha = np.where(np.isfinite(arr), alpha, 0.0)
     rgba[..., 3] = np.clip(alpha * opacity * 255.0, 0, 255).astype(np.uint8)
     return rgba
 
@@ -404,14 +414,14 @@ def product_to_rgb(product: object, values: np.ndarray | float) -> np.ndarray:
         return velocity_to_rgb(arr)
     stops = product_stops(prod)
     xs = np.array([s[0] for s in stops], dtype=np.float32)
+    finite = np.isfinite(arr)
     out = np.zeros(arr.shape + (3,), dtype=np.float32)
-    filled = np.nan_to_num(arr, nan=float(stops[0][0]))
+    filled = np.where(finite, arr, float(stops[0][0]))
     for channel in range(3):
         ys = np.array([s[1][channel] for s in stops], dtype=np.float32)
         out[..., channel] = np.interp(filled, xs, ys)
     out = np.clip(out, 0, 255).astype(np.uint8)
-    out[np.isnan(arr)] = 0
-    return out
+    return np.where(finite[..., None], out, 0).astype(np.uint8)
 
 
 def product_to_rgba_image(
@@ -426,7 +436,12 @@ def product_to_rgba_image(
     """RGBA8 flat image for any product. Alpha 0 = missing/RF (never clear air)."""
     prod = normalize_product(product)
     if prod == RadarProduct.REF:
-        return dbz_to_rgba_image(values, quality, opacity)
+        rgba = dbz_to_rgba_image(values, quality, opacity)
+        if rf_mask is not None and np.shape(rf_mask) == np.shape(values):
+            rf = np.asarray(rf_mask, dtype=bool)
+            rgba[rf, 0:3] = RF_PURPLE
+            rgba[rf, 3] = int(0.85 * opacity * 255.0)
+        return rgba
     if prod in (RadarProduct.VEL, RadarProduct.SRV):
         rgba = velocity_to_rgba_image(values, quality, opacity)
         if rf_mask is not None and np.shape(rf_mask) == np.shape(values):
@@ -499,17 +514,22 @@ def dealias_velocity(vel: np.ndarray, nyquist: float | None = None) -> np.ndarra
     ambiguous interval by the standard ±2*Vn adjustment.
     """
     arr = np.asarray(vel, dtype=np.float32).copy()
-    if nyquist is None or float(nyquist) <= 0:
+    if nyquist is None:
         return arr
-    vn = float(nyquist)
+    try:
+        vn = float(nyquist)
+    except (TypeError, ValueError):
+        return arr
+    if not np.isfinite(vn) or vn <= 0:
+        return arr
     finite = np.isfinite(arr)
     folded = finite & (np.abs(arr) > vn)
     if not np.any(folded):
         return arr
-    over = arr > vn
-    under = arr < -vn
-    arr[folded & over] = arr[folded & over] - 2.0 * vn
-    arr[folded & under] = arr[folded & under] + 2.0 * vn
+    # Fold any number of Nyquist intervals back into [-Vn, Vn]. Values already
+    # inside the interval (including +/-Vn themselves) are left unchanged.
+    wrapped = ((arr[folded] + vn) % (2.0 * vn)) - vn
+    arr[folded] = wrapped.astype(np.float32)
     return arr
 
 

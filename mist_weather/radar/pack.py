@@ -1,6 +1,7 @@
 """Reader for the offline storm pack. Arrays stay out of SQLite and load lazily."""
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 from collections import OrderedDict
@@ -51,6 +52,61 @@ class StormPack:
             for f in self.manifest["frames"]
         ]
         self.peak_cached_bytes = 0
+        self._verify_checksums()
+
+    # ---- integrity ----------------------------------------------------
+    def _safe_pack_path(self, relative: object) -> Path | None:
+        """Resolve a manifest path only when it stays inside the pack directory."""
+        if not isinstance(relative, str) or not relative.strip():
+            return None
+        rel = Path(relative.strip())
+        if rel.is_absolute():
+            return None
+        try:
+            base = self.pack_dir.resolve()
+            target = (self.pack_dir / rel).resolve()
+            target.relative_to(base)
+        except (OSError, ValueError):
+            return None
+        return target
+
+    def _verify_checksums(self) -> bool:
+        """Validate SHA256SUMS.json when present. Never raises on absent file."""
+        sums_path = self.pack_dir / "SHA256SUMS.json"
+        if not sums_path.exists():
+            return False
+        try:
+            raw = json.loads(sums_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError) as exc:
+            raise ValueError(f"storm pack checksum file is unreadable: {exc}") from exc
+        files = raw.get("files") if isinstance(raw, dict) else None
+        if not isinstance(files, dict) or not files:
+            raise ValueError("storm pack checksum file has no file entries")
+        for name, info in files.items():
+            target = self._safe_pack_path(name)
+            if target is None:
+                raise ValueError(f"storm pack checksum path escapes pack directory: {name!r}")
+            if not isinstance(info, dict):
+                raise ValueError(f"storm pack checksum entry is malformed: {name}")
+            try:
+                data = target.read_bytes()
+            except OSError as exc:
+                raise ValueError(f"storm pack file is missing: {name}") from exc
+            expected_bytes = info.get("bytes")
+            expected_len: int | None = None
+            if expected_bytes is not None:
+                try:
+                    expected_len = int(expected_bytes)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"storm pack size entry is malformed: {name}") from exc
+            if expected_len is not None and len(data) != expected_len:
+                raise ValueError(f"storm pack file size mismatch: {name}")
+            expected = str(info.get("sha256") or "").strip().lower()
+            if len(expected) != 64:
+                raise ValueError(f"storm pack checksum entry is malformed: {name}")
+            if hashlib.sha256(data).hexdigest() != expected:
+                raise ValueError(f"storm pack checksum mismatch: {name}")
+        return True
 
     # ---- metadata -----------------------------------------------------
     @property
@@ -128,19 +184,39 @@ class StormPack:
             entry = self._entries.get(frame_id)
             if entry is None or entry.get("missing", False):
                 return None
-            path = self.pack_dir / entry["file"]
-            with np.load(path, allow_pickle=False) as z:
-                dbz = np.array(z["dbz"], dtype=np.float32)
-                quality = np.array(z["quality"], dtype=np.uint8)
-                gate_az = np.array(z["gate_azimuth_deg"], dtype=np.float32)
-                gate_range = np.array(z["gate_range_km"], dtype=np.float32)
-                gate_sweep = np.array(z["gate_sweep"], dtype=np.int16)
-                comp_dbz = np.array(z["composite_dbz"], dtype=np.float32)
-                comp_q = np.array(z["composite_quality"], dtype=np.uint8)
-                comp_sweep = np.array(z["composite_source_sweep"], dtype=np.int16)
+            path = self._safe_pack_path(entry.get("file"))
+            if path is None:
+                raise ValueError(f"pack frame {frame_id} has an unsafe or missing file path")
+            try:
+                with np.load(path, allow_pickle=False) as z:
+                    dbz = np.array(z["dbz"], dtype=np.float32)
+                    quality = np.array(z["quality"], dtype=np.uint8)
+                    gate_az = np.array(z["gate_azimuth_deg"], dtype=np.float32)
+                    gate_range = np.array(z["gate_range_km"], dtype=np.float32)
+                    gate_sweep = np.array(z["gate_sweep"], dtype=np.int16)
+                    comp_dbz = np.array(z["composite_dbz"], dtype=np.float32)
+                    comp_q = np.array(z["composite_quality"], dtype=np.uint8)
+                    comp_sweep = np.array(z["composite_source_sweep"], dtype=np.int16)
+            except (OSError, ValueError, KeyError, EOFError, RuntimeError) as exc:
+                raise ValueError(f"pack frame {frame_id} is unreadable: {exc}") from exc
+            grid = self.grid
+            try:
+                nz, ny, nx = int(grid["nz"]), int(grid["ny"]), int(grid["nx"])
+                lat_min, lat_max = float(grid["lat_min"]), float(grid["lat_max"])
+                lon_min, lon_max = float(grid["lon_min"]), float(grid["lon_max"])
+                z_min, z_max = float(grid["z_min_km"]), float(grid["z_max_km"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError(f"pack grid metadata is malformed: {exc}") from exc
+            if nz < 1 or ny < 1 or nx < 1 or not (lat_max > lat_min and lon_max > lon_min and z_max >= z_min):
+                raise ValueError("pack grid bounds are invalid")
+            shape3 = (nz, ny, nx)
+            shape2 = (ny, nx)
+            if (dbz.shape != shape3 or quality.shape != shape3 or gate_az.shape != shape3
+                    or gate_range.shape != shape3 or gate_sweep.shape != shape3
+                    or comp_dbz.shape != shape2 or comp_q.shape != shape2 or comp_sweep.shape != shape2):
+                raise ValueError(f"pack frame {frame_id} array shapes do not match the manifest grid")
             if np.any(np.isfinite(dbz) != (quality != QUALITY_NONE)):
                 raise ValueError(f"pack frame {frame_id} has a NaN/quality-mask mismatch")
-            grid = self.grid
             radar = self.radar
             scan_time = parse_time(entry["time"])
             sweeps = [

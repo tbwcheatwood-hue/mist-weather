@@ -373,18 +373,27 @@ def fetch_live_radar_frames(
         now = now.replace(tzinfo=timezone.utc)
     now = now.astimezone(timezone.utc)
     candidate_frames = build_iem_frames(now=now, limit=limit, site=site)
-    probe_frame = candidate_frames[-1] if candidate_frames else None
-    if probe_frame is not None:
+    # Probe newest to oldest: the newest 5-minute slot may not be uploaded yet.
+    for idx in range(len(candidate_frames) - 1, -1, -1):
+        probe_frame = candidate_frames[idx]
         try:
             probe = _http_get(
                 session, _format_tile_url(probe_frame.url_template, 7, 12, 5),
                 timeout=timeout, headers={"User-Agent": USER_AGENT},
             )
             if getattr(probe, "ok", False) or getattr(probe, "status_code", 0) == 200:
-                save_cached_frames(candidate_frames, cache)
-                return candidate_frames
+                working = candidate_frames[:idx + 1]
+                save_cached_frames(working, cache)
+                return working[-limit:] if limit else working
         except Exception:
-            pass
+            continue
+        finally:
+            close = getattr(locals().get("probe"), "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
     if allow_cache:
         return load_cached_frames(cache, limit=limit)
     return []
@@ -624,7 +633,12 @@ def geometry_polygons(geometry: Any) -> list[list[list[tuple[float, float]]]]:
             pts: list[tuple[float, float]] = []
             try:
                 for pos in ring:
-                    pts.append((float(pos[1]), float(pos[0])))
+                    lat, lon = float(pos[1]), float(pos[0])
+                    if not (math.isfinite(lat) and math.isfinite(lon)):
+                        raise ValueError("non-finite coordinate")
+                    if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+                        raise ValueError("out-of-range coordinate")
+                    pts.append((lat, lon))
             except (TypeError, ValueError, IndexError):
                 continue
             if len(pts) >= 3:
@@ -749,7 +763,7 @@ def mrms_decoder_available() -> bool:
 def _parse_mrms_time(key: str) -> datetime | None:
     import re
 
-    m = re.search(r"MRMS_[A-Za-z0-9_]+_(\d{8})-(\d{6})", key)
+    m = re.search(r"MRMS_[^/]*?_(\d{8})-(\d{6})", key)
     if not m:
         return None
     try:
@@ -774,32 +788,41 @@ def find_latest_mrms_key(
         now = now.replace(tzinfo=timezone.utc)
     now = now.astimezone(timezone.utc)
     sess = session or requests
-    # The bucket layout includes a multi-level directory of year/month/day.
-    prefix = f"{prefix_base}/{now:%Y/%m/%d}/"
-    url = MRMS_BUCKET_URL + "/?" + urlencode({"list-type": "2", "prefix": prefix, "max-keys": "1000"})
-    try:
-        resp = sess.get(url, timeout=timeout, headers={"User-Agent": USER_AGENT})
-    except Exception as exc:
-        raise MrmsUnavailableError(f"MRMS listing failed: {exc}", kind="network") from exc
-    code = getattr(resp, "status_code", 0)
-    if code != 200:
-        raise MrmsUnavailableError(f"MRMS listing failed: HTTP {code}", kind="network")
     import xml.etree.ElementTree as ET
 
-    raw = getattr(resp, "content", b"") or b""
-    upper = raw.upper()
-    if b"<!DOCTYPE" in upper or b"<!ENTITY" in upper:
-        raise MrmsUnavailableError("MRMS listing contained a DTD", kind="parse")
-    try:
-        root = ET.fromstring(raw)
-    except ET.ParseError as exc:
-        raise MrmsUnavailableError(f"MRMS listing was not valid XML: {exc}", kind="parse") from exc
-    keys = []
-    for elem in root.iter():
-        tag = elem.tag.rsplit("}", 1)[-1]
-        if tag == "Key" and elem.text and (elem.text.endswith(".grib2.gz") or elem.text.endswith(".grib2")):
-            keys.append(elem.text)
+    # NOAA MRMS keys use YYYYMMDD; older mirrors/layouts use YYYY/MM/DD.
+    keys: list[str] = []
+    last_error = ""
+    last_code = 0
+    for prefix in (f"{prefix_base}/{now:%Y%m%d}/", f"{prefix_base}/{now:%Y/%m/%d}/"):
+        url = MRMS_BUCKET_URL + "/?" + urlencode({"list-type": "2", "prefix": prefix, "max-keys": "1000"})
+        try:
+            resp = sess.get(url, timeout=timeout, headers={"User-Agent": USER_AGENT})
+        except Exception as exc:
+            last_error = str(exc)
+            last_code = 0
+            continue
+        last_code = getattr(resp, "status_code", 0)
+        if last_code != 200:
+            last_error = f"HTTP {last_code}"
+            continue
+        raw = getattr(resp, "content", b"") or b""
+        upper = raw.upper()
+        if b"<!DOCTYPE" in upper or b"<!ENTITY" in upper:
+            raise MrmsUnavailableError("MRMS listing contained a DTD", kind="parse")
+        try:
+            root = ET.fromstring(raw)
+        except ET.ParseError as exc:
+            raise MrmsUnavailableError(f"MRMS listing was not valid XML: {exc}", kind="parse") from exc
+        for elem in root.iter():
+            tag = elem.tag.rsplit("}", 1)[-1]
+            if tag == "Key" and elem.text and (elem.text.endswith(".grib2.gz") or elem.text.endswith(".grib2")):
+                keys.append(elem.text)
+        if keys:
+            break
     if not keys:
+        if last_error:
+            raise MrmsUnavailableError(f"MRMS listing failed: {last_error}", kind="network")
         raise MrmsUnavailableError(f"No MRMS {product} files found for {now:%Y-%m-%d}", kind="empty")
     key = sorted(keys)[-1]
     from urllib.parse import quote
@@ -835,33 +858,34 @@ def _decode_grib2_simple(data: bytes) -> tuple[Any, dict[str, Any]] | None:
             if sec_len < 5 or pos + sec_len > total_len:
                 return None
             body = data[pos + 5:pos + sec_len]
-            if sec_num == 3 and len(body) >= 14:
-                grid_def = body[5]
-                meta["grid_template"] = grid_def
-                if grid_def == 0 and len(body) >= 30:
-                    nx = int.from_bytes(body[24:28], "big")
-                    ny = int.from_bytes(body[28:32], "big")
+            if sec_num == 3 and len(body) >= 9:
+                grid_template = int.from_bytes(body[7:9], "big")
+                meta["grid_template"] = grid_template
+                if grid_template == 0 and len(body) >= 33:
+                    nx = int.from_bytes(body[25:29], "big")
+                    ny = int.from_bytes(body[29:33], "big")
                     meta["nx"], meta["ny"] = nx, ny
-            elif sec_num == 5 and len(body) >= 11:
+            elif sec_num == 5 and len(body) >= 15:
                 num_points = int.from_bytes(body[0:4], "big")
-                drt = int.from_bytes(body[5:7], "big")
-                if drt != 0:
+                drt = int.from_bytes(body[4:6], "big")
+                if drt != 0 or num_points <= 0:
                     return None
-                ref_raw = body[7:11]
+                ref_raw = body[6:10]
                 meta["_ref"] = struct.unpack(">f", ref_raw)[0]
-                meta["_bin_scale"] = struct.unpack(">h", body[11:13])[0] if len(body) >= 13 else 0
-                meta["_dec_scale"] = struct.unpack(">h", body[13:15])[0] if len(body) >= 15 else 0
-                meta["_bits"] = body[15] if len(body) >= 16 else 0
+                meta["_bin_scale"] = struct.unpack(">h", body[10:12])[0]
+                meta["_dec_scale"] = struct.unpack(">h", body[12:14])[0]
+                meta["_bits"] = body[14]
                 meta["_num_points"] = num_points
             elif sec_num == 7 and "_ref" in meta:
                 bits = int(meta.get("_bits", 0))
                 num_points = int(meta.get("_num_points", 0))
                 if bits == 0:
                     values = np.full(num_points, float(meta["_ref"]), dtype=np.float32)
-                else:
-                    raw_bits = int.from_bytes(body, "big")
+                elif bits <= 32:
                     nbytes = (num_points * bits + 7) // 8
                     raw_bytes = body[:nbytes]
+                    if num_points <= 0 or len(raw_bytes) < nbytes:
+                        return None
                     unpacked = np.zeros(num_points, dtype=np.uint32)
                     bit_pos = 0
                     for i in range(num_points):
@@ -876,6 +900,9 @@ def _decode_grib2_simple(data: bytes) -> tuple[Any, dict[str, Any]] | None:
                     vals = (float(meta["_ref"]) + vals) / (10.0 ** int(meta["_dec_scale"]))
                     values = vals.astype(np.float32)
                 meta["_decoded"] = True
+            else:
+                if sec_num == 7 and "_ref" in meta:
+                    return None
             pos += sec_len
         if values is None:
             return None
@@ -915,12 +942,26 @@ def decode_mrms_grib2(data: bytes, *, product: str = "reflectivity", key: str = 
             "no decoder is installed, so MRMS layers stay unavailable.",
             kind="decoder_missing",
         )
+    import tempfile
+
     try:
         import cfgrib  # type: ignore
 
-        ds = cfgrib.open_dataset(data)  # pragma: no cover - requires optional library
-        var = next(iter(ds.data_vars))
-        return _MrmsGrid(product, key, ds[var].values, units=str(ds[var].attrs.get("units", "")))
+        fd, name = tempfile.mkstemp(suffix=".grib2")
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(bytes(data))
+            ds = cfgrib.open_dataset(name)  # pragma: no cover - requires optional library
+            try:
+                var = next(iter(ds.data_vars))
+                return _MrmsGrid(product, key, np.asarray(ds[var].values), units=str(ds[var].attrs.get("units", "")))
+            finally:
+                ds.close()
+        finally:
+            try:
+                os.unlink(name)
+            except OSError:
+                pass
     except Exception as exc:
         raise MrmsUnavailableError(f"MRMS decoder failed: {exc}", kind="decode") from exc
 

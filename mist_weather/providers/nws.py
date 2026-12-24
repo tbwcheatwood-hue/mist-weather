@@ -14,6 +14,7 @@ is unavailable. The provider never falls back to sample data for a real place.
 """
 from __future__ import annotations
 
+import math
 import os
 import time
 from dataclasses import dataclass
@@ -102,15 +103,34 @@ def _num(value: Any) -> float | None:
     if isinstance(value, bool) or value is None:
         return None
     if isinstance(value, (int, float)):
-        return float(value)
+        number = float(value)
+        return number if math.isfinite(number) else None
     if isinstance(value, str):
         try:
-            return float(value.strip())
+            number = float(value.strip())
         except ValueError:
             return None
+        return number if math.isfinite(number) else None
     if isinstance(value, dict):
         return _num(value.get("value"))
     return None
+
+
+def _parse_feed_time(value: Any) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    return parse_time(value)
+
+
+def _payload_update_time(payload: Any) -> datetime | None:
+    if not isinstance(payload, dict):
+        return None
+    raw = payload.get("updateTime")
+    if raw is None:
+        props = payload.get("properties")
+        if isinstance(props, dict):
+            raw = props.get("updateTime")
+    return _parse_feed_time(raw)
 
 
 def _temperature_f(value: Any, unit: Any = "F") -> float | None:
@@ -222,17 +242,20 @@ def _obs_visibility_mi(props: dict[str, Any]) -> float | None:
 
 
 def parse_hourly(data: dict[str, Any]) -> list[HourlyPeriod]:
-    periods = ((data or {}).get("properties") or {}).get("periods")
+    if not isinstance(data, dict):
+        data = {}
+    props = data.get("properties")
+    periods = props.get("periods") if isinstance(props, dict) else None
     if not isinstance(periods, list):
         raise FeedError("hourly forecast response has no periods list")
     out: list[HourlyPeriod] = []
     for item in periods:
         if not isinstance(item, dict):
             continue
-        start = parse_time(item.get("startTime"))
+        start = _parse_feed_time(item.get("startTime"))
         if start is None:
             continue
-        end = parse_time(item.get("endTime")) or (start + timedelta(hours=1))
+        end = _parse_feed_time(item.get("endTime")) or (start + timedelta(hours=1))
         temp_f = _temperature_f(item.get("temperature"), item.get("temperatureUnit", "F"))
         pop = _pop_percent(item.get("probabilityOfPrecipitation"))
         wind_mph, wind_text = _wind_from_forecast(item.get("windSpeed"))
@@ -263,17 +286,20 @@ def parse_hourly(data: dict[str, Any]) -> list[HourlyPeriod]:
 
 
 def parse_daily(data: dict[str, Any]) -> list[DailyPeriod]:
-    periods = ((data or {}).get("properties") or {}).get("periods")
+    if not isinstance(data, dict):
+        data = {}
+    props = data.get("properties")
+    periods = props.get("periods") if isinstance(props, dict) else None
     if not isinstance(periods, list):
         raise FeedError("daily forecast response has no periods list")
     out: list[DailyPeriod] = []
     for item in periods:
         if not isinstance(item, dict):
             continue
-        start = parse_time(item.get("startTime"))
+        start = _parse_feed_time(item.get("startTime"))
         if start is None:
             continue
-        end = parse_time(item.get("endTime")) or (start + timedelta(hours=12))
+        end = _parse_feed_time(item.get("endTime")) or (start + timedelta(hours=12))
         wind_mph, wind_text = _wind_from_forecast(item.get("windSpeed"))
         gust_mph, _ = _wind_from_forecast(item.get("windGust"))
         out.append(
@@ -303,8 +329,12 @@ def parse_observation(
     lat: float | None = None,
     lon: float | None = None,
 ) -> Observation:
-    props = (data or {}).get("properties") or {}
-    stamp = parse_time(props.get("timestamp"))
+    if not isinstance(data, dict):
+        data = {}
+    props = data.get("properties")
+    if not isinstance(props, dict):
+        props = {}
+    stamp = _parse_feed_time(props.get("timestamp"))
     if stamp is None:
         raise FeedError(f"station {station_id} observation has no usable timestamp")
     temp_f = _obs_temp(props, "temperature")
@@ -420,10 +450,20 @@ class NWSProvider:
         }
 
     # ---- transport -----------------------------------------------------
+    @staticmethod
+    def _close_response(response: Any) -> None:
+        close = getattr(response, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
+
     def _request_json(self, url: str, *, params: dict[str, Any] | None = None) -> Any:
         last_error = "request failed"
         attempts = self.max_retries + 1
         for attempt in range(attempts):
+            response = None
             try:
                 response = self.session.get(url, headers=self.headers, timeout=self.timeout, params=params)
                 status = int(getattr(response, "status_code", 200))
@@ -434,8 +474,10 @@ class NWSProvider:
                         try:
                             retry_after = float((getattr(response, "headers", {}) or {}).get("Retry-After", ""))
                             delay = max(delay, min(retry_after, MAX_RETRY_AFTER_SECONDS))
-                        except (TypeError, ValueError):
+                        except (TypeError, ValueError, AttributeError):
                             pass
+                    self._close_response(response)
+                    response = None
                     self.sleep_fn(delay)
                     continue
                 if status >= 400:
@@ -455,6 +497,9 @@ class NWSProvider:
                     self.sleep_fn(self.retry_delay)
                     continue
                 raise FeedError(last_error) from exc
+            finally:
+                if response is not None:
+                    self._close_response(response)
         raise FeedError(last_error)
 
     def _cached_json(
@@ -941,7 +986,7 @@ class NWSProvider:
                 units="imperial (F, mph, %, inHg, mi)",
                 valid_time=hourly[0].start if hourly else hourly_got.entry.fetched_at,
                 fetch_time=hourly_got.entry.fetched_at,
-                issue_time=parse_time((payload_update.get("updateTime") or (payload_update.get("properties") or {}).get("updateTime"))),
+                issue_time=_payload_update_time(payload_update),
                 mode="cached" if hourly_got.stale else "live",
                 url=hourly_got.url,
                 attribution=NWS_ATTRIBUTION,
@@ -957,7 +1002,7 @@ class NWSProvider:
                 units="imperial (F, mph, %, inHg, mi)",
                 valid_time=daily[0].start if daily else daily_got.entry.fetched_at,
                 fetch_time=daily_got.entry.fetched_at,
-                issue_time=parse_time((payload_update.get("updateTime") or (payload_update.get("properties") or {}).get("updateTime"))),
+                issue_time=_payload_update_time(payload_update),
                 mode="cached" if daily_got.stale else "live",
                 url=daily_got.url,
                 attribution=NWS_ATTRIBUTION,

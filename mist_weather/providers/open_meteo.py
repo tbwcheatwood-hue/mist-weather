@@ -1,6 +1,7 @@
 """Keyless Open-Meteo provider: enrichment (AQI, UV, sun, precip) and forecast fallback."""
 from __future__ import annotations
 
+import math
 import os
 from datetime import datetime, timedelta
 from typing import Any, Callable
@@ -60,12 +61,14 @@ def _num(value: Any) -> float | None:
     if isinstance(value, bool) or value is None:
         return None
     if isinstance(value, (int, float)):
-        return float(value)
+        number = float(value)
+        return number if math.isfinite(number) else None
     if isinstance(value, str):
         try:
-            return float(value.strip())
+            number = float(value.strip())
         except ValueError:
             return None
+        return number if math.isfinite(number) else None
     return None
 
 

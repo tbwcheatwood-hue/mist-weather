@@ -7,6 +7,7 @@ application already owns.
 """
 from __future__ import annotations
 
+import copy
 import math
 from dataclasses import asdict
 from datetime import datetime
@@ -347,8 +348,8 @@ class WeatherTools:
         self.extra_specs: list[dict] = []
 
     def specs(self) -> list[dict]:
-        items = [dict(s) for s in _SPECS]
-        items.extend(dict(s) for s in self.extra_specs)
+        items = [copy.deepcopy(s) for s in _SPECS]
+        items.extend(copy.deepcopy(s) for s in self.extra_specs)
         return items
 
     def _validate_arguments(self, name: str, args: dict[str, Any]) -> None:

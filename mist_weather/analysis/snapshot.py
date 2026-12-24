@@ -9,7 +9,7 @@ import json
 from datetime import datetime
 
 from ..contracts import AlertFeed, OfficialAlert, TimelineCursor, WeatherSnapshot
-from ..util import age_seconds, format_local, format_utc, get_zone, iso_utc, to_local, utcnow
+from ..util import age_seconds, format_local, format_utc, get_zone, iso_utc, to_local, to_utc, utcnow
 
 
 def _freshness(status, now: datetime) -> dict:
@@ -35,7 +35,7 @@ def _alert_dict(alert: OfficialAlert) -> dict:
         "urgency": alert.urgency,
         "headline": alert.headline,
         "instruction": alert.instruction,
-        "description": alert.description[:800],
+        "description": (alert.description or "")[:800],
         "sender_name": alert.sender_name,
         "area_desc": alert.area_desc,
         "issued": iso_utc(alert.issued),
@@ -75,7 +75,7 @@ def build_snapshot(
     radar_summary: dict | None = None,
 ) -> dict:
     """Return a JSON-serialisable context snapshot for the AI guide."""
-    now = now or utcnow()
+    now = to_utc(now) or utcnow()
     data: dict = {
         "schema": "mist.weather_snapshot.v1",
         "generated_at": iso_utc(now),

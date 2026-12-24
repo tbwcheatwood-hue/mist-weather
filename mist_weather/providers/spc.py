@@ -15,6 +15,7 @@ import csv
 import html as _html
 import io
 import json
+import math
 import os
 import re
 import threading
@@ -190,6 +191,10 @@ def _rings_from_geometry(geometry: Any) -> list[list[tuple[float, float]]]:
             try:
                 for pos in ring:
                     lon, lat = float(pos[0]), float(pos[1])
+                    if not (math.isfinite(lat) and math.isfinite(lon)):
+                        raise ValueError("non-finite ring coordinate")
+                    if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+                        raise ValueError("out-of-range ring coordinate")
                     points.append((lat, lon))
             except (TypeError, ValueError, IndexError):
                 continue
@@ -216,7 +221,10 @@ def parse_spc_geojson(payload: Any, *, day: int = 1, product: str = "cat") -> li
     if not isinstance(features, list):
         return []
     product = str(product or "cat").lower()
-    day = int(day)
+    try:
+        day = int(day)
+    except (TypeError, ValueError):
+        day = 1
     out: list[SpcOutlookPolygon] = []
     for feature in features:
         if not isinstance(feature, dict):
@@ -695,15 +703,18 @@ def parse_lsr_csv(csv_text: str, *, kind: str = "other") -> list[SpcLsr]:
     out: list[SpcLsr] = []
     try:
         reader = csv.DictReader(io.StringIO(csv_text or ""))
-    except Exception:
+        rows = list(reader)
+    except (csv.Error, TypeError, ValueError):
         return []
-    for idx, row in enumerate(reader):
+    for idx, row in enumerate(rows):
         if not isinstance(row, dict):
             continue
         try:
             lat = float(str(row.get("Lat") or row.get("lat") or "").strip())
             lon = float(str(row.get("Lon") or row.get("lon") or "").strip())
         except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(lat) and math.isfinite(lon)):
             continue
         if not (-90 <= lat <= 90 and -180 <= lon <= 180):
             continue

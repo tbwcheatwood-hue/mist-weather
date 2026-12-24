@@ -50,7 +50,9 @@ from ..radar.colormap import (
     dbz_to_rgb,
     dbz_to_rgba_volume,
     legend_entries_for_product,
+    normalize_product,
     product_title_units,
+    product_to_rgb,
     radar_product,
     velocity_to_rgb,
     velocity_to_rgba_volume,
@@ -545,6 +547,9 @@ class VolumeRenderWidget(QOpenGLWidget):
         self._rhi_slice = None
         self._rhi_slice_tex: QOpenGLTexture | None = None
         self._tex_rhi_key: tuple | None = None
+        self._tex_rhi_slice_obj = None
+        self._rgba_rhi = None
+        self._half_fbo = None
         self._interactive = False
         self._interactive_timer = QTimer(self)
         self._interactive_timer.setSingleShot(True)
@@ -1115,6 +1120,14 @@ class VolumeRenderWidget(QOpenGLWidget):
         # QOpenGLTexture wrappers to be destroyed later without a context
         # (which prints "destroy() called without a current context").
         if event is not None and event.type() == QEvent.Type.Hide:
+            for timer_name in ("_anim_timer", "_interactive_timer"):
+                timer = getattr(self, timer_name, None)
+                if timer is not None:
+                    try:
+                        timer.stop()
+                    except Exception:
+                        pass
+            self._interactive = False
             try:
                 self._destroy_gl_resources()
             except Exception:
@@ -1162,40 +1175,50 @@ class VolumeRenderWidget(QOpenGLWidget):
 
     def _on_context_about_to_be_destroyed(self) -> None:
         self._hooked_context = None
-        try:
-            self._anim_timer.stop()
-        except Exception:
-            pass
+        for timer_name in ("_anim_timer", "_interactive_timer"):
+            timer = getattr(self, timer_name, None)
+            if timer is not None:
+                try:
+                    timer.stop()
+                except Exception:
+                    pass
+        self._interactive = False
         self._destroy_gl_resources()
 
     def _on_app_about_to_quit(self) -> None:
-        try:
-            self._anim_timer.stop()
-        except Exception:
-            pass
+        for timer_name in ("_anim_timer", "_interactive_timer"):
+            timer = getattr(self, timer_name, None)
+            if timer is not None:
+                try:
+                    timer.stop()
+                except Exception:
+                    pass
+        self._interactive = False
         self._destroy_gl_resources()
 
     def initializeGL(self) -> None:
         program = None
         vao = None
         try:
-            # A fresh context implies any objects from a previous context are
-            # already invalid; drop their Python references without destroying
-            # them in the new context.
+            # Release any stale wrappers (same-context re-init); if the old
+            # context is gone, release() is caught and references are dropped.
+            for attr in ("_vao", "_program"):
+                obj = getattr(self, attr, None)
+                if obj is not None:
+                    try:
+                        obj.release()
+                    except Exception:
+                        pass
+                    try:
+                        obj.deleteLater()
+                    except Exception:
+                        pass
+                    setattr(self, attr, None)
             self._program = None
             self._vao = None
             self._uniform_locs = {}
-            self._vol_tex = None
-            self._slice_tex = None
-            self._tint_tex = None
-            self._rhi_slice_tex = None
-            self._tex_volume_dims = None
-            self._tex_slice_dims = None
-            self._tex_volume_key = None
-            self._tex_slice_key = None
-            self._tex_tint_key = None
-            self._tex_tint_dims = None
-            self._tex_rhi_key = None
+            self._destroy_textures()
+            self._half_fbo = None
             ctx = self.context()
             fmt = ctx.format() if ctx is not None else None
             if ctx is None or not ctx.isValid() or fmt is None or fmt.majorVersion() < 3 or (
@@ -1302,9 +1325,12 @@ class VolumeRenderWidget(QOpenGLWidget):
         self._tex_tint_key = None
         self._tex_tint_dims = None
         self._tex_rhi_key = None
+        self._tex_rhi_dims = None
+        self._tex_rhi_slice_obj = None
         self._rgba_volume = None
         self._rgba_slice = None
         self._rgba_tint = None
+        self._rgba_rhi = None
 
     def _release_gl_objects(self) -> None:
         """Destroy textures/VAO/program. The caller must make the context current."""
@@ -1323,6 +1349,7 @@ class VolumeRenderWidget(QOpenGLWidget):
                     pass
                 setattr(self, attr, None)
         self._uniform_locs = {}
+        self._half_fbo = None
         self._gl_ready = False
 
     def _destroy_gl_resources(self) -> None:
@@ -1368,13 +1395,17 @@ class VolumeRenderWidget(QOpenGLWidget):
             self._tex_tint_key = None
             self._tex_tint_dims = None
             self._tex_rhi_key = None
+            self._tex_rhi_dims = None
+            self._tex_rhi_slice_obj = None
             self._rgba_volume = None
             self._rgba_slice = None
             self._rgba_tint = None
+            self._rgba_rhi = None
             self._funcs = None
             for attr in ("_vao", "_program"):
                 setattr(self, attr, None)
             self._uniform_locs = {}
+            self._half_fbo = None
             self._gl_ready = False
 
     def _ensure_volume_texture(self, rgba: np.ndarray) -> None:
@@ -1508,9 +1539,9 @@ class VolumeRenderWidget(QOpenGLWidget):
             return None
         if arr.ndim != 2 or arr.size == 0:
             return None
-        product = str(getattr(sl, "product", "REF") or "REF").upper()
+        product = normalize_product(str(getattr(sl, "product", "REF") or "REF"))
         mask = np.isfinite(arr)
-        rgb = velocity_to_rgb(np.nan_to_num(arr, nan=0.0)) if product in {"VEL", "SRV"} else dbz_to_rgb(np.nan_to_num(arr, nan=-30.0), accessible=False)
+        rgb = product_to_rgb(product, arr)
         rgba = np.zeros(arr.shape + (4,), dtype=np.uint8)
         rgba[..., :3] = np.clip(rgb, 0, 255).astype(np.uint8)
         rgba[..., 3] = np.where(mask, 235, 0).astype(np.uint8)
@@ -1567,14 +1598,17 @@ class VolumeRenderWidget(QOpenGLWidget):
         transect = self._rhi_transect
         if transect is not None and bool(getattr(transect, "active", True)) and self._rhi_slice is not None:
             rkey = (id(self._rhi_slice), str(getattr(self._rhi_slice, "product", "")))
-            if rkey != self._tex_rhi_key or getattr(self, "_rgba_rhi", None) is None:
+            if (self._rhi_slice is not self._tex_rhi_slice_obj or rkey != self._tex_rhi_key
+                    or self._rgba_rhi is None):
                 self._rgba_rhi = self._build_rhi_rgba()
                 self._tex_rhi_key = rkey
-            if getattr(self, "_rgba_rhi", None) is not None:
+                self._tex_rhi_slice_obj = self._rhi_slice
+            if self._rgba_rhi is not None:
                 self._ensure_rhi_texture(self._rgba_rhi)
         else:
             self._rgba_rhi = None
             self._tex_rhi_key = None
+            self._tex_rhi_slice_obj = None
 
     def paintGL(self) -> None:
         if (
@@ -1607,18 +1641,30 @@ class VolumeRenderWidget(QOpenGLWidget):
         fh = max(1, int(round(self.height() * dpr)))
         # Half-resolution interactive orbit / scrub with full-resolution settle.
         fbo = None
+        prev_fbo = None
         render_w, render_h = fw, fh
         use_half = self._interactive and self._adaptive_enabled and fw > 8 and fh > 8
         if use_half:
             try:
                 from PySide6.QtOpenGL import QOpenGLFramebufferObject
-                cand = QOpenGLFramebufferObject(max(1, fw // 2), max(1, fh // 2))
+                half_w, half_h = max(1, fw // 2), max(1, fh // 2)
+                cand = self._half_fbo
+                if cand is None or cand.width() != half_w or cand.height() != half_h:
+                    cand = QOpenGLFramebufferObject(half_w, half_h)
+                    self._half_fbo = cand
                 if cand.isValid():
+                    try:
+                        prev_fbo = int(funcs.glGetIntegerv(0x8CA6))
+                    except Exception:
+                        prev_fbo = None
                     cand.bind()
                     fbo = cand
                     render_w, render_h = cand.width(), cand.height()
+                else:
+                    self._half_fbo = None
             except Exception:
                 fbo = None
+                prev_fbo = None
         funcs.glViewport(0, 0, render_w, render_h)
         funcs.glDisable(0x0B71)   # GL_DEPTH_TEST
         funcs.glDisable(0x0B44)   # GL_CULL_FACE
@@ -1759,10 +1805,25 @@ class VolumeRenderWidget(QOpenGLWidget):
         fbo_image = None
         if fbo is not None:
             try:
-                fbo.release()
                 fbo_image = fbo.toImage()
             except Exception:
                 fbo_image = None
+            try:
+                restore = prev_fbo
+                if restore is None:
+                    try:
+                        restore = int(self.defaultFramebufferObject())
+                    except Exception:
+                        restore = None
+                if restore is not None:
+                    funcs.glBindFramebuffer(0x8D40, int(restore))
+                else:
+                    fbo.release()
+            except Exception:
+                try:
+                    fbo.release()
+                except Exception:
+                    pass
             fbo = None
 
         # ---- QPainter overlay: frame, slice edge, markers, labels ---------
@@ -2203,10 +2264,14 @@ class VolumeRenderWidget(QOpenGLWidget):
         super().wheelEvent(event)
 
     def closeEvent(self, event) -> None:
-        try:
-            self._anim_timer.stop()
-        except Exception:
-            pass
+        for timer_name in ("_anim_timer", "_interactive_timer"):
+            timer = getattr(self, timer_name, None)
+            if timer is not None:
+                try:
+                    timer.stop()
+                except Exception:
+                    pass
+        self._interactive = False
         self._destroy_gl_resources()
         super().closeEvent(event)
 

@@ -32,13 +32,21 @@ def _props(feature: dict[str, Any]) -> dict[str, Any]:
 
 def _feature_geometry(feature: dict[str, Any]) -> dict[str, Any] | None:
     geom = feature.get("geometry") if isinstance(feature, dict) else None
-    if isinstance(geom, dict) and geom.get("type") and geom.get("coordinates") is not None:
-        # An empty coordinate list carries no usable polygon; keep it as None.
-        coords = geom.get("coordinates")
-        if isinstance(coords, list) and len(coords) == 0:
-            return None
-        return geom
-    return None
+    if not isinstance(geom, dict) or not geom.get("type"):
+        return None
+    gtype = str(geom.get("type") or "")
+    if gtype == "GeometryCollection":
+        geoms = geom.get("geometries")
+        if isinstance(geoms, list) and len(geoms) > 0:
+            return geom
+        return None
+    if geom.get("coordinates") is None:
+        return None
+    # An empty coordinate list carries no usable polygon; keep it as None.
+    coords = geom.get("coordinates")
+    if isinstance(coords, list) and len(coords) == 0:
+        return None
+    return geom
 
 
 def _alert_id_and_url(raw: Any, props: dict[str, Any]) -> tuple[str, str]:
@@ -172,16 +180,27 @@ def parse_warning_tags(source: OfficialAlert | dict[str, Any] | str | None) -> W
 
     # Wind threshold (mph)
     wind_raw = params.get("wind", "")
+    wind_knots = False
     if not wind_raw:
-        m = re.search(r"WIND[^\d]{0,20}(\d+)\s*(?:MPH|KT|KNOTS?)", upper)
+        m_knots = re.search(r"WIND[^\d]{0,20}(\d+)\s*(?:KTS?|KNOTS?)\b", upper)
+        m = re.search(r"WIND[^\d]{0,20}(\d+)\s*MPH", upper)
         if not m:
             m = re.search(r"(\d+)\s*MPH\s+WIND", upper)
-        wind_raw = m.group(1) if m else ""
+        if m:
+            wind_raw = m.group(1)
+        elif m_knots:
+            wind_raw = m_knots.group(1)
+            wind_knots = True
+        else:
+            wind_raw = ""
     if wind_raw:
         m = re.search(r"(\d+(?:\.\d+)?)", wind_raw)
         if m:
             try:
-                tag.wind_mph = float(m.group(1))
+                value = float(m.group(1))
+                if wind_knots or re.search(r"\b(?:KT|KTS|KNOTS?)\b", wind_raw.upper()):
+                    value *= 1.15078
+                tag.wind_mph = value
             except ValueError:
                 pass
 

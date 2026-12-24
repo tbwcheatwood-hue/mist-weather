@@ -329,7 +329,8 @@ def prune_cache_dir(
         total += int(st.st_size)
     if len(entries) <= max_files and total <= max_bytes:
         return 0
-    entries.sort(key=lambda item: (item[0], item[1]))
+    # Least-recently-used first (access time, with modification time as tie-break).
+    entries.sort(key=lambda item: (item[1], item[0], str(item[2])))
     removed = 0
     for _m, _a, path, size in entries:
         if len(entries) - removed <= max_files and total <= max_bytes:
@@ -586,6 +587,14 @@ class MistCache:
             if row["last_modified"]:
                 req_headers.setdefault("If-Modified-Since", row["last_modified"])
 
+        def _close_response(resp: Any) -> None:
+            close = getattr(resp, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+
         error = ""
         try:
             response = None
@@ -603,6 +612,7 @@ class MistCache:
                     except Exception:
                         retry_after = None
                     delay = backoff_delay(attempt, base=backoff_base, cap=backoff_cap, retry_after=retry_after)
+                    _close_response(response)
                     if delay > 0:
                         if cancel_token is not None:
                             if cancel_token.sleep(delay):
@@ -612,6 +622,7 @@ class MistCache:
                     continue
                 break
             if status == 304 and body is not None and row is not None:
+                _close_response(response)
                 with self._lock, self._connection() as conn:
                     conn.execute("UPDATE http_cache SET fetched_at = ? WHERE key = ?", (stamp.isoformat(), key))
                 fetched_at = stamp
@@ -659,6 +670,7 @@ class MistCache:
                     )
                 body = content_bytes
                 fetched_at = stamp
+                _close_response(response)
                 self._prune_http_cache()
                 return _cached_result(stale=False, from_cache=False, status=status)
             error = f"HTTP {status} from {url}"
@@ -679,6 +691,8 @@ class MistCache:
                 except Exception:
                     pass
 
+        if 'response' in locals() and response is not None:
+            _close_response(response)
         if body is not None and allow_stale:
             return _cached_result(stale=True, from_cache=True, status=int(row["status"]) if row is not None else 200,
                                   error=error)

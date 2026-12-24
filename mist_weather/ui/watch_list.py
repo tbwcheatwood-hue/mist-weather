@@ -48,6 +48,7 @@ class WatchListDialog(QDialog):
         self.state = state
         self._jobs: set[_CompareJob] = set()
         self._busy = False
+        self._generation = 0
         self._rows: list[dict[str, Any]] = []
         self.setObjectName("watchListDialog")
         self.setWindowTitle("Location Watch List")
@@ -233,7 +234,9 @@ class WatchListDialog(QDialog):
                     })
             return {"rows": rows, "_active": active_id, "_mode": str(mode)}
 
+        self._generation += 1
         job = _CompareJob(work)
+        job._audit_generation = self._generation
         self._jobs.add(job)
         self._busy = True
         self.refresh_btn.setEnabled(False)
@@ -243,6 +246,8 @@ class WatchListDialog(QDialog):
 
     def _finish(self, job: _CompareJob, result: Any) -> None:
         self._jobs.discard(job)
+        if getattr(job, "_audit_generation", self._generation) != self._generation:
+            return
         self._busy = False
         try:
             self.refresh_btn.setEnabled(True)
@@ -255,6 +260,14 @@ class WatchListDialog(QDialog):
             self.summary_label.setText(f"Comparison unavailable: {result['error']}")
             return
         self._populate(rows)
+
+    def closeEvent(self, event) -> None:
+        # Invalidate in-flight comparisons so late worker results never touch
+        # widgets after the dialog is closed.
+        self._generation += 1
+        self._busy = False
+        self._jobs.clear()
+        super().closeEvent(event)
 
 
 __all__ = ["WatchListDialog"]

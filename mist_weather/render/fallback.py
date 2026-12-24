@@ -464,10 +464,10 @@ class FallbackSliceWidget(QWidget):
         if arr.ndim != 2 or arr.size == 0:
             return None
         product = str(getattr(sl, "product", "REF") or "REF").upper()
-        from ..radar.colormap import dbz_to_rgb
+        from ..radar.colormap import product_to_rgb
 
         mask = np.isfinite(arr)
-        rgb = velocity_to_rgb(np.nan_to_num(arr, nan=0.0)) if product in {"VEL", "SRV"} else dbz_to_rgb(np.nan_to_num(arr, nan=-30.0), accessible=False)
+        rgb = product_to_rgb(product, arr)
         rgba = np.zeros(arr.shape + (4,), dtype=np.uint8)
         rgba[..., :3] = np.clip(rgb, 0, 255).astype(np.uint8)
         rgba[..., 3] = np.where(mask, 235, 0).astype(np.uint8)

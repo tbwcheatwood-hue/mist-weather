@@ -2252,7 +2252,8 @@ class MainWindow(QMainWindow):
             ("liveVolumeChanged", self._update_telemetry_footer),
             ("spcChanged", self._update_severe_badges),
             ("lightningChanged", self._update_severe_badges),
-            ("cellsChanged", self._update_severe_badges),
+            ("stormCellsChanged", self._update_severe_badges),
+            ("watchImpactsChanged", self._update_severe_badges),
             ("alertsChanged", self._update_severe_badges),
         ):
             sig = getattr(s, sig_name, None)
@@ -3387,8 +3388,13 @@ class MainWindow(QMainWindow):
                 shutdown()
             except Exception:
                 pass
-        if getattr(self, "_footer_timer", None) is not None:
-            self._footer_timer.stop()
+        for timer_name in ("_footer_timer", "_countdown_timer"):
+            timer = getattr(self, timer_name, None)
+            if timer is not None:
+                try:
+                    timer.stop()
+                except RuntimeError:
+                    pass
         cfg = getattr(self.state, "config", None)
         if (not self._force_quit and self.tray_icon is not None and self.tray_icon.isVisible()
                 and cfg is not None and bool(getattr(cfg, "close_to_tray", False))):

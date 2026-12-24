@@ -265,7 +265,9 @@ def validate_dispatch_url(url: str, *, allow_http: bool = True) -> tuple[bool, s
         return False, "invalid URL"
     if parsed.scheme not in ({"http", "https"} if allow_http else {"https"}):
         return False, "URL must use https (or http)"
-    if not parsed.netloc or "@" in parsed.netloc:
+    if any(ch.isspace() or ord(ch) < 32 for ch in text):
+        return False, "URL contains whitespace or control characters"
+    if not parsed.netloc or "@" in parsed.netloc or not parsed.hostname:
         return False, "URL host missing or contains credentials"
     return True, ""
 
@@ -283,6 +285,7 @@ class DispatchDeduper:
         self.now_fn = now_fn or utcnow
         self._lock = threading.Lock()
         self._sent: dict[str, datetime] = {}
+        self._inflight: set[str] = set()
         self._load()
 
     def _load(self) -> None:
@@ -331,10 +334,29 @@ class DispatchDeduper:
                 return True
             return (stamp - last).total_seconds() >= self.cooldown_seconds
 
+    def try_begin(self, key: str, *, now: datetime | None = None) -> bool:
+        """Reserve a key for one dispatch; guards against concurrent duplicates."""
+        text = str(key)
+        stamp = _as_time(now) or _as_time(self.now_fn()) or utcnow()
+        with self._lock:
+            if text in self._inflight:
+                return False
+            last = self._sent.get(text)
+            if last is not None and (stamp - last).total_seconds() < self.cooldown_seconds:
+                return False
+            self._inflight.add(text)
+            return True
+
+    def release(self, key: str) -> None:
+        """Release an in-flight reservation after a failed send."""
+        with self._lock:
+            self._inflight.discard(str(key))
+
     def mark_sent(self, key: str, *, now: datetime | None = None) -> None:
         stamp = _as_time(now) or _as_time(self.now_fn()) or utcnow()
         with self._lock:
             self._sent[str(key)] = stamp
+            self._inflight.discard(str(key))
             self._prune_locked(stamp)
             self._save()
 
@@ -475,9 +497,10 @@ def dispatch_outbound(
     results: list[dict[str, Any]] = []
     if config is None or not bool(getattr(config, "enabled", False)):
         return results
+    dedup_key = None
     if deduper is not None:
-        key = alert_change_key(alert, change_kind)
-        if not deduper.should_send(key, now=now):
+        dedup_key = alert_change_key(alert, change_kind)
+        if not deduper.try_begin(dedup_key, now=now):
             return [{"channel": "dedup", "ok": False, "skipped": True, "detail": "cooldown"}]
     sess = session if session is not None else requests
     timeout = float(getattr(config, "timeout", DEFAULT_DISPATCH_TIMEOUT) or DEFAULT_DISPATCH_TIMEOUT)
@@ -539,8 +562,11 @@ def dispatch_outbound(
             except Exception as exc:  # noqa: BLE001
                 results.append({"channel": "hermes", "ok": False, "detail": str(exc)})
 
-    if deduper is not None and any(r.get("ok") for r in results):
-        deduper.mark_sent(alert_change_key(alert, change_kind), now=now)
+    if deduper is not None and dedup_key is not None:
+        if any(r.get("ok") for r in results):
+            deduper.mark_sent(dedup_key, now=now)
+        else:
+            deduper.release(dedup_key)
     return results
 
 

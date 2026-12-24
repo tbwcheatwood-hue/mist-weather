@@ -676,6 +676,7 @@ class AppState(QObject):
         if volume is None:
             changed = bool(self.storm_cells)
             self.storm_cells = []
+            self._recompute_watch_impacts()
             if changed:
                 self.stormCellsChanged.emit()
             return
@@ -702,15 +703,8 @@ class AppState(QObject):
                      round(float(c.centroid_lon or 0), 3)) for c in cells)
         old = tuple((c.cell_id, round(float(c.peak_dbz or 0), 1), round(float(c.centroid_lat or 0), 3),
                      round(float(c.centroid_lon or 0), 3)) for c in self.storm_cells)
-        old = tuple((c.cell_id, round(float(c.peak_dbz or 0), 1), round(float(c.centroid_lat or 0), 3),
-                     round(float(c.centroid_lon or 0), 3)) for c in self.storm_cells)
         self.storm_cells = cells
-        try:
-            from .radar.storm_cells import compute_watch_impacts
-            self.watch_impacts = list(compute_watch_impacts(cells, self.saved_locations) or [])
-            self.watchImpactsChanged.emit()
-        except Exception:
-            pass
+        self._recompute_watch_impacts()
         if sig != old:
             self.stormCellsChanged.emit()
 
@@ -759,10 +753,59 @@ class AppState(QObject):
                 loc.is_home = True
         self.cache.set_setting("last_place_id", location_id)
 
+    def _clear_severe_streams(self) -> None:
+        """Clear place-specific severe/tactical state before loading or on empty home."""
+        changed_spc = bool(
+            self.spc_polygons or self.spc_location_risk is not None or self.spc_risk is not None
+            or self.spc_outlooks or self.spc_mds or self.spc_watches or self.spc_lsrs
+            or self.afd is not None
+        )
+        self.spc_polygons = []
+        self.spc_location_risk = None
+        self.spc_risk = None
+        self.spc_outlooks = []
+        self.spc_mds = []
+        self.spc_watches = []
+        self.spc_lsrs = []
+        self.afd = None
+        self._spc_place_id = ""
+        self.spc_status = "Not fetched"
+        removed_cells = bool(self.storm_cells)
+        self.storm_cells = []
+        if removed_cells:
+            self.stormCellsChanged.emit()
+        self._recompute_watch_impacts()
+        if changed_spc:
+            self.spcChanged.emit()
+
+    def _recompute_watch_impacts(self) -> None:
+        """Recompute watch-list ETA impacts from current cells and saved pins."""
+        if not hasattr(self, "watch_impacts"):
+            return
+        cells = list(self.storm_cells or [])
+        impacts: list[WatchImpact] = []
+        if cells:
+            try:
+                from .radar.storm_cells import compute_watch_impacts
+                impacts = list(compute_watch_impacts(cells, self.saved_locations) or [])
+            except Exception:
+                impacts = []
+
+        def _sig(items):
+            return tuple((w.cell_id, w.location_id,
+                          None if w.eta_minutes is None else round(float(w.eta_minutes), 1),
+                          None if w.closest_approach_km is None else round(float(w.closest_approach_km), 1))
+                         for w in items)
+
+        changed = _sig(impacts) != _sig(self.watch_impacts)
+        self.watch_impacts = impacts
+        if changed:
+            self.watchImpactsChanged.emit()
+
     def _invalidate_live_radar(self) -> None:
         """Clear the place-specific live volume; global radar frames stay valid.
 
-        RainViewer frames are not tied to a location, so keeping them avoids a
+        IEM/MRMS radar frames are not tied to a location, so keeping them avoids a
         live radar outage on every location switch. The in-flight volume result
         is rejected by its place-id check.
         """
@@ -787,17 +830,11 @@ class AppState(QObject):
             self.appModeChanged.emit(AppMode.REPLAY)
         self.place = place
         self.location_configured = bool(place.id) and place.id != "unconfigured"
-        if self._cell_tracker_place_id != place.id:
-            self._cell_tracker = None
-            self._cell_tracker_place_id = place.id
-            if self.storm_cells:
-                self.storm_cells = []
-                self.stormCellsChanged.emit()
-        if self._spc_place_id != place.id and (self.spc_polygons or self.spc_location_risk is not None):
-            self.spc_polygons = []
-            self.spc_location_risk = None
-            self.spc_risk = None
-            self.spcChanged.emit()
+        if self._cell_tracker_place_id != place.id or self._spc_place_id != place.id:
+            if self._cell_tracker_place_id != place.id:
+                self._cell_tracker = None
+                self._cell_tracker_place_id = place.id
+            self._clear_severe_streams()
         self.snapshot = None
         self.supplemental = None
         self.alerts = None
@@ -938,6 +975,7 @@ class AppState(QObject):
         self._merge_saved_into_places()
         self._persist_config(emit=True)
         self.locationsChanged.emit()
+        self._recompute_watch_impacts()
         return saved
 
     def remove_saved_location(self, location_id: str) -> None:
@@ -962,6 +1000,7 @@ class AppState(QObject):
                 self.config.last_place_id = target.id
                 self._persist_config(emit=True)
                 self.locationsChanged.emit()
+                self._recompute_watch_impacts()
                 self.switch_location(target.id)
                 return
             # No saved locations left: explicit unconfigured first-run state.
@@ -978,6 +1017,7 @@ class AppState(QObject):
             self.archive_volume = None
             self.archive_status = "Not fetched"
             self.archiveVolumeChanged.emit()
+            self._clear_severe_streams()
             self.weather_error = ""
             self.config.active_location_id = ""
             self.config.last_place_id = ""
@@ -987,6 +1027,7 @@ class AppState(QObject):
             self.weatherBusy.emit(False, "")
         self._persist_config(emit=True)
         self.locationsChanged.emit()
+        self._recompute_watch_impacts()
 
     def switch_location(self, location_id: str) -> None:
         loc = next((item for item in self.saved_locations if item.id == location_id), None)
@@ -1009,6 +1050,7 @@ class AppState(QObject):
             loc.is_home = loc.id == location_id
         self._persist_config(emit=True)
         self.locationsChanged.emit()
+        self._recompute_watch_impacts()
 
     def pin_location(self, location_id: str, pinned: bool = True) -> None:
         for loc in self.saved_locations:
@@ -1022,6 +1064,7 @@ class AppState(QObject):
             loc.order = i
         self._persist_config(emit=True)
         self.locationsChanged.emit()
+        self._recompute_watch_impacts()
 
     def reorder_locations(self, location_ids: list[str]) -> None:
         order = {loc_id: i for i, loc_id in enumerate(location_ids)}
@@ -1030,6 +1073,7 @@ class AppState(QObject):
             loc.order = i
         self._persist_config(emit=True)
         self.locationsChanged.emit()
+        self._recompute_watch_impacts()
 
     def set_app_mode(self, mode: AppMode | str) -> None:
         new_mode = AppMode.from_value(mode)
@@ -1077,6 +1121,7 @@ class AppState(QObject):
             self.weather_error = ""
             self.last_answer = None
             self.radar_sites = []
+            self._clear_severe_streams()
             self.snapshotChanged.emit()
             self.alertsChanged.emit()
             self.weatherBusy.emit(False, "")

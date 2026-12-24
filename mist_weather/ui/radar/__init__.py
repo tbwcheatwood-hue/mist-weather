@@ -1463,9 +1463,16 @@ class RadarRoomWorkspace(QWidget):
                 self.product_combo.setCurrentIndex(idx)
             self.product_combo.blockSignals(False)
         if not _from_config:
-            cfg = getattr(self.state, "config", None)
-            if cfg is not None and hasattr(cfg, "radar_product"):
-                cfg.radar_product = text
+            setter = getattr(self.state, "set_radar_product", None)
+            current = getattr(self.state, "radar_product", None)
+            current_text = str(getattr(current, "value", current) or "").upper()
+            if callable(setter):
+                if current_text != text:
+                    setter(text)
+            else:
+                cfg = getattr(self.state, "config", None)
+                if cfg is not None and hasattr(cfg, "radar_product"):
+                    cfg.radar_product = text
         self.productChanged.emit(text)
         if getattr(self, "rhi_button", None) is not None and self.rhi_button.isChecked():
             self._update_rhi()
@@ -1506,11 +1513,31 @@ class RadarRoomWorkspace(QWidget):
             self.set_split_pane(True, pair[0], pair[1], preset)
 
     def _on_split_changed(self, pane) -> None:
-        cfg = getattr(self.state, "config", None)
-        if cfg is not None and hasattr(cfg, "split_pane_enabled"):
-            cfg.split_pane_enabled = bool(pane.enabled)
-            cfg.split_left_product = str(pane.left_product)
-            cfg.split_right_product = str(pane.right_product)
+        desired = (bool(pane.enabled), str(pane.left_product), str(pane.right_product),
+                   str(getattr(pane, "preset", "") or ""))
+        shared = getattr(self.state, "split_pane", None)
+        setters = getattr(self.state, "set_split_pane", None)
+        if shared is not None:
+            try:
+                shared.shared_bounds = pane.shared_bounds
+                shared.crosshair_lat = pane.crosshair_lat
+                shared.crosshair_lon = pane.crosshair_lon
+                shared.active_frame_time = pane.active_frame_time
+            except Exception:
+                pass
+        if callable(setters):
+            current = None
+            if shared is not None:
+                current = (bool(shared.enabled), str(shared.left_product),
+                           str(shared.right_product), str(getattr(shared, "preset", "") or ""))
+            if current != desired:
+                setters(*desired)
+        else:
+            cfg = getattr(self.state, "config", None)
+            if cfg is not None and hasattr(cfg, "split_pane_enabled"):
+                cfg.split_pane_enabled = desired[0]
+                cfg.split_left_product = desired[1]
+                cfg.split_right_product = desired[2]
 
     def _on_rhi_toggled(self, checked: bool) -> None:
         if checked:
@@ -1559,6 +1586,10 @@ class RadarRoomWorkspace(QWidget):
         self.openCellInStormLab.emit(cell)
 
     def _on_settings_changed(self) -> None:
+        target = getattr(self.state, "radar_product", None)
+        target_text = str(getattr(target, "value", target) or "").upper()
+        if target_text and target_text != self.product:
+            self.set_product(target_text, _from_config=True)
         self.legend.update()
         self.map_view.update()
         if getattr(self, "rhi_button", None) is not None and self.rhi_button.isChecked():

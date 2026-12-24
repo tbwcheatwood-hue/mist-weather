@@ -1,12 +1,15 @@
 """Persistent user configuration for MIST (XDG config.json, atomic writes)."""
 from __future__ import annotations
 
+import ipaddress
 import json
+import math
 import os
 import tempfile
 from dataclasses import asdict, fields
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from .contracts import (
     AppConfig,
@@ -55,6 +58,62 @@ def default_config_path() -> Path:
     return root / APP_DIR_NAME / CONFIG_FILENAME
 
 
+def _finite_float(value: Any, default: float) -> float:
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return default
+    return num if math.isfinite(num) else default
+
+
+def _coords_ok(lat: float, lon: float) -> bool:
+    return (math.isfinite(lat) and math.isfinite(lon)
+            and -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0)
+
+
+def _clean_http_url(value: Any) -> str:
+    """Return a cleaned http(s) URL without credentials, or '' when invalid."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    try:
+        parsed = urlparse(text)
+    except ValueError:
+        return ""
+    if parsed.scheme not in {"http", "https"}:
+        return ""
+    if not parsed.netloc or "@" in parsed.netloc:
+        return ""
+    try:
+        port = parsed.port
+    except ValueError:
+        return ""
+    if port is not None and not 1 <= port <= 65535:
+        return ""
+    return text.rstrip("/") if parsed.path in {"", "/"} else text
+
+
+def _is_loopback_host(host: str) -> bool:
+    text = (host or "").strip().lower()
+    if text == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(text).is_loopback
+    except ValueError:
+        return False
+
+
+def _json_safe(value: Any) -> Any:
+    """Replace non-finite floats so config JSON is always strict JSON."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    return value
+
+
 def _seeded_config() -> AppConfig:
     """First-run configuration: one real saved home location (no fixtures)."""
     from .providers.places import nearest_radar_sites
@@ -88,6 +147,8 @@ def _coerce_radar(raw: Any, distance_km: float | None = None) -> RadarSite | Non
         lon = float(raw.get("lon", raw.get("longitude", 0.0)))
         elev = float(raw.get("elevation_m", raw.get("elevation", 0.0)) or 0.0)
     except (TypeError, ValueError):
+        return None
+    if not _coords_ok(lat, lon) or not math.isfinite(elev):
         return None
 
     def _opt_float(v):
@@ -125,6 +186,8 @@ def _coerce_saved_location(raw: Any) -> SavedLocation | None:
         lon = float(raw.get("lon", raw.get("longitude", 0.0)))
         order = int(raw.get("order", 0) or 0)
     except (TypeError, ValueError):
+        return None
+    if not _coords_ok(lat, lon):
         return None
     timezone_name = str(raw.get("timezone") or "").strip()
     radars = [r for r in (_coerce_radar(x) for x in (raw.get("nearest_radars") or [])) if r]
@@ -178,7 +241,8 @@ def config_to_dict(config: AppConfig) -> dict[str, Any]:
     data = asdict(config)
     data["version"] = CONFIG_VERSION
     # Ensure JSON-safe plain structures even if callers attached custom objects.
-    return json.loads(json.dumps(data, ensure_ascii=False))
+    data = _json_safe(data)
+    return json.loads(json.dumps(data, ensure_ascii=False, allow_nan=False))
 
 
 def _base_config() -> AppConfig:
@@ -284,17 +348,26 @@ def config_from_dict(data: Any) -> AppConfig:
     if cfg.active_dry_window_preset not in preset_names:
         cfg.active_dry_window_preset = cfg.dry_window_presets[0].name
 
-    # Sanitize polling intervals/units lightly.
-    cfg.poll_alerts_seconds = max(30, int(cfg.poll_alerts_seconds))
-    cfg.poll_radar_seconds = max(60, int(cfg.poll_radar_seconds))
-    cfg.poll_forecast_seconds = max(60, int(cfg.poll_forecast_seconds))
-    cfg.dispatch_cooldown_seconds = max(0, int(cfg.dispatch_cooldown_seconds))
+    # Sanitize polling intervals, numeric settings and URL fields.
+    cfg.poll_alerts_seconds = min(86400, max(30, int(cfg.poll_alerts_seconds)))
+    cfg.poll_radar_seconds = min(86400, max(60, int(cfg.poll_radar_seconds)))
+    cfg.poll_forecast_seconds = min(86400, max(60, int(cfg.poll_forecast_seconds)))
+    cfg.dispatch_cooldown_seconds = min(604800, max(0, int(cfg.dispatch_cooldown_seconds)))
+    cfg.ai_timeout = min(600.0, max(1.0, _finite_float(cfg.ai_timeout, 30.0)))
+    cfg.notify_radius_miles = min(500.0, max(0.5, _finite_float(cfg.notify_radius_miles, 25.0)))
+    cfg.radar_loop_speed = min(10.0, max(0.1, _finite_float(cfg.radar_loop_speed, 1.0)))
+    cfg.ai_base_url = _clean_http_url(cfg.ai_base_url)
+    cfg.dispatch_webhook_url = _clean_http_url(cfg.dispatch_webhook_url)
+    cfg.dispatch_hermes_url = _clean_http_url(cfg.dispatch_hermes_url)
+    cfg.dispatch_ntfy_server = _clean_http_url(cfg.dispatch_ntfy_server) or "https://ntfy.sh"
     try:
         port = int(cfg.mcp_port)
     except (TypeError, ValueError):
         port = 8765
     cfg.mcp_port = port if 1 <= port <= 65535 else 8765
     cfg.mcp_host = (cfg.mcp_host or "127.0.0.1").strip() or "127.0.0.1"
+    if not _is_loopback_host(cfg.mcp_host):
+        cfg.mcp_host = "127.0.0.1"
     if cfg.mcp_transport not in {"stdio", "http"}:
         cfg.mcp_transport = "stdio"
     cfg.version = CONFIG_VERSION
